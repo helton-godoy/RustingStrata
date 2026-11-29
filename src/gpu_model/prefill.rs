@@ -2,7 +2,7 @@
 //! run as grouped GEMMs over the chunk's (token, expert) pairs sorted by expert; experts not resident in the cache are
 //! copied into a small staging area, a group of them at a time, each group's copy beside the previous group's GEMMs.
 
-use super::{Ffn, GpuModel, HcAt, Mixer};
+use super::{Ffn, GpuModel, HcAt, InklingLoopCtrl, Mixer};
 use crate::backend::{Backend, Buf, GEMM_BM, SAME_X};
 use crate::expert_cache::MATS;
 use crate::model::Model;
@@ -13,12 +13,30 @@ const STAGE: usize = 16;
 
 /// Float offsets into the scratch slab (each region holds `chunk` rows). Mixer and FFN regions alias, and so do the
 /// hyper-connection read and PLE temporaries (`xn` .. `pv`), which run outside both.
+#[derive(Default)]
 struct Lay { h: usize, a: usize, b: usize, c: usize, d: usize, e: usize, rl: usize, wts: usize, ge: usize, ye: usize, shg: usize, shy: usize, sg: usize, hr: usize,
              xn: usize, lo: usize, hg: usize, pk: usize, pq: usize, pg: usize, pn: usize, pv: usize, inj: usize, mix: usize, mo: usize, emb: usize }
+
+/// Float offsets into `slab` for `inkling2_loop` chunked prefill (each region sized by `chunk`).
+#[derive(Clone, Copy)]
+struct IkLay {
+    blocks: usize, pre_blocks: usize, pre_cur: usize, prev_blocks: usize, prev_cur: usize,
+    msgs: usize, h: usize,
+    // Attention & control region
+    in3: usize, xq: usize, xk: usize, xv: usize,
+    ctrl_cat: usize, ctrl_g: usize, ctrl_f: usize, ctrl_gn: usize,
+    q: usize, gate: usize, k: usize, v: usize, k2: usize, v2: usize,
+    r: usize, sinks: usize, dyn_k: usize, dyn_v: usize, att: usize, mo: usize, mo2: usize,
+    // MoE region (aliases with attention region after `h`)
+    rl: usize, wts: usize, ge: usize, ue: usize, ye: usize, moe_mo: usize, moe_mo2: usize,
+}
 
 pub(super) struct Scratch {
     pub chunk: usize,
     lay: Lay,
+    ik: Option<IkLay>,
+    stage_n: usize,
+    cpu_moe_pf: bool,
     slab: Buf,
     /// `[chunk, 3 * n_embd]` hidden states captured before EAGLE3 `extract_layers`.
     feat: Option<Buf>,
@@ -33,6 +51,110 @@ pub(super) struct Scratch {
 impl Scratch {
     pub fn new(m: &Model, gpu: &dyn Backend, chunk: usize) -> anyhow::Result<Scratch> {
         let c = &m.cfg;
+        if let Some(ic) = &c.inkling {
+            let cpu_moe_pf = std::env::var("STRATA_PF_CPU_MOE").is_ok_and(|v| v != "0");
+            let stage_n = std::env::var("STRATA_PF_STAGE").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(8).clamp(1, 32);
+            let mut stage_bytes = 0usize;
+            for ip in 0..c.n_phys {
+                let mut b = 0usize;
+                if let Ok(gu) = m.w.phys(ip, "ffn_gate_up_exps.weight") {
+                    b = (b + gu.expert(0, c.n_expert).data.len()).next_multiple_of(16);
+                } else {
+                    for name in ["ffn_gate_exps.weight", "ffn_up_exps.weight"] {
+                        if let Ok(t) = m.w.phys(ip, name) {
+                            b = (b + t.expert(0, c.n_expert).data.len()).next_multiple_of(16);
+                        }
+                    }
+                }
+                if let Ok(dn) = m.w.phys(ip, "ffn_down_exps.weight") {
+                    b = (b + dn.expert(0, c.n_expert).data.len()).next_multiple_of(16);
+                }
+                stage_bytes = stage_bytes.max(b);
+            }
+            let (ne, k) = (c.n_embd, c.n_expert_used.max(1));
+            let (nh, nkv, hd) = (c.n_head, c.n_head_kv, c.head_dim);
+            let (q_dim, kv) = (nh * hd, nkv * hd);
+            let mut at = (ne * chunk).next_multiple_of(4); // cur (x) at 0
+            let mut take = |n: usize| { let o = at; at += (n * chunk).next_multiple_of(4); o };
+            let blocks = take(5 * ne);
+            let pre_blocks = take(2 * ne);
+            let pre_cur = take(ne);
+            let prev_blocks = take(2 * ne);
+            let prev_cur = take(ne);
+            let msgs = take(4 * ne);
+            let h = take(ne);
+            let base = at;
+
+            // Attention & control branch
+            at = base;
+            let mut take_a = |n: usize| { let o = at; at += (n * chunk).next_multiple_of(4); o };
+            let in3 = take_a(3 * ne);
+            let xq = take_a(ne);
+            let xk = take_a(ne);
+            let xv = take_a(ne);
+            let sub_base = take_a(0);
+            let ctrl_cat = take_a(2 * ne);
+            let ctrl_g = take_a(ic.gate_rank);
+            let ctrl_f = take_a(ne);
+            let ctrl_gn = take_a(ne);
+            let ctrl_end = take_a(0);
+
+            at = sub_base;
+            let mut take_p = |n: usize| { let o = at; at += (n * chunk).next_multiple_of(4); o };
+            let q = take_p(q_dim);
+            let gate = take_p(q_dim);
+            let k_b = take_p(kv);
+            let v_b = take_p(kv);
+            let k2 = take_p(kv);
+            let v2 = take_p(kv);
+            let r = take_p(nh * ic.d_rel);
+            let sinks = take_p(nh);
+            let dyn_k = take_p(nkv * ic.sconv_kernel);
+            let dyn_v = take_p(nkv * ic.sconv_kernel);
+            let att = take_p(q_dim);
+            let mo = take_p(ne);
+            let mo2 = take_p(ne);
+            let attn_end = at.max(ctrl_end);
+
+            // MoE branch (reads `h`, writes `moe_mo`/`moe_mo2`)
+            at = base;
+            let mut take_m = |n: usize| { let o = at; at += (n * chunk).next_multiple_of(4); o };
+            let rl = take_m(c.n_expert);
+            let wts = take_m(k);
+            let ge = take_m(k * c.n_ff_exp);
+            let ue = take_m(k * c.n_ff_exp);
+            let ye = take_m(k * ne);
+            let moe_mo = take_m(ne);
+            let moe_mo2 = take_m(ne);
+            let total = attn_end.max(at);
+
+            let n_tiles = 3 * (chunk * k / GEMM_BM + 2 * c.n_expert);
+            let ik = IkLay {
+                blocks, pre_blocks, pre_cur, prev_blocks, prev_cur, msgs, h,
+                in3, xq, xk, xv, ctrl_cat, ctrl_g, ctrl_f, ctrl_gn,
+                q, gate, k: k_b, v: v_b, k2, v2, r, sinks, dyn_k, dyn_v, att, mo, mo2,
+                rl, wts, ge, ue, ye, moe_mo, moe_mo2,
+            };
+            return Ok(Scratch {
+                chunk,
+                lay: Lay::default(),
+                ik: Some(ik),
+                stage_n,
+                cpu_moe_pf,
+                slab: gpu.zeros::<f32>(total)?,
+                feat: None,
+                dflash_feat: c.dflash.as_ref().map(|dc| gpu.zeros::<f32>(dc.target_layer_ids.len() * ne * chunk)).transpose()?,
+                ints: gpu.zeros::<i32>(3 * chunk * k)?,
+                tiles: gpu.zeros::<u64>(2 * n_tiles)?,
+                staging: gpu.zeros::<u8>(if cpu_moe_pf { 0 } else { 3 * stage_n * stage_bytes })?,
+            });
+        }
+        let stage_n = if c.arch == "qwen35moe" {
+            std::env::var("STRATA_PF_STAGE").ok().and_then(|v| v.parse::<usize>().ok())
+                .unwrap_or(STAGE).clamp(1, 32)
+        } else {
+            STAGE
+        };
         let mut stage_bytes = 0;
         let max_il = if c.n_nextn > 0 && c.eagle3.is_none() { c.n_layer + 1 } else { c.n_layer };
         for il in 0..max_il {
@@ -82,11 +204,12 @@ impl Scratch {
         let n_tiles = 3 * (chunk * k / GEMM_BM + 2 * c.n_expert);
         Ok(Scratch {
             chunk, lay: Lay { h, a, b, c: c2, d, e, rl, wts, ge, ye, shg, shy, sg, hr, xn, lo, hg, pk, pq, pg, pn, pv, inj, mix, mo, emb },
+            ik: None, stage_n, cpu_moe_pf: false,
             slab: gpu.zeros::<f32>(total)?,
             feat: if c.eagle3.is_some() { Some(gpu.zeros::<f32>(3 * ne * chunk)?) } else { None },
             dflash_feat: c.dflash.as_ref().map(|dc| gpu.zeros::<f32>(dc.target_layer_ids.len() * ne * chunk)).transpose()?,
             ints: gpu.zeros::<i32>(3 * chunk * k)?, tiles: gpu.zeros::<u64>(2 * n_tiles)?,
-            staging: gpu.zeros::<u8>(if c.is_moe() { 3 * STAGE * stage_bytes } else { 0 })?,
+            staging: gpu.zeros::<u8>(if c.is_moe() { 3 * stage_n * stage_bytes } else { 0 })?,
         })
     }
 
@@ -159,7 +282,10 @@ impl GpuModel<'_> {
             _ => unreachable!(),
         }
         g.gemv(s.output.as_ref().unwrap(), h, s.logits.addr())?;
-        g.get::<f32>(&s.logits, 0, s.m.cfg.n_vocab)
+        if let Some(ic) = &s.m.cfg.inkling {
+            g.inkling_logit_softcap(s.logits.addr(), ic.vocab_size_unpadded, s.m.cfg.n_vocab, 1, ic.final_logit_softcapping)?;
+        }
+        g.get::<f32>(&s.logits, 0, s.n_logits())
     }
 
     /// Move the hot missed experts into VRAM (all parts of a split model). A fully resident cache has no hot missed
@@ -313,6 +439,9 @@ impl GpuModel<'_> {
 
     /// `input`: the hidden rows and PLE input from the part before (None: embed `toks`).
     fn prefill_chunk(&mut self, toks: &[u32], input: Option<(&[f32], &[f32])>) -> anyhow::Result<()> {
+        if self.m.cfg.inkling.is_some() {
+            return self.prefill_inkling_chunk(toks);
+        }
         self.dflash_commit_ctx()?;
         // Missed experts are read from the mapped weights in the order the staging copies take them.
         let pre = self.cache.is_some().then(Prefetch::start);
@@ -489,6 +618,7 @@ impl GpuModel<'_> {
                     probe(&mut tr, "attn", &pf.slab, at(l.d), nh * hd, t)?;
                     g.gemm_dense(o, t, at(l.d), nh * hd, mx, ne, mact)?;
                 }
+                Mixer::Inkling(_) => unreachable!("inkling2_loop runs in prefill_inkling_chunk"),
             }
             probe(&mut tr, "| mixer", &pf.slab, x, d, t)?;
             if let Some((_, mhc_a, mhc_f)) = &ly.mhc {
@@ -531,7 +661,7 @@ impl GpuModel<'_> {
                         g.gemm_dense(down, t, at(l.ge), c.n_ff, x, ne, 2)?;
                     }
                 }
-                Ffn::Moe { router, shared } => {
+                Ffn::Moe { router, shared, .. } => {
                     let k = c.n_expert_used;
                     let ids_d = pf.ints.addr();
                     // The 1-row shared gate_inp GEMM runs beside the router GEMM (both float: one launch each).
@@ -579,16 +709,17 @@ impl GpuModel<'_> {
                     let missed: Vec<usize> = (0..c.n_expert).filter(used).filter(|&e| cache.slot(il, e) < 0).collect();
                     if let Some(pre) = &pre {
                         let w: Vec<_> = MATS.iter().map(|name| self.m.w.layer(il, name)).collect::<anyhow::Result<_>>()?;
-                        pre.send(missed.chunks(STAGE).flat_map(|grp| w.iter().zip(&lx.mats).flat_map(move |(w, mat)| grp.chunk_by(|a, b| *b == a + 1)
+                        pre.send(missed.chunks(pf.stage_n).flat_map(|grp| w.iter().zip(&lx.mats).flat_map(move |(w, mat)| grp.chunk_by(|a, b| *b == a + 1)
                             .map(move |run| (w.data.as_ptr() as usize + run[0] * mat.bytes, run.len() * mat.bytes)))).collect());
                     }
-                    // Staged groups of at most STAGE missed experts, group j in staging third j % 3. Staging holds
+                    // Group j holds up to stage_n missed experts in staging third j % 3. Staging holds
                     // each matrix in its own section (all gates, then ups, then downs), so experts with consecutive
                     // ids are contiguous there as in the weights and copy in one call.
                     let sp = pf.staging.addr();
                     let half = |j: usize| j % 3 * pf.staging.len() / 3;
-                    let staged: Vec<Vec<(usize, [u64; 3])>> = missed.chunks(STAGE).enumerate()
-                        .map(|(j, grp)| grp.iter().enumerate().map(|(i, &e)| (e, lx.mats.each_ref().map(|m| sp + (half(j) + STAGE * m.off + i * m.bytes) as u64))).collect())
+                    let stage_n = pf.stage_n;
+                    let staged: Vec<Vec<(usize, [u64; 3])>> = missed.chunks(stage_n).enumerate()
+                        .map(|(j, grp)| grp.iter().enumerate().map(|(i, &e)| (e, lx.mats.each_ref().map(|m| sp + (half(j) + stage_n * m.off + i * m.bytes) as u64))).collect())
                         .collect();
                     // The resident experts split into one chunk per staged group, of about equal positions, so the
                     // copies run beside them too: step s runs group s - 2 and chunk s beside the copy of group s
@@ -656,7 +787,7 @@ impl GpuModel<'_> {
                             let mut i = 0;
                             for run in grp.chunk_by(|a, b| b.0 == a.0 + 1) {
                                 let e = run[0].0;
-                                g.htod(&w.data[e * mat.bytes..(e + run.len()) * mat.bytes], &pf.staging, half(j) + STAGE * mat.off + i * mat.bytes)?;
+                                g.htod(&w.data[e * mat.bytes..(e + run.len()) * mat.bytes], &pf.staging, half(j) + stage_n * mat.off + i * mat.bytes)?;
                                 i += run.len();
                             }
                         }
@@ -768,6 +899,485 @@ impl GpuModel<'_> {
         let Some(nx) = self.next.as_deref_mut() else { return Ok(()) };
         let xs = self.gpu.get::<f32>(&self.pf.as_ref().unwrap().slab, 0, toks.len() * d)?;
         nx.prefill_chunk(toks, Some((&xs, pe)))
+    }
+
+    fn prefill_inkling_ctrl(&self, lc: &InklingLoopCtrl, idx: usize, cur_addr: u64, msg_addr: u64, out_addr: u64, t: usize, l: IkLay) -> anyhow::Result<()> {
+        let c = &self.m.cfg;
+        let ic = c.inkling.as_ref().unwrap();
+        let (g, ne) = (&self.gpu, c.n_embd);
+        let base = self.pf.as_ref().unwrap().slab.addr();
+        let at = |o: usize| base + 4 * o as u64;
+        g.inkling_ctrl_prep(cur_addr, msg_addr, at(l.ctrl_cat), ne, t)?;
+        g.gemm_dense(&lc.down[idx], t, at(l.ctrl_cat), 2 * ne, at(l.ctrl_g), ic.gate_rank, 0)?;
+        g.gemm_dense(&lc.forget[idx], t, at(l.ctrl_g), ic.gate_rank, at(l.ctrl_f), ne, 0)?;
+        g.gemm_dense(&lc.gain[idx], t, at(l.ctrl_g), ic.gate_rank, at(l.ctrl_gn), ne, SAME_X)?;
+        g.inkling_ctrl_apply(cur_addr, msg_addr, at(l.ctrl_f), at(l.ctrl_gn), out_addr, t * ne)
+    }
+
+    fn prefill_inkling_layer(&mut self, il: usize, ip: usize, lc_idx: Option<usize>, t: usize, n_blocks: &mut usize, pre: Option<&Prefetch>) -> anyhow::Result<()> {
+        let c = &self.m.cfg;
+        let ic = c.inkling.as_ref().unwrap();
+        let (eps, ne, hd, nh, nkv, k) = (c.eps, c.n_embd, c.head_dim, c.n_head, c.n_head_kv, c.n_expert_used);
+        let kv = nkv * hd;
+        let b_stride = t * ne;
+        let q_stride = t * ne;
+        let row_bytes = 4 * t * ne;
+        let route_scale = if c.expert_weights_scale > 0.0 { c.expert_weights_scale } else { 1.0 };
+
+        let (l, n, base, step, stage_n, cpu_moe_pf) = {
+            let pf = self.pf.as_ref().unwrap();
+            (pf.ik.unwrap(), pf.chunk, pf.slab.addr(), self.step_buf.addr(), pf.stage_n, pf.cpu_moe_pf)
+        };
+        let at = |o: usize| base + 4 * o as u64;
+        let x = at(0);
+
+        // Attention + block transition + FFN norm
+        {
+            let g = &self.gpu;
+            let pf = self.pf.as_ref().unwrap();
+            let ly = &self.layers[il - self.first];
+            let Mixer::Inkling(ik) = &ly.mixer else { unreachable!() };
+            let Ffn::Moe { router, bias, .. } = &ly.ffn else { unreachable!() };
+            let lc = lc_idx.map(|i| &self.inkling_loop[i]);
+
+            let (in_q, in_k, in_v) = if ip > 0 {
+                let nq = if ik.is_swa { 1 } else { 3 };
+                g.inkling_attn_res(at(l.blocks), 0, *n_blocks, x, ik.attn_res_q.as_ref().unwrap().ptr, at(l.in3), ne, nq, t, b_stride, q_stride)?;
+                if ik.is_swa {
+                    (at(l.in3), at(l.in3), at(l.in3))
+                } else {
+                    (at(l.in3), at(l.in3) + 4 * q_stride as u64, at(l.in3) + 8 * q_stride as u64)
+                }
+            } else {
+                (x, x, x)
+            };
+
+            let shared_qkv_in = ik.is_swa && lc.is_none();
+            if let Some(lc) = lc {
+                self.prefill_inkling_ctrl(lc, 0, in_q, at(l.msgs), at(l.xq), t, l)?;
+                self.prefill_inkling_ctrl(lc, 1, in_k, at(l.msgs) + 4 * q_stride as u64, at(l.xk), t, l)?;
+                self.prefill_inkling_ctrl(lc, 2, in_v, at(l.msgs) + 8 * q_stride as u64, at(l.xv), t, l)?;
+                let (nq_w, nk_w, nv_w) = if ik.is_swa {
+                    let w = ik.attn_norm.as_ref().unwrap().ptr;
+                    (w, w, w)
+                } else {
+                    (ik.q_inp_norm.as_ref().unwrap().ptr, ik.k_inp_norm.as_ref().unwrap().ptr, ik.v_inp_norm.as_ref().unwrap().ptr)
+                };
+                g.rms_norm(at(l.xq), ne, nq_w, at(l.xq), ne, ne, t, eps)?;
+                g.rms_norm(at(l.xk), ne, nk_w, at(l.xk), ne, ne, t, eps)?;
+                g.rms_norm(at(l.xv), ne, nv_w, at(l.xv), ne, ne, t, eps)?;
+            } else if ik.is_swa {
+                g.rms_norm(in_q, ne, ik.attn_norm.as_ref().unwrap().ptr, at(l.xq), ne, ne, t, eps)?;
+            } else {
+                g.rms_norm(in_q, ne, ik.q_inp_norm.as_ref().unwrap().ptr, at(l.xq), ne, ne, t, eps)?;
+                g.rms_norm(in_k, ne, ik.k_inp_norm.as_ref().unwrap().ptr, at(l.xk), ne, ne, t, eps)?;
+                g.rms_norm(in_v, ne, ik.v_inp_norm.as_ref().unwrap().ptr, at(l.xv), ne, ne, t, eps)?;
+            }
+
+            let (xk_ptr, xv_ptr) = if shared_qkv_in { (at(l.xq), at(l.xq)) } else { (at(l.xk), at(l.xv)) };
+            g.gemm_dense(&ik.q, t, at(l.xq), ne, at(l.q), nh * hd, 0)?;
+            g.gemm_dense(&ik.gate, t, at(l.xq), ne, at(l.gate), nh * hd, SAME_X)?;
+            g.gemm_dense(&ik.rel, t, at(l.xq), ne, at(l.r), nh * ic.d_rel, SAME_X)?;
+            g.gemm_dense(&ik.sink_proj, t, at(l.xq), ne, at(l.sinks), nh, SAME_X)?;
+            let kv_act = if shared_qkv_in { SAME_X } else { 0 };
+            g.gemm_dense(&ik.k, t, xk_ptr, ne, at(l.k), kv, kv_act)?;
+            if !ik.is_swa {
+                g.gemm_dense(ik.k_conv_proj.as_ref().unwrap(), t, xk_ptr, ne, at(l.dyn_k), nkv * ic.sconv_kernel, SAME_X)?;
+            }
+            g.gemm_dense(&ik.v, t, xv_ptr, ne, at(l.v), kv, kv_act)?;
+            if !ik.is_swa {
+                g.gemm_dense(ik.v_conv_proj.as_ref().unwrap(), t, xv_ptr, ne, at(l.dyn_v), nkv * ic.sconv_kernel, SAME_X)?;
+            }
+
+            let (dk_ptr, dv_ptr, nh_arg) = if ik.is_swa { (0, 0, 0) } else { (at(l.dyn_k), at(l.dyn_v), nkv) };
+            g.batch(&mut || {
+                g.inkling_sconv(at(l.k), ik.k_sconv[self.cur].addr(), ik.k_conv.ptr, dk_ptr, at(l.k2), kv, ic.sconv_kernel, nh_arg, t, 0, 0)?;
+                g.inkling_sconv(at(l.v), ik.v_sconv[self.cur].addr(), ik.v_conv.ptr, dv_ptr, at(l.v2), kv, ic.sconv_kernel, nh_arg, t, 0, 0)
+            })?;
+            let win = if ik.is_swa { ik.kv_cap } else { 0 };
+            let kv_cap_arg = if ik.is_swa { ik.kv_cap } else { 0 };
+            g.inkling_qkvr_kv(
+                at(l.q), at(l.k2), at(l.v2), at(l.r),
+                ik.q_clip.ptr, ik.rel_clip.ptr, ik.kc[self.cur].addr(), ik.vc[self.cur].addr(),
+                step, nh, nkv, hd, ic.d_rel, t,
+                ic.qk_l2_clip, ic.rel_l2_clip, eps, ic.log_scaling_n_floor, ic.log_scaling_alpha,
+                ik.is_swa, kv_cap_arg, false,
+            )?;
+            g.inkling_attn_prefill(
+                at(l.q), ik.kc[self.cur].addr(), ik.vc[self.cur].addr(), at(l.gate),
+                at(l.r), ik.rel_bias.ptr, at(l.sinks), at(l.att),
+                step, t, nh, nkv, hd, 1.0 / (hd as f32).sqrt(), win, kv_cap_arg, ik.rel_extent,
+            )?;
+            g.gemm_dense(&ik.o, t, at(l.att), nh * hd, at(l.mo), ne, 0)?;
+            g.inkling_sconv(at(l.mo), ik.attn_sconv[self.cur].addr(), ik.attn_post_conv.ptr, 0, at(l.mo2), ne, ic.sconv_kernel, 0, t, 0, 0)?;
+
+            if ip % ic.attn_res_block == 0 {
+                g.dtod(&pf.slab, 0, &pf.slab, 4 * (l.blocks + *n_blocks * b_stride), row_bytes)?;
+                *n_blocks += 1;
+                g.dtod(&pf.slab, 4 * l.mo2, &pf.slab, 0, row_bytes)?;
+            } else {
+                g.add(x, at(l.mo2), t * ne)?;
+            }
+
+            g.inkling_attn_res(at(l.blocks), 0, *n_blocks, x, ik.ffn_res_q.ptr, at(l.in3), ne, 1, t, b_stride, q_stride)?;
+            let ffn_in = if let Some(lc) = lc {
+                self.prefill_inkling_ctrl(lc, 3, at(l.in3), at(l.msgs) + 12 * q_stride as u64, at(l.xq), t, l)?;
+                at(l.xq)
+            } else {
+                at(l.in3)
+            };
+            g.rms_norm(ffn_in, ne, ik.ffn_norm.ptr, at(l.h), ne, ne, t, eps)?;
+            g.gemm_dense(router, t, at(l.h), ne, at(l.rl), c.n_expert, 0)?;
+            let bias_ptr = bias.as_ref().map_or(0, |b| b.ptr);
+            g.router_topk_bias(at(l.rl), c.n_expert, k, route_scale, pf.ints.addr(), at(l.wts), t, 2, bias_ptr)?;
+        }
+
+        // MoE routing + GPU resident / staged or CPU hybrid misses
+        let ids = self.gpu.get::<i32>(&self.pf.as_ref().unwrap().ints, 0, t * k)?;
+        if let Some(&bad) = ids.iter().find(|&&e| e < 0 || e as usize >= c.n_expert) {
+            anyhow::bail!("prefill: router gave expert id {bad} at layer {il}, chunk of {t} tokens from position {}", self.pos);
+        }
+        let cache = self.cache.as_mut().unwrap();
+        cache.record_prompt(il, &ids);
+
+        let mut off = vec![0usize; c.n_expert + 1];
+        for &e in &ids { off[e as usize + 1] += 1; }
+        for e in 0..c.n_expert { off[e + 1] += off[e]; }
+        let (mut fill, mut xrow, mut inv) = (off.clone(), vec![0i32; t * k], vec![0i32; t * k]);
+        for (i, &e) in ids.iter().enumerate() {
+            let s = &mut fill[e as usize];
+            xrow[*s] = (i / k) as i32;
+            inv[i] = *s as i32;
+            *s += 1;
+        }
+        let lx = cache.layer(il).unwrap();
+        let (pool, stride) = cache.base(lx);
+        let [mg, mu, md] = lx.mats;
+        let fused_gu = lx.fused_gu;
+        let used = |e: &usize| off[e + 1] > off[*e];
+        let missed: Vec<usize> = (0..c.n_expert).filter(used).filter(|&e| cache.slot(il, e) < 0).collect();
+        let res: Vec<(usize, [u64; 3])> = (0..c.n_expert).filter(used)
+            .filter_map(|e| { let s = cache.slot(il, e); (s >= 0).then(|| (e, lx.mats.each_ref().map(|m| pool + (s as usize * stride + m.off) as u64))) }).collect();
+
+        let g = &self.gpu;
+        let pf = self.pf.as_ref().unwrap();
+        let hx = at(l.h);
+
+        if cpu_moe_pf {
+            let wts_host = if !missed.is_empty() { g.get::<f32>(&pf.slab, l.wts, t * k)? } else { Vec::new() };
+            let h_host = if !missed.is_empty() { g.get::<f32>(&pf.slab, l.h, t * ne)? } else { Vec::new() };
+
+            // Launch GPU GEMMs for resident experts first so they overlap with CPU misses below.
+            if !res.is_empty() {
+                if !missed.is_empty() {
+                    let mut wts_res = wts_host.clone();
+                    for (i, &e) in ids.iter().enumerate() {
+                        if self.cache.as_ref().unwrap().slot(il, e as usize) < 0 { wts_res[i] = 0.0; }
+                    }
+                    g.put(&wts_res, &pf.slab, l.wts)?;
+                }
+                g.put(&xrow, &pf.ints, n * k)?;
+                g.put(&inv, &pf.ints, 2 * n * k)?;
+                let mut tiles = Vec::new();
+                let push = |tiles: &mut Vec<u64>, grp: &[(usize, [u64; 3])], mi: usize, base_off: usize| {
+                    let start = tiles.len() / 2;
+                    for &(e, w) in grp {
+                        for m0 in (off[e]..off[e + 1]).step_by(GEMM_BM) {
+                            tiles.extend([w[mi], (m0 - base_off) as u64 | (GEMM_BM.min(off[e + 1] - m0) as u64) << 32]);
+                        }
+                    }
+                    (start, tiles.len() / 2 - start)
+                };
+                let tg = push(&mut tiles, &res, 0, 0);
+                let tu = push(&mut tiles, &res, 1, 0);
+                let (lo, hi) = (off[res[0].0], off[res[res.len() - 1].0 + 1]);
+                let td = push(&mut tiles, &res, 2, lo);
+                anyhow::ensure!(8 * tiles.len() <= pf.tiles.len(), "prefill tile list overflow");
+                g.put(&tiles, &pf.tiles, 0)?;
+                let tp = |s: usize| pf.tiles.addr() + 16 * s as u64;
+                let xrow_d = pf.ints.addr() + 4 * (n * k) as u64;
+                g.gemm(mg.ty, mg.rows, mg.cols, tp(tg.0), tg.1, hx, ne, t, xrow_d, at(l.ge), c.n_ff_exp, 0)?;
+                g.gemm(mu.ty, mu.rows, mu.cols, tp(tu.0), tu.1, hx, ne, t, xrow_d, at(l.ue), c.n_ff_exp, SAME_X)?;
+                let ge_p = at(l.ge) + (4 * lo * c.n_ff_exp) as u64;
+                let ue_p = at(l.ue) + (4 * lo * c.n_ff_exp) as u64;
+                g.inkling_situ_q(ge_p, ue_p, c.n_ff_exp, hi - lo, 0, ic.situ_beta, ic.situ_linear_beta)?;
+                g.gemm(md.ty, md.rows, md.cols, tp(td.0), td.1, ge_p, c.n_ff_exp, hi - lo, 0, at(l.ye) + (4 * lo * ne) as u64, ne, 0)?;
+                g.moe_combine_seq_ov(at(l.moe_mo), at(l.ye), at(l.wts), pf.ints.addr() + 4 * (2 * n * k) as u64, k, 0, 0, ne, t, true)?;
+                g.kick()?;
+            }
+
+            if !missed.is_empty() {
+                let h_rows: Vec<Vec<f32>> = (0..t).map(|r| h_host[r * ne..(r + 1) * ne].to_vec()).collect();
+                let mut sels: Vec<Vec<(usize, f32)>> = vec![Vec::new(); t];
+                let ca = self.cache.as_ref().unwrap();
+                for (i, &e) in ids.iter().enumerate() {
+                    if ca.slot(il, e as usize) < 0 {
+                        sels[i / k].push((e as usize, wts_host[i]));
+                    }
+                }
+                let ys = crate::cpu_moe::experts_multi(self.m, il, &h_rows, &sels);
+                let mut flat = Vec::with_capacity(t * ne);
+                for y in &ys { flat.extend_from_slice(y); }
+                if res.is_empty() {
+                    g.put(&flat, &pf.slab, l.moe_mo)?;
+                } else {
+                    g.put(&flat, &pf.slab, l.moe_mo2)?;
+                    g.add(at(l.moe_mo), at(l.moe_mo2), t * ne)?;
+                }
+            }
+        } else {
+            g.put(&xrow, &pf.ints, n * k)?;
+            g.put(&inv, &pf.ints, 2 * n * k)?;
+            let gu_bytes = mg.bytes + mu.bytes;
+            let gu_section = (stage_n * gu_bytes).next_multiple_of(16);
+            if let Some(pre) = pre {
+                if fused_gu {
+                    let gu = self.m.w.phys(ip, "ffn_gate_up_exps.weight")?;
+                    let dn = self.m.w.phys(ip, "ffn_down_exps.weight")?;
+                    let mut reqs = Vec::new();
+                    for grp in missed.chunks(stage_n) {
+                        for run in grp.chunk_by(|a, b| *b == a + 1) {
+                            reqs.push((gu.data.as_ptr() as usize + run[0] * gu_bytes, run.len() * gu_bytes));
+                        }
+                        for run in grp.chunk_by(|a, b| *b == a + 1) {
+                            reqs.push((dn.data.as_ptr() as usize + run[0] * md.bytes, run.len() * md.bytes));
+                        }
+                    }
+                    pre.send(reqs);
+                } else {
+                    let w: Vec<_> = MATS.iter().map(|name| self.m.w.phys(ip, name)).collect::<anyhow::Result<_>>()?;
+                    pre.send(missed.chunks(stage_n).flat_map(|grp| w.iter().zip(&lx.mats).flat_map(move |(w, mat)| grp.chunk_by(|a, b| *b == a + 1)
+                        .map(move |run| (w.data.as_ptr() as usize + run[0] * mat.bytes, run.len() * mat.bytes)))).collect());
+                }
+            }
+            let sp = pf.staging.addr();
+            let half = |j: usize| j % 3 * pf.staging.len() / 3;
+            let staged: Vec<Vec<(usize, [u64; 3])>> = missed.chunks(stage_n).enumerate().map(|(j, grp)| {
+                grp.iter().enumerate().map(|(i, &e)| {
+                    if fused_gu {
+                        let g_ptr = sp + (half(j) + i * gu_bytes) as u64;
+                        let u_ptr = g_ptr + mg.bytes as u64;
+                        let d_ptr = sp + (half(j) + gu_section + i * md.bytes) as u64;
+                        (e, [g_ptr, u_ptr, d_ptr])
+                    } else {
+                        (e, lx.mats.each_ref().map(|m| sp + (half(j) + stage_n * m.off + i * m.bytes) as u64))
+                    }
+                }).collect()
+            }).collect();
+
+            let ns = if g.beside_overlaps() { staged.len().max(1) } else { 1 };
+            let total_res = res.iter().map(|r| off[r.0 + 1] - off[r.0]).sum::<usize>().max(1);
+            let mut chunks = vec![Vec::new(); ns];
+            let mut acc = 0;
+            for &r in &res {
+                chunks[(acc * ns / total_res).min(ns - 1)].push(r);
+                acc += off[r.0 + 1] - off[r.0];
+            }
+            let mut chunks = chunks.into_iter();
+            let mut groups = vec![];
+            let mut steps = vec![];
+            for s in 0..staged.len() + 2 {
+                let g0 = groups.len();
+                groups.extend(s.checked_sub(2).and_then(|j| staged.get(j)).cloned());
+                groups.extend(chunks.next());
+                steps.push((g0..groups.len(), (s < staged.len()).then_some(s)));
+            }
+            let mut tiles = Vec::new();
+            let push = |tiles: &mut Vec<u64>, grp: &[(usize, [u64; 3])], mi: usize, base_off: usize| {
+                let start = tiles.len() / 2;
+                for &(e, w) in grp {
+                    for m0 in (off[e]..off[e + 1]).step_by(GEMM_BM) {
+                        tiles.extend([w[mi], (m0 - base_off) as u64 | (GEMM_BM.min(off[e + 1] - m0) as u64) << 32]);
+                    }
+                }
+                (start, tiles.len() / 2 - start)
+            };
+            let mut spans = Vec::new();
+            for (gs, _) in &steps {
+                let gu = [0, 1].map(|mi| { let s = tiles.len() / 2; for gi in gs.clone() { push(&mut tiles, &groups[gi], mi, 0); } (s, tiles.len() / 2 - s) });
+                let downs: Vec<_> = gs.clone().filter(|&gi| !groups[gi].is_empty()).map(|gi| {
+                    let grp = &groups[gi];
+                    let (lo, hi) = (off[grp[0].0], off[grp[grp.len() - 1].0 + 1]);
+                    (push(&mut tiles, grp, 2, lo), lo, hi)
+                }).collect();
+                spans.push((gu, downs));
+            }
+            anyhow::ensure!(8 * tiles.len() <= pf.tiles.len(), "prefill tile list overflow");
+            g.put(&tiles, &pf.tiles, 0)?;
+            let tp = |s: usize| pf.tiles.addr() + 16 * s as u64;
+            let xrow_d = pf.ints.addr() + 4 * (n * k) as u64;
+            let copy = |j: usize| -> anyhow::Result<()> {
+                let grp = &staged[j];
+                if fused_gu {
+                    let gu = self.m.w.phys(ip, "ffn_gate_up_exps.weight")?;
+                    let dn = self.m.w.phys(ip, "ffn_down_exps.weight")?;
+                    let mut i = 0;
+                    for run in grp.chunk_by(|a, b| b.0 == a.0 + 1) {
+                        let e = run[0].0;
+                        g.htod(&gu.data[e * gu_bytes..(e + run.len()) * gu_bytes], &pf.staging, half(j) + i * gu_bytes)?;
+                        i += run.len();
+                    }
+                    let mut i = 0;
+                    for run in grp.chunk_by(|a, b| b.0 == a.0 + 1) {
+                        let e = run[0].0;
+                        g.htod(&dn.data[e * md.bytes..(e + run.len()) * md.bytes], &pf.staging, half(j) + gu_section + i * md.bytes)?;
+                        i += run.len();
+                    }
+                } else {
+                    for (name, mat) in MATS.iter().zip(&lx.mats) {
+                        let w = self.m.w.phys(ip, name)?;
+                        let mut i = 0;
+                        for run in grp.chunk_by(|a, b| b.0 == a.0 + 1) {
+                            let e = run[0].0;
+                            g.htod(&w.data[e * mat.bytes..(e + run.len()) * mat.bytes], &pf.staging, half(j) + stage_n * mat.off + i * mat.bytes)?;
+                            i += run.len();
+                        }
+                    }
+                }
+                Ok(())
+            };
+            let mut first_gu = true;
+            for ((_, cp), (gu, downs)) in steps.iter().zip(&spans) {
+                g.beside(&mut || {
+                    if gu[0].1 > 0 {
+                        let act_g = if first_gu { first_gu = false; 0 } else { SAME_X };
+                        g.gemm(mg.ty, mg.rows, mg.cols, tp(gu[0].0), gu[0].1, hx, ne, t, xrow_d, at(l.ge), c.n_ff_exp, act_g)?;
+                        g.gemm(mu.ty, mu.rows, mu.cols, tp(gu[1].0), gu[1].1, hx, ne, t, xrow_d, at(l.ue), c.n_ff_exp, SAME_X)?;
+                    }
+                    for &((s0, n0), lo, hi) in downs {
+                        let ge_p = at(l.ge) + (4 * lo * c.n_ff_exp) as u64;
+                        let ue_p = at(l.ue) + (4 * lo * c.n_ff_exp) as u64;
+                        g.inkling_situ_q(ge_p, ue_p, c.n_ff_exp, hi - lo, 0, ic.situ_beta, ic.situ_linear_beta)?;
+                        g.gemm(md.ty, md.rows, md.cols, tp(s0), n0, ge_p, c.n_ff_exp, hi - lo, 0, at(l.ye) + (4 * lo * ne) as u64, ne, 0)?;
+                    }
+                    if let Some(j) = *cp { copy(j)?; }
+                    Ok(())
+                })?;
+            }
+            g.beside_join()?;
+            g.moe_combine_seq_ov(at(l.moe_mo), at(l.ye), at(l.wts), pf.ints.addr() + 4 * (2 * n * k) as u64, k, 0, 0, ne, t, true)?;
+        }
+
+        // FFN post sconv + add + optional DFlash feature capture
+        let ly = &self.layers[il - self.first];
+        let Mixer::Inkling(ik) = &ly.mixer else { unreachable!() };
+        g.inkling_sconv(at(l.moe_mo), ik.ffn_sconv[self.cur].addr(), ik.ffn_post_conv.ptr, 0, at(l.moe_mo2), ne, ic.sconv_kernel, 0, t, 0, 0)?;
+        g.add(x, at(l.moe_mo2), t * ne)?;
+        if let (Some(dff), Some(df)) = (&pf.dflash_feat, self.dflash.as_ref()) {
+            if let Some(idx) = df.cfg.target_layer_ids.iter().position(|&tl| tl == il) {
+                let n_ids = df.cfg.target_layer_ids.len();
+                for r in 0..t {
+                    g.dtod(&pf.slab, 4 * r * ne, dff, 4 * (r * n_ids + idx) * ne, 4 * ne)?;
+                }
+            }
+        }
+        g.kick()
+    }
+
+    fn prefill_inkling_chunk(&mut self, toks: &[u32]) -> anyhow::Result<()> {
+        self.dflash_commit_ctx()?;
+        let pre = self.cache.is_some().then(Prefetch::start);
+        let emb: Vec<f32> = toks.iter().flat_map(|&tk| self.m.inkling_embed(tk)).collect();
+        let (t, ne, loop_start, loop_end, loop_count, n_phys) = {
+            let ic = self.m.cfg.inkling.as_ref().unwrap();
+            (toks.len(), self.m.cfg.n_embd, ic.loop_start, ic.loop_end, ic.loop_count, self.m.cfg.n_phys)
+        };
+        let b_stride = t * ne;
+        let q_stride = t * ne;
+        let row_bytes = 4 * t * ne;
+        let l = self.pf.as_ref().unwrap().ik.unwrap();
+        {
+            let pf = self.pf.as_ref().unwrap();
+            self.gpu.put(&emb, &pf.slab, 0)?;
+            self.gpu.put(&[self.pos as i32, 0], &self.step_buf, 0)?;
+        }
+
+        let mut n_blocks = 0usize;
+        for il in 0..loop_start {
+            self.prefill_inkling_layer(il, il, None, t, &mut n_blocks, pre.as_ref())?;
+        }
+        let n_pre_blocks = n_blocks;
+        {
+            let pf = self.pf.as_ref().unwrap();
+            if n_pre_blocks > 0 {
+                self.gpu.dtod(&pf.slab, 4 * l.blocks, &pf.slab, 4 * l.pre_blocks, 4 * n_pre_blocks * b_stride)?;
+            }
+            self.gpu.dtod(&pf.slab, 0, &pf.slab, 4 * l.pre_cur, row_bytes)?;
+        }
+        let loop_len = loop_end - loop_start;
+        let mut n_bank = 0usize;
+        for pass in 0..loop_count {
+            if pass > 0 {
+                let start = n_pre_blocks + 1;
+                n_bank = n_blocks.saturating_sub(start);
+                let pf = self.pf.as_ref().unwrap();
+                if n_bank > 0 {
+                    self.gpu.dtod(&pf.slab, 4 * (l.blocks + start * b_stride), &pf.slab, 4 * l.prev_blocks, 4 * n_bank * b_stride)?;
+                }
+                self.gpu.dtod(&pf.slab, 0, &pf.slab, 4 * l.prev_cur, row_bytes)?;
+                n_blocks = n_pre_blocks;
+                if n_pre_blocks > 0 {
+                    self.gpu.dtod(&pf.slab, 4 * l.pre_blocks, &pf.slab, 4 * l.blocks, 4 * n_pre_blocks * b_stride)?;
+                }
+                self.gpu.dtod(&pf.slab, 4 * l.pre_cur, &pf.slab, 0, row_bytes)?;
+            }
+            for li in 0..loop_len {
+                let ip = loop_start + li;
+                let il = loop_start + pass * loop_len + li;
+                if pass > 0 {
+                    let pf = self.pf.as_ref().unwrap();
+                    let base = pf.slab.addr();
+                    let at = |o: usize| base + 4 * o as u64;
+                    self.gpu.inkling_attn_res(at(l.prev_blocks), 0, n_bank, at(l.prev_cur), self.inkling_loop[li].msg_query.ptr, at(l.msgs), ne, 4, t, b_stride, q_stride)?;
+                }
+                self.prefill_inkling_layer(il, ip, (pass > 0).then_some(li), t, &mut n_blocks, pre.as_ref())?;
+            }
+        }
+        let post_base = loop_start + loop_count * loop_len;
+        for (i, ip) in (loop_end..n_phys).enumerate() {
+            self.prefill_inkling_layer(post_base + i, ip, None, t, &mut n_blocks, pre.as_ref())?;
+        }
+
+        // Output attention-over-depth: place last token's pre-norm vector into `self.x` row 0 for `prefill_with`.
+        {
+            let pf = self.pf.as_ref().unwrap();
+            let base = pf.slab.addr();
+            let at = |o: usize| base + 4 * o as u64;
+            let g = &self.gpu;
+            g.inkling_attn_res(at(l.blocks), 0, n_blocks, at(0), self.inkling_out_res_q.as_ref().unwrap().ptr, at(l.in3), ne, 1, t, b_stride, q_stride)?;
+            g.dtod(&pf.slab, 4 * (l.in3 + (t - 1) * ne), &self.x, 0, 4 * ne)?;
+            if let (Some(dff), Some(df)) = (&pf.dflash_feat, self.dflash.as_ref()) {
+                let n_ids = df.cfg.target_layer_ids.len();
+                if let Some(idx) = df.cfg.target_layer_ids.iter().position(|&tl| tl == self.m.cfg.n_layer) {
+                    g.rms_norm(at(l.in3), ne, self.output_norm.as_ref().unwrap().ptr, at(l.h), ne, ne, t, self.m.cfg.eps)?;
+                    for r in 0..t {
+                        g.dtod(&pf.slab, 4 * (l.h + r * ne), dff, 4 * (r * n_ids + idx) * ne, 4 * ne)?;
+                    }
+                }
+                let dc = &df.cfg;
+                let (df_ne, df_nkv, df_hd, df_eps) = (dc.n_embd, dc.n_head_kv, dc.head_dim, dc.eps);
+                let df_kv = df_nkv * df_hd;
+                g.gemm_dense(&df.fc, t, dff.addr(), n_ids * ne, at(l.xq), df_ne, 0)?;
+                g.rms_norm(at(l.xq), df_ne, df.hidden_norm.ptr, at(l.h), df_ne, df_ne, t, df_eps)?;
+                g.put(&[df.pos as i32, 0], &df.ctx_step, 0)?;
+                for (li, dl) in df.layers.iter().enumerate() {
+                    let first_act = if li == 0 { 0 } else { SAME_X };
+                    g.gemm_dense(&dl.k, t, at(l.h), df_ne, at(l.k), df_kv, first_act)?;
+                    g.gemm_dense(&dl.v, t, at(l.h), df_ne, at(l.v), df_kv, SAME_X)?;
+                    g.rms_norm_rope_kv(
+                        at(l.k), df_hd, dl.kn.ptr, at(l.k2),
+                        df_hd, t * df_nkv, df_eps, df_nkv, dc.n_rot, df.ctx_step.addr(), dc.rope_base,
+                        at(l.v), dl.kc[self.cur].addr(), dl.vc[self.cur].addr(),
+                    )?;
+                }
+            }
+        }
+        if let Some(df) = self.dflash.as_mut() {
+            df.pos += t;
+            df.pend_ctx = 0;
+        }
+        self.pos += toks.len();
+        Ok(())
     }
 
     /// `step_rows` for up to `batch_cap` distinct slots, on the GEMM kernels of prefill: one decode step a row, each

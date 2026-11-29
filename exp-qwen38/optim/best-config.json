@@ -1,0 +1,44 @@
+{
+  "binary": "target/release/rustingstrata",
+  "prompt": "prompt_short.txt",
+  "flags": [
+    "--kv",
+    "q8",
+    "--ctx",
+    "16384",
+    "--chunk",
+    "1024",
+    "--mtp",
+    "1",
+    "--spec-type",
+    "none",
+    "--vram-margin",
+    "64",
+    "--threads",
+    "8",
+    "-n",
+    "192"
+  ],
+  "env": {
+    "STRATA_AVX512": "1",
+    "STRATA_GEMM_FMA": "1",
+    "STRATA_CUDA_MTP_SHORTLIST": "1"
+  },
+  "samples": 6,
+  "model": "/media/helton/arquivos/model/Qwen3.8-35B-A3B-Q4_K_M.gguf",
+  "model_size_bytes": 21713462944,
+  "binary_sha256": "e83fa5a20331dcbaf1ec66da85087431f9c0b4b3ad9ea06c74e5fa9fef47edb0",
+  "profile_sha256": "bcdce522b658c387023627731e9345a65a3e2c73deb7c1afee751afae059d82b",
+  "gpu": "NVIDIA GeForce GTX 1650, sm_75, 4096 MiB",
+  "metrics": {
+    "decode_short_tok_s": 41.09,
+    "prefill_4744_tok_s": 111.09,
+    "decode_after_4744_tok_s": 35.75,
+    "peak_vram_mib": 3651,
+    "needle_tokens": [
+      8955,
+      14995
+    ],
+    "needle_recovered": true
+  }
+}

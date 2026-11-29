@@ -241,7 +241,7 @@ impl Runner<'_> {
     fn chat(&mut self, tok: &Tokenizer, prompt: &str, history: &str, system: &str) -> anyhow::Result<(Vec<u32>, Vec<f32>, usize)> {
         let ids = tok.encode(prompt)?;
         let h = tok.encode(history)?;
-        let keep = if ids.starts_with(&h) { h.len() } else { 0 };
+        let keep = if ids.starts_with(&h) { h.len().min(ids.len().saturating_sub(1)) } else { 0 };
         let s = if system.is_empty() { vec![] } else { tok.encode(system)? };
         let sys = if ids.starts_with(&s) && s.len() <= keep { s.len() } else { 0 };
         let (logits, reused) = match self {
@@ -404,7 +404,8 @@ impl Engine {
         }
         let mut ngram_cfg = self.ngram_config()?;
         ngram_cfg.n_vocab = m.cfg.n_vocab;
-        self.chunk.get_or_insert(get("chunk").unwrap_or(4096));
+        let default_chunk = if m.cfg.inkling.is_some() { 512 } else { 4096 };
+        self.chunk.get_or_insert(get("chunk").unwrap_or(default_chunk));
         if let Some(df) = &m.cfg.dflash {
             if self.mtp.is_none() {
                 self.mtp = Some(df.block_size.saturating_sub(1).max(1));
@@ -2800,10 +2801,10 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, l: Option<&mut Lo
             let mut cached = 0;
             let mut k = 0;  // tokens decoded
             let mut opened = false;  // Messages API stream: the text block has started
-            let mut hold = Hold::new(tools, req.stop);
+            let mut hold = Hold::new(tools, req.stop).tagged(tpl.call_tag());
             // A prompt that ends in an open think block makes the reply start with reasoning, up to `</think>`.
             let think_open = prompt.trim_end().ends_with("<think>");
-            let mut think = Think::new(think_open);
+            let mut think = if tpl == Template::Inkling { Think::inkling() } else { Think::new(think_open) };
             let n_system = tok.encode(&system)?.len();
             let (mut t0, mut t1) = (Instant::now(), Instant::now());
             // Under `--parallel` a request is busy (and its prefill timed) from when the model takes it, not while it
@@ -2962,7 +2963,7 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, l: Option<&mut Lo
                 Ok(write!(w, "data: {last}\n\ndata: [DONE]\n\n")?)
             } else {
                 let message = match &calls { Some(c) => calls_json(c, false), None => {
-                    let mut th = Think::new(think_open);
+                    let mut th = if tpl == Template::Inkling { Think::inkling() } else { Think::new(think_open) };
                     let (mut r, mut a) = th.feed(&hold.text);
                     let (r2, a2) = th.finish();
                     r += &r2; a += &a2;

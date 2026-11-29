@@ -214,6 +214,9 @@ pub enum Template {
     /// Recursive Flint: `<|system|>`/`<|user|>`/`<|assistant|>`/`<|observation|>` turns and compact
     /// `<tool_call>name<arg_key>..</arg_key><arg_value>..</arg_value></tool_call>` calls.
     Flint,
+    /// Inkling-2 / Inkling-2-Loop: `<|message_system|>`/`<|message_user|>`/`<|message_model|>`/`<|message_tool|>`
+    /// with `<|content_thinking|>`, `<|content_text|>`, `<|content_invoke_tool_json|>` and `<|end_message|>`.
+    Inkling,
 }
 
 const XML_RULES: &str = "\n\nIf you choose to call a function ONLY reply in the following format with NO suffix:\n\n<tool_call>\n<function=example_function_name>\n<parameter=example_parameter_1>\nvalue_1\n</parameter>\n<parameter=example_parameter_2>\nThis is the value for the second parameter\nthat can span\nmultiple lines\n</parameter>\n</function>\n</tool_call>\n\n<IMPORTANT>\nReminder:\n- Function calls MUST follow the specified format: an inner <function=...></function> block must be nested within <tool_call></tool_call> XML tags\n- Required parameters MUST be specified\n- You may provide optional reasoning for your function call in natural language BEFORE the function call, but NOT after\n- If there is no function call available, answer the question like normal with your current knowledge and do not tell the user about function calls\n</IMPORTANT>";
@@ -224,6 +227,135 @@ const TAG: &str = "<tool_call>";
 const DS_TOOLS_HEAD: &str = "## Tools\n\nYou have access to a set of tools to help answer the user's question. You can invoke tools by writing a \"<｜DSML｜ calls>\" block like the following:\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"$TOOL_NAME\">\n<｜DSML｜ parameter name=\"$PARAMETER_NAME\" string=\"true|false\">$PARAMETER_VALUE</｜DSML｜ parameter>\n...\n</｜DSML｜ invoke>\n<｜DSML｜ invoke name=\"$TOOL_NAME2\">\n...\n</｜DSML｜ invoke>\n</｜DSML｜ calls>\n\nString parameters should be specified as is and set `string=\"true\"`. For all other types (numbers, booleans, arrays, objects), pass the value in JSON format and set `string=\"false\"`.\n\nIf thinking_mode is enabled (triggered by <think>), you MUST output your complete reasoning inside <think>...</think> BEFORE any tool calls or final response.\n\nOtherwise, output directly after </think> with tool calls or final response.\n\n### Available Tool Schemas\n\n";
 const DS_TOOLS_TAIL: &str = "\n\nYou MUST strictly follow the above defined tool name and parameter schemas to invoke tool calls.\n";
 const DS_CALLS: &str = "<｜DSML｜ calls>";
+const INKLING_CALL: &str = "<|content_invoke_tool_json|>";
+
+/// Compact sorted JSON matching Jinja `tojson(sort_keys=true, separators=(",", ":"))` for Inkling-2 tool declarations.
+fn dump_compact_sorted(v: &Json, s: &mut String) {
+    match v {
+        Json::Null => s.push_str("null"),
+        Json::Bool(b) => s.push_str(if *b { "true" } else { "false" }),
+        Json::Num(n) => s.push_str(&num(n)),
+        Json::Str(x) => s.push_str(&serde_json::to_string(x).unwrap()),
+        Json::Arr(a) => {
+            s.push('[');
+            for (i, it) in a.iter().enumerate() {
+                if i > 0 { s.push(','); }
+                dump_compact_sorted(it, s);
+            }
+            s.push(']');
+        }
+        Json::Obj(o) => {
+            let mut sorted: Vec<&(String, Json)> = o.iter().collect();
+            sorted.sort_by(|a, b| a.0.cmp(&b.0));
+            s.push('{');
+            for (i, (k, val)) in sorted.iter().enumerate() {
+                if i > 0 { s.push(','); }
+                s.push_str(&serde_json::to_string(k).unwrap());
+                s.push(':');
+                dump_compact_sorted(val, s);
+            }
+            s.push('}');
+        }
+    }
+}
+
+/// Inkling-2-Loop chat template: matches the GGUF's `tokenizer.chat_template`.
+fn render_inkling(msgs: &[Msg], tools: &[Json], think: bool, _generate: bool) -> String {
+    let mut s = String::new();
+    let emit_effort = |s: &mut String| {
+        *s += "<|message_system|><|content_text|>Thinking effort level: ";
+        *s += if think { "0.9" } else { "0" };
+        *s += "<|end_message|>";
+    };
+    if !tools.is_empty() {
+        s += "<|message_system|>tool_declare<|content_xml|>";
+        let specs: Vec<Json> = tools.iter().map(|t| {
+            let f = t.get("function");
+            Json::Obj(vec![
+                ("description".into(), if matches!(f.get("description"), Json::Null) { Json::Str(String::new()) } else { f.get("description").clone() }),
+                ("name".into(), f.get("name").clone()),
+                ("parameters".into(), if matches!(f.get("parameters"), Json::Null) { Json::Obj(vec![]) } else { f.get("parameters").clone() }),
+                ("type".into(), Json::Str(t.get("type").as_str().unwrap_or("function").into())),
+            ])
+        }).collect();
+        dump_compact_sorted(&Json::Arr(specs), &mut s);
+        s += "<|end_message|>";
+    }
+    let mut effort_emitted = false;
+    for m in msgs {
+        if !effort_emitted && m.role != "system" {
+            emit_effort(&mut s);
+            effort_emitted = true;
+        }
+        let rtok = match m.role.as_str() {
+            "user" => "<|message_user|>",
+            "assistant" => "<|message_model|>",
+            "system" => "<|message_system|>",
+            "tool" => "<|message_tool|>",
+            _ => continue,
+        };
+        if m.role == "assistant" {
+            let (r, c) = split_think(m, &m.content);
+            let reasoning = m.reasoning.as_deref().unwrap_or(r);
+            if !reasoning.is_empty() {
+                s += rtok;
+                s += "<|content_thinking|>";
+                s += reasoning;
+                s += "<|end_message|>";
+            }
+            if !c.is_empty() || (m.calls.is_empty() && reasoning.is_empty()) {
+                s += rtok;
+                s += "<|content_text|>";
+                s += c;
+                s += "<|end_message|>";
+            }
+            for call in &m.calls {
+                s += "<|message_model|>";
+                s += &call.name;
+                s += INKLING_CALL;
+                s += "{\"name\":";
+                s += &serde_json::to_string(&call.name).unwrap();
+                s += ",\"args\":";
+                dump_compact_sorted(&call.args, &mut s);
+                s += "}<|end_message|>";
+            }
+            s += "<|content_model_end_sampling|>";
+        } else {
+            s += rtok;
+            s += "<|content_text|>";
+            s += &m.content;
+            s += "<|end_message|>";
+        }
+    }
+    if !effort_emitted {
+        emit_effort(&mut s);
+    }
+    s
+}
+
+/// Inkling-2 tool calls: `<|message_model|>NAME<|content_invoke_tool_json|>{"name":...,"args":{...}}<|end_message|>`.
+fn inkling_calls(text: &str) -> Option<(String, Vec<(String, String)>)> {
+    let first_tag = text.find(INKLING_CALL)?;
+    let start = text[..first_tag].rfind("<|message_model|>").unwrap_or(first_tag);
+    let mut rest = &text[start..];
+    let mut calls = Vec::new();
+    while let Some(pos) = rest.find(INKLING_CALL) {
+        let after = &rest[pos + INKLING_CALL.len()..];
+        let (json_str, tail) = after.split_once("<|end_message|>")?;
+        let v: Json = serde_json::from_str(json_str.trim()).ok()?;
+        let name = v.get("name").as_str()?.to_string();
+        let args = v.get("args");
+        let Json::Obj(_) = args else { return None };
+        calls.push((name, args.dump()));
+        rest = tail;
+    }
+    if calls.is_empty() { return None; }
+    let mut th = Think::inkling();
+    let (mut _r, mut a) = th.feed(&text[..start]);
+    let (_, a2) = th.finish();
+    a += &a2;
+    Some((a.trim_end().to_string(), calls))
+}
 
 /// DeepSeek-V4.1 (Unsloth template): tool results merge into the user turn, the tools go after the system text
 /// (a new empty system message when there is none), and tools anywhere keep the reasoning of earlier turns.
@@ -417,6 +549,7 @@ impl Template {
     /// The family of a GGUF's `tokenizer.chat_template`. Files without one get Qwen3.6's format.
     pub fn detect(src: Option<&str>) -> Template {
         match src {
+            Some(s) if s.contains("<|message_user|>") && s.contains("<|content_model_end_sampling|>") => Template::Inkling,
             Some(s) if s.contains("｜DSML｜") => Template::Ds,
             Some(s) if s.contains("<|observation|>") && s.contains("<|begin_of_text|>") => Template::Flint,
             Some(s) if !s.contains("<function=") && s.contains(TAG) => Template::Json { reasoning: s.contains("reasoning_content") },
@@ -434,6 +567,7 @@ impl Template {
             if i + 1 == msgs.len() || msgs[i + 1].role != "tool" { *s += "<|im_end|>\n"; }
         };
         match *self {
+            Template::Inkling => s += &render_inkling(msgs, tools, think, generate),
             Template::Flint => s += &render_flint(msgs, tools, generate),
             Template::Ds => s += &render_ds(msgs, tools, think, preserve, generate),
             Template::Xml => {
@@ -531,12 +665,23 @@ impl Template {
     pub fn render_open(&self, msgs: &[Msg], tools: &[Json], think: bool, preserve: bool) -> Option<String> {
         msgs.last().filter(|m| m.role == "assistant" && m.calls.is_empty())?;
         let s = self.render(msgs, tools, think, preserve, false);
-        let end = match self { Template::Ds => "<｜end▁of▁sentence｜>", Template::Flint => "", _ => "<|im_end|>\n" };
+        let end = match self {
+            Template::Inkling => "<|end_message|><|content_model_end_sampling|>",
+            Template::Ds => "<｜end▁of▁sentence｜>",
+            Template::Flint => "",
+            _ => "<|im_end|>\n",
+        };
         Some(s.strip_suffix(end).unwrap_or(&s).to_string())
     }
 
     /// The text that starts a tool call in a reply.
-    pub fn call_tag(&self) -> &'static str { if let Template::Ds = self { DS_CALLS } else { TAG } }
+    pub fn call_tag(&self) -> &'static str {
+        match self {
+            Template::Ds => DS_CALLS,
+            Template::Inkling => INKLING_CALL,
+            _ => TAG,
+        }
+    }
 
     /// Tool calls at the end of a reply: the text before them, and the name and arguments (JSON text) of each call.
     /// None when the reply has no call or a call is malformed; the reply then goes out as plain text.
@@ -545,6 +690,7 @@ impl Template {
     pub fn parse_calls(&self, text: &str, tools: &[Json]) -> Option<(String, Vec<(String, String)>)> {
         if let Template::Ds = self { return ds_calls(text); }
         if let Template::Flint = self { return flint_calls(text); }
+        if let Template::Inkling = self { return inkling_calls(text); }
         let start = text.find(TAG)?;
         let mut rest = &text[start..];
         let mut calls = Vec::new();
@@ -553,7 +699,7 @@ impl Template {
             if rest.is_empty() { break; }
             let inner;
             (inner, rest) = rest.strip_prefix(TAG)?.split_once("</tool_call>")?;
-            calls.push(match self { Template::Ds | Template::Flint => unreachable!(), Template::Xml => xml_call(inner, tools)?, Template::Json { .. } => json_call(inner)? });
+            calls.push(match self { Template::Ds | Template::Flint | Template::Inkling => unreachable!(), Template::Xml => xml_call(inner, tools)?, Template::Json { .. } => json_call(inner)? });
         }
         Some((text[..start].trim_end().to_string(), calls))
     }
@@ -666,16 +812,25 @@ impl Hold {
     pub fn rest(&self) -> &str { &self.text[self.sent..] }
 }
 
-/// Splits a reply that starts inside an open think block into reasoning and answer at `</think>`,
-/// holding back a tail that could still become the tag.
-pub struct Think { open: bool, lead: bool, buf: String }
+/// Splits a reply into reasoning and answer. Supports standard `<think>...</think>` blocks as well as
+/// Inkling-2 structured message tags (`<|message_model|>`, `<|content_thinking|>`, `<|content_text|>`, `<|end_message|>`).
+pub struct Think { open: bool, lead: bool, buf: String, inkling: bool, ink_mode: u8 }
 
 impl Think {
     const TAG: &'static str = "</think>";
-    pub fn new(open: bool) -> Think { Think { open, lead: false, buf: String::new() } }
+    const INK_TAGS: [&'static str; 5] = [
+        "<|message_model|>",
+        "<|content_thinking|>",
+        "<|content_text|>",
+        "<|end_message|>",
+        "<|content_model_end_sampling|>",
+    ];
+    pub fn new(open: bool) -> Think { Think { open, lead: false, buf: String::new(), inkling: false, ink_mode: 0 } }
+    pub fn inkling() -> Think { Think { open: false, lead: false, buf: String::new(), inkling: true, ink_mode: 0 } }
     /// (reasoning, answer) that are safe to send after adding `piece`.
     pub fn feed(&mut self, piece: &str) -> (String, String) {
         self.buf += piece;
+        if self.inkling { return self.feed_inkling(false); }
         if !self.open { let b = std::mem::take(&mut self.buf); return (String::new(), self.answer(b)); }
         if let Some(p) = self.buf.find(Self::TAG) {
             self.open = false;
@@ -692,6 +847,47 @@ impl Think {
         self.buf.drain(..cut);
         (r, String::new())
     }
+    fn feed_inkling(&mut self, flush: bool) -> (String, String) {
+        // ink_mode: 0 = between blocks (ignore/drop tag headers), 1 = thinking, 2 = text answer
+        let (mut r, mut a) = (String::new(), String::new());
+        loop {
+            let mut next_tag: Option<(usize, &str)> = None;
+            for tag in Self::INK_TAGS {
+                if let Some(p) = self.buf.find(tag) {
+                    if next_tag.is_none_or(|(bp, _)| p < bp) { next_tag = Some((p, tag)); }
+                }
+            }
+            if let Some((p, tag)) = next_tag {
+                let before = &self.buf[..p];
+                if !before.is_empty() {
+                    if self.ink_mode == 1 { r.push_str(before); }
+                    else if self.ink_mode == 2 { a.push_str(before); }
+                }
+                self.buf.drain(..p + tag.len());
+                match tag {
+                    "<|content_thinking|>" => self.ink_mode = 1,
+                    "<|content_text|>" => self.ink_mode = 2,
+                    "<|end_message|>" | "<|message_model|>" | "<|content_model_end_sampling|>" => self.ink_mode = 0,
+                    _ => {}
+                }
+                continue;
+            }
+            let keep = if flush { 0 } else {
+                Self::INK_TAGS.iter().flat_map(|t| (1..t.len()).map(move |k| &t[..k]))
+                    .filter(|pref| self.buf.ends_with(pref))
+                    .map(str::len).max().unwrap_or(0)
+            };
+            let cut = self.buf.len() - keep;
+            if cut > 0 {
+                let chunk = &self.buf[..cut];
+                if self.ink_mode == 1 { r.push_str(chunk); }
+                else if self.ink_mode == 2 { a.push_str(chunk); }
+                self.buf.drain(..cut);
+            }
+            break;
+        }
+        (r, a)
+    }
     /// The answer without the blank lines after `</think>`.
     fn answer(&mut self, a: String) -> String {
         if !self.lead { return a; }
@@ -701,6 +897,7 @@ impl Think {
     }
     /// What is still held when the reply ends.
     pub fn finish(&mut self) -> (String, String) {
+        if self.inkling { return self.feed_inkling(true); }
         let b = std::mem::take(&mut self.buf);
         if self.open { (b, String::new()) } else { (String::new(), self.answer(b)) }
     }

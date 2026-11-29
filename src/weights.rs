@@ -74,6 +74,9 @@ pub struct Weights<'a> {
     pub aux_g: Option<&'a Gguf>,
     aliases: &'static [(&'static str, &'static str)],
     phys_layer: Vec<usize>,
+    /// When true (`inkling2_loop`), `layer(il, s)` always maps `il -> phys_layer[il]` without probing `blk.{il}`,
+    /// avoiding collisions where virtual pass indices overlap post-loop physical block indices.
+    strict_phys: bool,
     /// Loader-owned overrides: synthesized `ssm_beta`/`ssm_alpha` and LoRA-baked tensors.
     pub built: HashMap<String, Tensor<'a>>,
     /// Heap storage the baked tensors in `built` point into. Kept beside `built` so a reload frees it instead of
@@ -94,6 +97,7 @@ impl<'a> Weights<'a> {
             aux_g,
             aliases: c.aliases,
             phys_layer: c.phys_layer.clone(),
+            strict_phys: c.inkling.is_some(),
             built: HashMap::new(),
             baked: HashMap::new(),
             lora_baked: std::collections::HashSet::new(),
@@ -186,9 +190,13 @@ impl<'a> Weights<'a> {
         })
     }
 
+    pub fn phys(&self, il_phys: usize, suffix: &str) -> anyhow::Result<Tensor<'a>> {
+        self.get(&format!("blk.{il_phys}.{suffix}"))
+    }
+
     pub fn layer(&self, il: usize, suffix: &str) -> anyhow::Result<Tensor<'a>> {
         let p = self.phys_layer.get(il).copied().unwrap_or(il);
-        if p != il
+        if !self.strict_phys && p != il
             && let Ok(t) = self.get(&format!("blk.{il}.{suffix}"))
         {
             return Ok(t);

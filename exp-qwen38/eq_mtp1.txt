@@ -1,0 +1,9 @@
+
+
+```rust
+//! Lock-free SPSC bounded ring buffer with cache-line padding,
+//! proper Acquire/Release memory ordering, and bulk operations.
+//!
+//! Design notes:
+//! - Capacity must be a power of two (mask-based indexing).
+//! - `head` is written by the producer

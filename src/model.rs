@@ -60,6 +60,9 @@ pub enum LayerState {
     Recurrent { conv: Vec<f32>, s: Vec<f32> },
     /// k, v: pos x n_head_kv x head_dim; ik: pos x idx_head_dim raw QSA indexer keys (empty without an indexer).
     Attn { k: Vec<f32>, v: Vec<f32>, ik: Vec<f32> },
+    /// Inkling-2-Loop: per-virtual-layer KV cache and shortconv histories. k/v store post-conv, post-clip, post-norm
+    /// KV as pos x n_head_kv x head_dim. sconv histories are last (kernel-1) inputs, oldest first.
+    Inkling { k: Vec<f32>, v: Vec<f32>, k_in: Vec<f32>, v_in: Vec<f32>, attn_sconv: Vec<f32>, ffn_sconv: Vec<f32> },
 }
 
 pub struct State {
@@ -76,12 +79,22 @@ pub struct State {
 impl State {
     pub fn new(c: &ModelConfig) -> State {
         let channels = c.ssm_d_inner + 2 * c.ssm_n_group * c.ssm_d_state;
-        let layers = c.layers.iter()
-            .map(|k| match k {
+        let layers = c.layers.iter().enumerate()
+            .map(|(_il, k)| match k {
                 LayerKind::Delta => LayerState::Recurrent {
                     conv: vec![0.0; (c.ssm_conv - 1) * channels],
                     s: vec![0.0; c.ssm_dt_rank * c.ssm_dv() * c.ssm_d_state],
                 },
+                LayerKind::Attn if c.inkling.is_some() => {
+                    let ik = c.inkling.as_ref().unwrap();
+                    let kv = c.n_head_kv * c.head_dim;
+                    let lags = ik.sconv_kernel.saturating_sub(1);
+                    LayerState::Inkling {
+                        k: Vec::new(), v: Vec::new(),
+                        k_in: vec![0.0; lags * kv], v_in: vec![0.0; lags * kv],
+                        attn_sconv: vec![0.0; lags * c.n_embd], ffn_sconv: vec![0.0; lags * c.n_embd],
+                    }
+                }
                 LayerKind::Attn => LayerState::Attn { k: Vec::new(), v: Vec::new(), ik: Vec::new() },
             })
             .collect();
@@ -344,7 +357,11 @@ impl<'a> Model<'a> {
     /// Run one token; returns logits and the last hidden state (before output_norm).
     pub fn step_h(&self, st: &mut State, token: u32) -> (Vec<f32>, Vec<f32>) {
         let rope_pos = st.rope_pos;
-        self.step_embed_h(st, self.embed(token), rope_pos, token)
+        if self.cfg.inkling.is_some() {
+            self.step_embed_h(st, self.inkling_embed(token), rope_pos, token)
+        } else {
+            self.step_embed_h(st, self.embed(token), rope_pos, token)
+        }
     }
 
     /// Feed a precomputed input embedding at explicit M-RoPE positions. `token` is used only by qwen4exp's PLE;
@@ -356,6 +373,7 @@ impl<'a> Model<'a> {
     pub fn step_embed_h(&self, st: &mut State, mut x: Vec<f32>, rope_pos: [i32; 4], token: u32) -> (Vec<f32>, Vec<f32>) {
         if self.cfg.hc_n > 0 { return self.step_embed_hc(st, x, rope_pos, token); }
         if self.cfg.mhc_streams > 0 { return self.step_embed_mhc(st, x, rope_pos); }
+        if self.cfg.inkling.is_some() { return self.step_embed_inkling(st, x, rope_pos); }
         let kv_pos = st.pos;
         for il in 0..self.cfg.n_layer { self.block(il, &mut x, &mut st.layers[il], kv_pos, rope_pos); }
         st.pos += 1;
@@ -385,6 +403,7 @@ impl<'a> Model<'a> {
             let attn_out = match &mut st.layers[il] {
                 LayerState::Recurrent { conv, s: dstate } => self.deltanet(il, &h, conv, dstate),
                 LayerState::Attn { k, v, ik } => self.attention(il, &h, k, v, ik, kv_pos, rope_pos),
+                LayerState::Inkling { .. } => panic!("inkling layer in mhc path"),
             };
             Self::mhc_merge(&mut r, &attn_out, &post, &mix, s);
             let (branch_f, post_f, mix_f) = self.mhc_route(il, "mhc_ffn", &r, s);
@@ -466,6 +485,90 @@ impl<'a> Model<'a> {
         }
     }
 
+    // --------------------------------------------------------------------- Inkling-2-Loop
+
+    pub fn inkling_embed(&self, token: u32) -> Vec<f32> {
+        let mut x = self.embed(token);
+        if let Ok(norm) = self.w.get("token_embd_norm.weight") {
+            let w = norm.to_f32();
+            let mut y = vec![0f32; x.len()];
+            ops::rms_norm(&x, &w, self.cfg.eps, &mut y);
+            x = y;
+        }
+        x
+    }
+
+    fn tp(&self, il_phys: usize, suffix: &str) -> Tensor<'a> {
+        self.w.phys(il_phys, suffix).unwrap_or_else(|e| panic!("{e:#}"))
+    }
+    fn fp(&self, il_phys: usize, suffix: &str) -> Vec<f32> { self.tp(il_phys, suffix).to_f32() }
+
+    fn step_embed_inkling(&self, st: &mut State, x: Vec<f32>, _rope_pos: [i32; 4]) -> (Vec<f32>, Vec<f32>) {
+        let c = &self.cfg;
+        let ic = c.inkling.as_ref().expect("inkling config");
+        let n = c.n_embd;
+        let mut blocks: Vec<Vec<f32>> = Vec::new();
+        let mut partial = x;
+        let kv_pos = st.pos;
+
+        // Pre-loop: physical layers 0..loop_start
+        for il in 0..ic.loop_start {
+            self.inkling_layer(il, il, kv_pos, &mut blocks, &mut partial, &mut st.layers, None);
+        }
+
+        let pre_blocks = blocks.clone();
+        let pre_partial = partial.clone();
+        let loop_len = ic.loop_end - ic.loop_start;
+
+        for pass in 0..ic.loop_count {
+            let (msgs_src_blocks, msgs_src_partial) = if pass == 0 {
+                (None, None)
+            } else {
+                let start = pre_blocks.len() + 1;
+                let bank = if blocks.len() >= start { blocks[start..].to_vec() } else { Vec::new() };
+                let bank_out = partial;
+                blocks = pre_blocks.clone();
+                partial = pre_partial.clone();
+                (Some(bank), Some(bank_out))
+            };
+
+            for li in 0..loop_len {
+                let ip = ic.loop_start + li;
+                let il = ic.loop_start + pass * loop_len + li;
+                let msgs = if pass == 0 {
+                    None
+                } else {
+                    Some(self.inkling_messages(ip, msgs_src_blocks.as_ref().unwrap(), msgs_src_partial.as_ref().unwrap()))
+                };
+                self.inkling_layer(il, ip, kv_pos, &mut blocks, &mut partial, &mut st.layers, msgs.as_ref());
+            }
+        }
+
+        // Post-loop: physical layers loop_end..n_phys
+        let post_base = ic.loop_start + ic.loop_count * loop_len;
+        for (i, ip) in (ic.loop_end..c.n_phys).enumerate() {
+            let il = post_base + i;
+            self.inkling_layer(il, ip, kv_pos, &mut blocks, &mut partial, &mut st.layers, None);
+        }
+
+        let pre_norm = self.inkling_attn_res_out(&blocks, &partial, &self.w.get("output_res_query.weight").unwrap().to_f32(), ic.attn_res_block);
+        let norm = self.w.get("output_norm.weight").unwrap().to_f32();
+        let mut h = vec![0f32; n];
+        ops::rms_norm(&pre_norm, &norm, c.eps, &mut h);
+        let head = self.w.get("output.weight").or_else(|_| self.w.get("token_embd.weight")).unwrap();
+        let mut logits = mv(&head, &h);
+        if ic.final_logit_softcapping > 0.0 {
+            let cap = ic.final_logit_softcapping;
+            for v in &mut logits { *v = cap * (*v / cap).tanh(); }
+        }
+        if ic.vocab_size_unpadded > 0 && ic.vocab_size_unpadded < logits.len() {
+            logits.truncate(ic.vocab_size_unpadded);
+        }
+        st.pos += 1;
+        st.rope_pos = [st.pos as i32; 4];
+        (logits, pre_norm)
+    }
+
     /// qwen4exp: the residual is a stack of hc_n streams (hyper-connections). Every half-layer reads the stack
     /// down to one vector, runs its block and writes the output back into every stream with a per-stream weight.
     /// Layers holding `ple_key` first add the per-layer n-gram embedding (PLE) to the stack. Returns the logits
@@ -480,6 +583,7 @@ impl<'a> Model<'a> {
             let mix = match &mut st.layers[il] {
                 LayerState::Recurrent { conv, s } => self.deltanet(il, &h, conv, s),
                 LayerState::Attn { k, v, ik } => self.attention(il, &h, k, v, ik, st.pos, rope_pos),
+                LayerState::Inkling { .. } => panic!("inkling layer in non-inkling hc path"),
             };
             Self::hc_write(&mut r, &mix, &inj);
             let (h, inj) = self.hc_read(&r, &format!("blk.{il}.hc_ffn_"));
@@ -591,6 +695,7 @@ impl<'a> Model<'a> {
         let mix = match ls {
             LayerState::Recurrent { conv, s } => self.deltanet(il, &h, conv, s),
             LayerState::Attn { k, v, ik } => self.attention(il, &h, k, v, ik, pos, rope_pos),
+            LayerState::Inkling { .. } => panic!("inkling layer in non-inkling block path"),
         };
         for (a, b) in x.iter_mut().zip(&mix) { *a += b; }
         ops::rms_norm(x, &self.f(il, "post_attention_norm.weight"), c.eps, &mut h);
@@ -642,6 +747,431 @@ impl<'a> Model<'a> {
         ms.pos += 1;
         let (h, _) = self.hc_read(&r, &format!("blk.{il}.nextn.hc_head_"));
         (mv(&self.w.get("output.weight").unwrap(), &h), r)
+    }
+
+
+    fn inkling_attn_res_sources<'b>(blocks: &'b [Vec<f32>], partial: &'b [f32]) -> Vec<&'b [f32]> {
+        let mut v: Vec<&[f32]> = blocks.iter().map(|b| b.as_slice()).collect();
+        v.push(partial);
+        v
+    }
+
+    fn inkling_attn_res(&self, sources: &[&[f32]], query: &[f32], normalize_values: bool) -> Vec<f32> {
+        let n = sources.len();
+        let hdim = query.len();
+        debug_assert!(n > 0);
+        let inv_h = (hdim as f32).sqrt().recip();
+        // compute inv_rms per source and logits
+        let mut logits = vec![0f32; n];
+        let mut inv_rms = vec![0f32; n];
+        for (i, src) in sources.iter().enumerate() {
+            let ms = src.iter().map(|v| v * v).sum::<f32>() / hdim as f32;
+            let ir = 1.0 / (ms + 1e-6).sqrt();
+            inv_rms[i] = ir;
+            let mut dot = 0f32;
+            for j in 0..hdim { dot += src[j] * query[j]; }
+            logits[i] = dot * inv_h * ir;
+        }
+        ops::softmax(&mut logits);
+        let mut out = vec![0f32; hdim];
+        for (i, src) in sources.iter().enumerate() {
+            let w = logits[i];
+            if normalize_values {
+                let ir = inv_rms[i];
+                for j in 0..hdim { out[j] += w * src[j] * ir; }
+            } else {
+                for j in 0..hdim { out[j] += w * src[j]; }
+            }
+        }
+        out
+    }
+
+    fn inkling_attn_res_multi(&self, sources: &[&[f32]], queries: &[f32], n_queries: usize, normalize_values: bool) -> Vec<Vec<f32>> {
+        let hdim = self.cfg.n_embd;
+        (0..n_queries).map(|qi| {
+            let q = &queries[qi * hdim..(qi + 1) * hdim];
+            self.inkling_attn_res(sources, q, normalize_values)
+        }).collect()
+    }
+
+    fn inkling_attn_res_out(&self, blocks: &[Vec<f32>], partial: &[f32], query: &[f32], _block: usize) -> Vec<f32> {
+        let sources = Self::inkling_attn_res_sources(blocks, partial);
+        self.inkling_attn_res(&sources, query, true)
+    }
+
+    fn inkling_is_block_boundary(&self, il_phys: usize) -> bool {
+        let ic = self.cfg.inkling.as_ref().unwrap();
+        il_phys % ic.attn_res_block == 0
+    }
+
+    fn inkling_messages(&self, il_phys: usize, prev_blocks: &[Vec<f32>], prev_partial: &[f32]) -> [Vec<f32>; 4] {
+        let sources = Self::inkling_attn_res_sources(prev_blocks, prev_partial);
+        let q = self.fp(il_phys, "loop_msg_query.weight");
+        let hdim = self.cfg.n_embd;
+        let mut out = std::array::from_fn(|_| vec![0f32; hdim]);
+        for qi in 0..4 {
+            let qrow = &q[qi * hdim..(qi + 1) * hdim];
+            out[qi] = self.inkling_attn_res(&sources, qrow, true);
+        }
+        out
+    }
+
+    fn inkling_unit_rms(x: &[f32], eps: f32) -> Vec<f32> {
+        let ms = x.iter().map(|v| v * v).sum::<f32>() / x.len() as f32;
+        let s = 1.0 / (ms + eps).sqrt();
+        x.iter().map(|v| v * s).collect()
+    }
+
+    fn inkling_message_gate(&self, il_phys: usize, which: &str, x: &[f32], msg: &[f32]) -> Vec<f32> {
+        // llama.cpp control(): fixed eps = 1e-6f on both cur and message
+        let ux = Self::inkling_unit_rms(x, 1e-6);
+        let um = Self::inkling_unit_rms(msg, 1e-6);
+        let mut cat = Vec::with_capacity(ux.len() + um.len());
+        cat.extend_from_slice(&ux);
+        cat.extend_from_slice(&um);
+        let g = mv(&self.tp(il_phys, &format!("loop_{which}_ctrl_down.weight")), &cat);
+        let forget_w = self.tp(il_phys, &format!("loop_{which}_ctrl_forget.weight"));
+        let gain_w = self.tp(il_phys, &format!("loop_{which}_ctrl_gain.weight"));
+        let mut fgate = mv(&forget_w, &g);
+        let mut ggate = mv(&gain_w, &g);
+        for v in &mut fgate { *v = v.tanh(); }
+        for v in &mut ggate { *v = v.tanh(); }
+        let mut out = vec![0f32; x.len()];
+        for i in 0..x.len() { out[i] = (1.0 - fgate[i]) * x[i] + ggate[i] * msg[i]; }
+        out
+    }
+
+    fn inkling_static_sconv(&self, x: &[f32], hist: &mut [f32], weight: &[f32], width: usize) -> Vec<f32> {
+        let d = x.len();
+        let mut acc = vec![0f32; d];
+        for tap in 0..width {
+            let src: &[f32] = if tap < width - 1 { &hist[tap * d..(tap + 1) * d] } else { x };
+            for i in 0..d {
+                let wv = weight[i * width + tap];
+                acc[i] += src[i] * wv;
+            }
+        }
+        let scale = 1.0 / (width as f32 + 1.0).sqrt();
+        let mut out = vec![0f32; d];
+        for i in 0..d { out[i] = (acc[i] + x[i]) * scale; }
+        if width > 1 {
+            hist.copy_within(d.., 0);
+            hist[(width - 2) * d..].copy_from_slice(x);
+        }
+        out
+    }
+
+    fn inkling_dynamic_sconv(&self, x: &[f32], hist: &mut [f32], static_w: &[f32], proj_w: &Tensor, source: &[f32], width: usize, kv_heads: usize) -> Vec<f32> {
+        let d = x.len();
+        let head_dim = d / kv_heads;
+        let dyn_proj = mv(proj_w, source); // [kv_heads, width], lag 0 = current, lag width-1 = oldest
+        let mut acc = vec![0f32; d];
+        for lag in 0..width {
+            let tap = width - 1 - lag; // static_w index: 0 = oldest, width-1 = current
+            let src: &[f32] = if tap < width - 1 { &hist[tap * d..(tap + 1) * d] } else { x };
+            for i in 0..d {
+                let head = i / head_dim;
+                let dyn_tap = dyn_proj[head * width + lag];
+                let wv = static_w[i * width + tap] + dyn_tap;
+                acc[i] += src[i] * wv;
+            }
+        }
+        let scale = 1.0 / (2.0 * width as f32 + 1.0).sqrt();
+        let mut out = vec![0f32; d];
+        for i in 0..d { out[i] = (acc[i] + x[i]) * scale; }
+        if width > 1 {
+            hist.copy_within(d.., 0);
+            hist[(width - 2) * d..].copy_from_slice(x);
+        }
+        out
+    }
+
+    fn inkling_clip_heads(x: &mut [f32], n_heads: usize, head_dim: usize, scale_w: Option<&[f32]>, threshold: f32) {
+        if threshold <= 0.0 { return; }
+        for h in 0..n_heads {
+            let off = h * head_dim;
+            let mut ss = 0f32;
+            for j in 0..head_dim {
+                if let Some(sw) = scale_w {
+                    let sv = if sw.len() == n_heads { sw[h] } else { sw[off + j] };
+                    x[off + j] *= sv;
+                }
+                ss += x[off + j] * x[off + j];
+            }
+            // llama.cpp clip(): norm = sqrt(sum(x^2)) + 1e-6f; factor = clamp(threshold / norm, 0, 1)
+            let norm = ss.sqrt() + 1e-6;
+            let f = (threshold / norm).clamp(0.0, 1.0);
+            if f < 1.0 {
+                for j in 0..head_dim { x[off + j] *= f; }
+            }
+        }
+    }
+
+    fn inkling_layer(&self, il: usize, il_phys: usize, kv_pos: usize, blocks: &mut Vec<Vec<f32>>, partial: &mut Vec<f32>, layers: &mut [LayerState], msgs: Option<&[Vec<f32>; 4]>) {
+        let c = &self.cfg;
+        let ic = c.inkling.as_ref().unwrap();
+        let hdim = c.n_embd;
+        let boundary = self.inkling_is_block_boundary(il_phys);
+        let local = ic.layer_swa.get(il_phys).copied().unwrap_or(false);
+
+        // Attention inputs: layer 0 has no attn_res_query, so inputs = {cur, cur, cur}
+        let attn_in = if il_phys > 0 {
+            let sources = Self::inkling_attn_res_sources(blocks, partial);
+            let q = self.fp(il_phys, "attn_res_query.weight");
+            if local {
+                vec![self.inkling_attn_res(&sources, &q, true)]
+            } else {
+                self.inkling_attn_res_multi(&sources, &q, 3, true)
+            }
+        } else if local {
+            vec![partial.clone()]
+        } else {
+            vec![partial.clone(), partial.clone(), partial.clone()]
+        };
+
+        let mut xq_in = attn_in[0].clone();
+        let mut xk_in = if local { attn_in[0].clone() } else { attn_in[1].clone() };
+        let mut xv_in = if local { attn_in[0].clone() } else { attn_in[2].clone() };
+        if let Some(m) = msgs {
+            xq_in = self.inkling_message_gate(il_phys, "q", &xq_in, &m[0]);
+            xk_in = self.inkling_message_gate(il_phys, "k", &xk_in, &m[1]);
+            xv_in = self.inkling_message_gate(il_phys, "v", &xv_in, &m[2]);
+        }
+
+        // Norms: on SWA with messages, Q/K/V streams differ and each is normed with attn_norm
+        let (xq, xk, xv) = if local && msgs.is_some() {
+            let nw = self.fp(il_phys, "attn_norm.weight");
+            let (mut oq, mut ok, mut ov) = (vec![0f32; hdim], vec![0f32; hdim], vec![0f32; hdim]);
+            ops::rms_norm(&xq_in, &nw, c.eps, &mut oq);
+            ops::rms_norm(&xk_in, &nw, c.eps, &mut ok);
+            ops::rms_norm(&xv_in, &nw, c.eps, &mut ov);
+            (oq, ok, ov)
+        } else if local {
+            let nw = self.fp(il_phys, "attn_norm.weight");
+            let mut oq = vec![0f32; hdim];
+            ops::rms_norm(&xq_in, &nw, c.eps, &mut oq);
+            (oq.clone(), oq.clone(), oq)
+        } else {
+            let (mut oq, mut ok, mut ov) = (vec![0f32; hdim], vec![0f32; hdim], vec![0f32; hdim]);
+            ops::rms_norm(&xq_in, &self.fp(il_phys, "attn_q_inp_norm.weight"), c.eps, &mut oq);
+            ops::rms_norm(&xk_in, &self.fp(il_phys, "attn_k_inp_norm.weight"), c.eps, &mut ok);
+            ops::rms_norm(&xv_in, &self.fp(il_phys, "attn_v_inp_norm.weight"), c.eps, &mut ov);
+            (oq, ok, ov)
+        };
+
+        let attn_out = self.inkling_attention(il, il_phys, kv_pos, &xq, &xk, &xv, layers, local);
+
+        // Attention post sconv
+        let attn_s = {
+            let LayerState::Inkling { attn_sconv, .. } = &mut layers[il] else { panic!("inkling layer state expected") };
+            self.inkling_static_sconv(&attn_out, attn_sconv, &self.fp(il_phys, "attn_post_conv.weight"), ic.sconv_kernel)
+        };
+
+        // Block residual transition (matches llama.cpp lines 380-388)
+        let ffn_inp = if boundary {
+            blocks.push(partial.clone());
+            attn_s
+        } else {
+            let mut v = partial.clone();
+            for i in 0..hdim { v[i] += attn_s[i]; }
+            v
+        };
+
+        // MoE FFN
+        let mlp_sources = Self::inkling_attn_res_sources(blocks, &ffn_inp);
+        let mlp_q = self.fp(il_phys, "ffn_res_query.weight");
+        let mut mlp_in = self.inkling_attn_res(&mlp_sources, &mlp_q, true);
+        if let Some(m) = msgs {
+            mlp_in = self.inkling_message_gate(il_phys, "ffn", &mlp_in, &m[3]);
+        }
+        let mut mlp_normed = vec![0f32; hdim];
+        ops::rms_norm(&mlp_in, &self.fp(il_phys, "ffn_norm.weight"), c.eps, &mut mlp_normed);
+        let mlp_raw = self.inkling_moe(il_phys, &mlp_normed);
+        let mlp_out = {
+            let LayerState::Inkling { ffn_sconv, .. } = &mut layers[il] else { panic!("inkling layer state expected") };
+            self.inkling_static_sconv(&mlp_raw, ffn_sconv, &self.fp(il_phys, "ffn_post_conv.weight"), ic.sconv_kernel)
+        };
+
+        // Finalize layer output: cur = ffn_inp + ffn_out
+        for i in 0..hdim { partial[i] = ffn_inp[i] + mlp_out[i]; }
+    }
+
+    fn inkling_attention(&self, il: usize, il_phys: usize, kv_pos: usize, xq: &[f32], xk: &[f32], xv: &[f32], layers: &mut [LayerState], local: bool) -> Vec<f32> {
+        let c = &self.cfg;
+        let ic = c.inkling.as_ref().unwrap();
+        let (hd, nh, nkv) = (c.head_dim, c.n_head, c.n_head_kv);
+        let kvd = nkv * hd;
+
+        // Q projection, gate, K, V
+        let mut q = mv(&self.tp(il_phys, "attn_q.weight"), xq);
+        let gate = mv(&self.tp(il_phys, "attn_gate.weight"), xq);
+        let mut k = mv(&self.tp(il_phys, "attn_k.weight"), xk);
+        let mut v = mv(&self.tp(il_phys, "attn_v.weight"), xv);
+
+        // Short conv on K/V
+        {
+            let LayerState::Inkling { k_in, v_in, .. } = &mut layers[il] else { panic!("inkling layer state expected") };
+            let width = ic.sconv_kernel;
+            if local {
+                let kw = self.fp(il_phys, "attn_k_conv.weight");
+                let vw = self.fp(il_phys, "attn_v_conv.weight");
+                k = self.inkling_static_sconv(&k, k_in, &kw, width);
+                v = self.inkling_static_sconv(&v, v_in, &vw, width);
+            } else {
+                let ksw = self.fp(il_phys, "attn_k_conv.weight");
+                let vsw = self.fp(il_phys, "attn_v_conv.weight");
+                let kpw = self.tp(il_phys, "attn_k_conv_proj.weight");
+                let vpw = self.tp(il_phys, "attn_v_conv_proj.weight");
+                k = self.inkling_dynamic_sconv(&k, k_in, &ksw, &kpw, xk, width, nkv);
+                v = self.inkling_dynamic_sconv(&v, v_in, &vsw, &vpw, xv, width, nkv);
+            }
+        }
+
+        // L2 clip Q, K, R FIRST; RMSNorm V on ALL layers; THEN apply tau on Q and R for full-attention layers
+        let qclip_v = self.fp(il_phys, "attn_q_clip.weight");
+        let rclip_v = self.fp(il_phys, "attn_rel_clip.weight");
+        Self::inkling_clip_heads(&mut q, nh, hd, Some(&qclip_v), ic.qk_l2_clip);
+        Self::inkling_clip_heads(&mut k, nkv, hd, None, ic.qk_l2_clip);
+
+        // Vcur = ggml_rms_norm(Vcur, f_norm_rms_eps) on BOTH SWA and full-attention layers
+        for h in 0..nkv {
+            let off = h * hd;
+            let ms = v[off..off + hd].iter().map(|x| x * x).sum::<f32>() / hd as f32;
+            let s = 1.0 / (ms + c.eps).sqrt();
+            for j in 0..hd { v[off + j] *= s; }
+        }
+
+        let mut r = mv(&self.tp(il_phys, "attn_rel.weight"), xq);
+        let d_rel = ic.d_rel;
+        let rel_extent = if local { ic.sliding_window } else { ic.rel_extent };
+        Self::inkling_clip_heads(&mut r, nh, d_rel, Some(&rclip_v), ic.rel_l2_clip);
+
+        if !local {
+            let t = (kv_pos as f32 + 1.0) / ic.log_scaling_n_floor.max(1.0);
+            let tau = 1.0 + ic.log_scaling_alpha * t.max(1.0).ln();
+            if tau != 1.0 {
+                for x in &mut q { *x *= tau; }
+                for x in &mut r { *x *= tau; }
+            }
+        }
+
+        // Store KV
+        {
+            let LayerState::Inkling { k: kc, v: vc, .. } = &mut layers[il] else { panic!("inkling layer state expected") };
+            kc.extend_from_slice(&k);
+            vc.extend_from_slice(&v);
+        }
+
+        let rel_bias = self.fp(il_phys, "attn_rel_bias.weight");
+        let mut rel = vec![0f32; nh * rel_extent];
+        for hidx in 0..nh {
+            let rh = &r[hidx * d_rel..(hidx + 1) * d_rel];
+            for e in 0..rel_extent {
+                let pe = &rel_bias[e * d_rel..(e + 1) * d_rel];
+                let mut dot = 0f32;
+                for d in 0..d_rel { dot += rh[d] * pe[d]; }
+                rel[hidx * rel_extent + e] = dot;
+            }
+        }
+
+        // Attention with per-query sink and relative bias
+        let scale = 1.0 / (hd as f32).sqrt();
+        let (kc, vc) = {
+            let LayerState::Inkling { k, v, .. } = &layers[il] else { panic!("inkling layer state expected") };
+            (k.as_slice(), v.as_slice())
+        };
+        let n_pos = kv_pos + 1;
+        let start = if local { n_pos.saturating_sub(ic.sliding_window) } else { 0 };
+        let sink_logits = mv(&self.tp(il_phys, "attn_sink_proj.weight"), xq);
+
+        let mut out = vec![0f32; nh * hd];
+        let mut scores = vec![0f32; n_pos - start];
+        for hidx in 0..nh {
+            let g = hidx / (nh / nkv);
+            let qh = &q[hidx * hd..(hidx + 1) * hd];
+            for (si, t) in (start..n_pos).enumerate() {
+                let kt = &kc[(t * nkv + g) * hd..(t * nkv + g + 1) * hd];
+                let mut dot = 0f32;
+                for j in 0..hd { dot += qh[j] * kt[j]; }
+                let mut sc = dot * scale;
+                let dist = kv_pos as isize - t as isize;
+                if dist >= 0 && (dist as usize) < rel_extent {
+                    sc += rel[hidx * rel_extent + dist as usize];
+                }
+                scores[si] = sc;
+            }
+            let mut m = f32::NEG_INFINITY;
+            for &s in &scores { if s > m { m = s; } }
+            let mut denom = 0f32;
+            for s in &mut scores { *s = (*s - m).exp(); denom += *s; }
+            let lse = m + denom.ln();
+            let inv_denom = 1.0 / denom;
+            let oh = &mut out[hidx * hd..(hidx + 1) * hd];
+            for (si, t) in (start..n_pos).enumerate() {
+                let p = scores[si] * inv_denom;
+                let vt = &vc[(t * nkv + g) * hd..(t * nkv + g + 1) * hd];
+                for j in 0..hd { oh[j] += p * vt[j]; }
+            }
+            let gh = &gate[hidx * hd..(hidx + 1) * hd];
+            let sink_attn = ops::sigmoid(lse - sink_logits[hidx]);
+            for j in 0..hd { oh[j] *= ops::sigmoid(gh[j]) * sink_attn; }
+        }
+        let _ = kvd;
+        mv(&self.tp(il_phys, "attn_output.weight"), &out)
+    }
+
+    fn inkling_moe(&self, il_phys: usize, h: &[f32]) -> Vec<f32> {
+        let c = &self.cfg;
+        let ic = c.inkling.as_ref().unwrap();
+        let raw = mv(&self.tp(il_phys, "ffn_gate_inp.weight"), h);
+        let mut selection: Vec<f32> = raw.iter().map(|&v| ops::sigmoid(v)).collect();
+        if let Ok(bias) = self.w.phys(il_phys, "exp_probs_b.bias") {
+            let b = bias.to_f32();
+            for (s, bb) in selection.iter_mut().zip(b.iter()) { *s += *bb; }
+        }
+        let top = ops::top_k(&selection, c.n_expert_used);
+        let chosen: Vec<f32> = top.iter().map(|&e| ops::sigmoid(raw[e])).collect();
+        let sum = chosen.iter().sum::<f32>() + 1e-20;
+        let route_scale = if c.expert_weights_scale > 0.0 { c.expert_weights_scale } else { 1.0 };
+        let scale = route_scale / sum;
+        let n = c.n_expert;
+        let mut y = vec![0f32; c.n_embd];
+        let down = self.tp(il_phys, "ffn_down_exps.weight");
+        if let Ok(gu) = self.w.phys(il_phys, "ffn_gate_up_exps.weight") {
+            let half = (gu.rows / n) / 2;
+            for (idx, &e) in top.iter().enumerate() {
+                let w = chosen[idx] * scale;
+                let ge = gu.expert(e, n);
+                let mut gu_out = vec![0f32; 2 * half];
+                ge.matvec(h, &mut gu_out);
+                let mut act = vec![0f32; half];
+                for i in 0..half {
+                    let g = ic.situ_beta * (gu_out[i] / ic.situ_beta).tanh() * ops::sigmoid(gu_out[i]);
+                    let u = ic.situ_linear_beta * (gu_out[half + i] / ic.situ_linear_beta).tanh();
+                    act[i] = g * u;
+                }
+                let dout = down.expert(e, n);
+                let mut o = vec![0f32; c.n_embd];
+                dout.matvec(&act, &mut o);
+                for (a, b) in y.iter_mut().zip(o) { *a += w * b; }
+            }
+        } else {
+            let gate_t = self.tp(il_phys, "ffn_gate_exps.weight");
+            let up_t = self.tp(il_phys, "ffn_up_exps.weight");
+            for (idx, &e) in top.iter().enumerate() {
+                let w = chosen[idx] * scale;
+                let mut g = mv(&gate_t.expert(e, n), h);
+                let u = mv(&up_t.expert(e, n), h);
+                for i in 0..g.len() {
+                    let gv = ic.situ_beta * (g[i] / ic.situ_beta).tanh() * ops::sigmoid(g[i]);
+                    let uv = ic.situ_linear_beta * (u[i] / ic.situ_linear_beta).tanh();
+                    g[i] = gv * uv;
+                }
+                let o = mv(&down.expert(e, n), &g);
+                for (a, b) in y.iter_mut().zip(o) { *a += w * b; }
+            }
+        }
+        y
     }
 
     fn deltanet(&self, il: usize, h: &[f32], conv: &mut [f32], s: &mut [f32]) -> Vec<f32> {

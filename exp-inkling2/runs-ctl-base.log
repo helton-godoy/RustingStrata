@@ -1,0 +1,40 @@
+17:26:44 healthy after 2.0 s
+17:31:32 c1 median 6.21 [6.15, 6.24, 6.29, 6.23, 5.55, 6.19]
+17:32:54 prefill ~4096 40.3 tok/s over 3300 tokens
+17:35:25 prefill ~8192 43.0 tok/s over 6488 tokens
+{
+ "name": "ctl-base",
+ "time": "2026-11-28T17:26:26",
+ "env_pre": {
+  "gpu_temp_c": 60,
+  "gpu_power_w": 19.02,
+  "gpu_vram_mib": 3488,
+  "cpu_pkg_temp_c": 68.0,
+  "governor": "performance"
+ },
+ "startup_s": 2.0,
+ "ttft_short_ms": 2295.2,
+ "c1_decode": 6.21,
+ "c1_all": [
+  6.15,
+  6.24,
+  6.29,
+  6.23,
+  5.55,
+  6.19
+ ],
+ "prefill_4096": 40.3,
+ "prefill_4096_tokens": 3300,
+ "prefill_8192": 43.0,
+ "prefill_8192_tokens": 6488,
+ "ok": true,
+ "env_post": {
+  "gpu_temp_c": 60,
+  "gpu_power_w": 24.92,
+  "gpu_vram_mib": 3520,
+  "cpu_pkg_temp_c": 66.0,
+  "governor": "performance"
+ },
+ "mem_peak_gib": 8.1,
+ "flags": []
+}

@@ -1,0 +1,15 @@
+{
+ "name": "l1-fma",
+ "time": "2026-11-28T16:51:07",
+ "env_pre": {
+  "gpu_temp_c": 57,
+  "gpu_power_w": 18.35,
+  "gpu_vram_mib": 3520,
+  "cpu_pkg_temp_c": 59.0,
+  "governor": "performance"
+ },
+ "ok": false,
+ "error": "server did not become healthy",
+ "mem_peak_gib": 2.9,
+ "flags": []
+}

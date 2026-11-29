@@ -19,6 +19,7 @@ pub struct Mat { pub ty: GgmlType, pub rows: usize, pub cols: usize, pub off: us
 pub struct LayerExperts {
     pub pool: usize,
     pub mats: [Mat; 3],
+    pub fused_gu: bool,
     table: Vec<i32>,
     pub table_dev: Buf,
 }
@@ -28,6 +29,8 @@ struct Pool { buf: Buf, slot_bytes: usize, owner: Vec<(usize, usize)> }
 pub struct ExpertCache {
     pools: Vec<Pool>,
     layers: Vec<Option<LayerExperts>>,
+    /// Maps virtual layer `il` -> physical layer index in `self.layers`.
+    phys_layer: Vec<usize>,
     n_expert: usize,
     /// Decayed routing counts, [layer * n_expert + expert]: they forget in a few hundred tokens, for `adapt`.
     counts: Vec<f32>,
@@ -58,43 +61,87 @@ pub fn cache_dir() -> PathBuf {
 
 fn profile_path(m: &Model) -> PathBuf {
     let (c, n) = (&m.cfg, m.w.g.tensors.len());
-    cache_dir().join(format!("profile-{}-{}x{}-{n}.f32", c.arch, c.n_layer, c.n_expert))
+    let nl = if c.inkling.is_some() { c.n_phys } else { c.n_layer };
+    cache_dir().join(format!("profile-{}-{}x{}-{n}.f32", c.arch, nl, c.n_expert))
 }
 
 impl ExpertCache {
+    #[inline]
+    fn phys(&self, il: usize) -> usize {
+        self.phys_layer.get(il).copied().unwrap_or(il)
+    }
+
     /// Allocate slots worth at most `budget` bytes for the layers in `range` (up to n_layer, or n_layer + 1 with the
     /// MTP layer) and fill them from the saved routing profile, or in layer order.
+    /// For looped architectures (`inkling2_loop`), experts are indexed and stored once per physical layer so the
+    /// 3 loop passes share a single VRAM slot per expert.
     pub fn new(m: &Model, gpu: &dyn Backend, budget: usize, range: std::ops::Range<usize>) -> anyhow::Result<ExpertCache> {
-        let n_layers = range.end;
         let c = &m.cfg;
         let n = c.n_expert;
-        const MAX_POOL_FULL_BYTES: usize = 2048 << 20;
-        let mut layers: Vec<Option<(usize, [Mat; 3])>> = Vec::new();
-        let mut pool_specs: Vec<(usize, usize)> = Vec::new(); // (slot_bytes, experts in pool)
-        for il in 0..n_layers {
-            if !c.is_moe_layer(il) || !range.contains(&il) { layers.push(None); continue; }
-            let mut off = 0;
-            let mut mats = [Mat { ty: GgmlType::F32, rows: 0, cols: 0, off: 0, bytes: 0 }; 3];
-            for (i, name) in MATS.iter().enumerate() {
-                let t = m.w.layer(il, name)?.expert(0, n);
-                mats[i] = Mat { ty: t.ty, rows: t.rows, cols: t.cols, off, bytes: t.data.len() };
-                off = (off + t.data.len()).next_multiple_of(16);  // GEMV kernels read 8-byte words
+        let looped = c.inkling.is_some();
+        let phys_layer = if looped { c.phys_layer.clone() } else { Vec::new() };
+        let map_p = |il: usize| if looped { c.phys_layer.get(il).copied().unwrap_or(il) } else { il };
+        let n_layers = if looped {
+            range.clone().map(map_p).max().map_or(0, |mx| mx + 1)
+        } else {
+            range.end
+        };
+        let mtp_weight: usize = std::env::var("STRATA_MTP_EXPERT_WEIGHT")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(3)
+            .max(1);
+        let mut visits = vec![0usize; n_layers];
+        for il in range.clone() {
+            if c.is_moe_layer(il) {
+                visits[map_p(il)] += if !looped && il >= c.n_layer { mtp_weight } else { 1 };
             }
+        }
+        let weighted = looped || (!looped && range.end > c.n_layer && mtp_weight > 1);
+        const MAX_POOL_FULL_BYTES: usize = 2048 << 20;
+        let mut layers: Vec<Option<(usize, [Mat; 3], bool)>> = Vec::new();
+        let mut pool_specs: Vec<(usize, usize, usize)> = Vec::new(); // (slot_bytes, experts in pool, weighted visits)
+        for p in 0..n_layers {
+            if visits[p] == 0 { layers.push(None); continue; }
+            let mut mats = [Mat { ty: GgmlType::F32, rows: 0, cols: 0, off: 0, bytes: 0 }; 3];
+            let fused_gu = m.w.phys(p, "ffn_gate_up_exps.weight").is_ok();
+            let off = if fused_gu {
+                let gu = m.w.phys(p, "ffn_gate_up_exps.weight")?.expert(0, n);
+                let dn = m.w.phys(p, "ffn_down_exps.weight")?.expert(0, n);
+                let half_rows = gu.rows / 2;
+                let half_bytes = gu.data.len() / 2;
+                mats[0] = Mat { ty: gu.ty, rows: half_rows, cols: gu.cols, off: 0, bytes: half_bytes };
+                mats[1] = Mat { ty: gu.ty, rows: half_rows, cols: gu.cols, off: half_bytes, bytes: half_bytes };
+                let dn_off = gu.data.len().next_multiple_of(16);
+                mats[2] = Mat { ty: dn.ty, rows: dn.rows, cols: dn.cols, off: dn_off, bytes: dn.data.len() };
+                (dn_off + dn.data.len()).next_multiple_of(16)
+            } else {
+                let mut off = 0;
+                for (i, name) in MATS.iter().enumerate() {
+                    let t = m.w.layer(p, name)?.expert(0, n);
+                    mats[i] = Mat { ty: t.ty, rows: t.rows, cols: t.cols, off, bytes: t.data.len() };
+                    off = (off + t.data.len()).next_multiple_of(16);  // GEMV kernels read 8-byte words
+                }
+                off
+            };
             let pid = pool_specs
                 .iter()
-                .position(|&(sb, cnt)| sb == off && (cnt + n) * off <= MAX_POOL_FULL_BYTES)
+                .position(|&(sb, cnt, _)| sb == off && (cnt + n) * off <= MAX_POOL_FULL_BYTES)
                 .unwrap_or_else(|| {
-                    pool_specs.push((off, 0));
+                    pool_specs.push((off, 0, 0));
                     pool_specs.len() - 1
                 });
             pool_specs[pid].1 += n;
-            layers.push(Some((pid, mats)));
+            pool_specs[pid].2 += n * visits[p];
+            layers.push(Some((pid, mats, fused_gu)));
         }
-        let total: usize = pool_specs.iter().map(|(b, k)| b * k).sum();
+        let total: usize = pool_specs.iter().map(|(b, k, _)| b * k).sum();
+        let total_w: usize = pool_specs.iter().map(|(_, _, w)| *w).sum();
         let mut frac = (budget as f64 / total.max(1) as f64).min(1.0);
         let profile = std::env::var_os("STRATA_FIXED_EXPERTS").is_none().then(|| profile_path(m));
+        let min_prof = if looped { c.n_phys * n } else { c.n_layer * n };
         let counts = profile.as_ref().and_then(|p| std::fs::read(p).ok())
-            .filter(|b| b.len() >= 4 * c.n_layer * n)
+            .filter(|b| b.len() >= 4 * min_prof)
             .map(|b| b.chunks_exact(4).map(|x| f32::from_le_bytes(x.try_into().unwrap())).collect::<Vec<_>>())
             .unwrap_or_default();
         let mut long = counts;
@@ -102,13 +149,25 @@ impl ExpertCache {
         // `counts` start from the profile at the size routing gives them in steady state (k experts per token, an
         // adapt every 8 tokens), so the first tokens of a run do not move the placement more than later ones.
         let steady = (c.n_expert_used * 8) as f32 / (1.0 - KEEP);
-        let counts: Vec<f32> = long.chunks(n.max(1)).flat_map(|l| { let s = l.iter().sum::<f32>(); l.iter().map(move |x| if s > 0.0 { x * steady / s } else { 0.0 }) }).collect();
+        let counts: Vec<f32> = long.chunks(n.max(1)).enumerate().flat_map(|(il, l)| {
+            let s = l.iter().sum::<f32>();
+            let vmult = visits.get(il).copied().unwrap_or(1).max(1) as f32;
+            l.iter().map(move |x| if s > 0.0 { x * (steady * vmult) / s } else { 0.0 })
+        }).collect();
 
-        // The budget comes from the driver's free-memory estimate, which can be more than it will allocate (AMD's
-        // Windows driver): on a failed allocation, free the pools and try a tenth less.
+        // Allocate pools: for looped models or MTP draft layers with partial residency, distribute budget proportional
+        // to weighted visits so hot loop cores and MTP draft layers get more VRAM slots per GiB.
         let pools = loop {
-            let r = pool_specs.iter().map(|&(slot_bytes, k)| {
-                let slots = (frac * k as f64) as usize;
+            let mut rem_budget = (frac * total as f64) as usize;
+            let r = pool_specs.iter().enumerate().map(|(pi, &(slot_bytes, k, w))| {
+                let slots = if weighted && frac < 0.999 && total_w > 0 {
+                    let share = if pi + 1 == pool_specs.len() { rem_budget } else { ((frac * total as f64) * (w as f64 / total_w as f64)) as usize };
+                    let s = (share / slot_bytes).min(k);
+                    rem_budget = rem_budget.saturating_sub(s * slot_bytes);
+                    s
+                } else {
+                    (frac * k as f64) as usize
+                };
                 Ok(Pool { buf: gpu.zeros::<u8>(slots * slot_bytes)?, slot_bytes, owner: Vec::with_capacity(slots) })
             }).collect::<anyhow::Result<Vec<_>>>();
             match r {
@@ -124,24 +183,37 @@ impl ExpertCache {
         for l in &layers {
             out.push(match l {
                 None => None,
-                Some((pid, mats)) => Some(LayerExperts {
-                    pool: *pid, mats: *mats, table: vec![-1; n],
+                Some((pid, mats, fused_gu)) => Some(LayerExperts {
+                    pool: *pid, mats: *mats, fused_gu: *fused_gu, table: vec![-1; n],
                     table_dev: { let b = gpu.zeros::<i32>(n)?; gpu.put(&vec![-1i32; n], &b, 0)?; b },
                 }),
             });
         }
         let prompt = vec![0.0; counts.len()];
-        let mut cache = ExpertCache { pools, layers: out, n_expert: n, counts, long, prompt, steady, profile, recorded: false, swaps: 0 };
-        // Initial fill: hottest first by profile; ties (and no profile) keep layer order.
+        let mut cache = ExpertCache { pools, layers: out, phys_layer, n_expert: n, counts, long, prompt, steady, profile, recorded: false, swaps: 0 };
+        // Initial fill: hottest first by profile; ties prioritize layers with more virtual visits (loop core 3x!), then layer order.
         let mut order: Vec<usize> = (0..n_layers * n).filter(|&i| cache.layers[i / n].is_some()).collect();
-        order.sort_by(|&a, &b| cache.counts[b].total_cmp(&cache.counts[a]).then(a.cmp(&b)));
+        order.sort_by(|&a, &b| cache.counts[b].total_cmp(&cache.counts[a])
+            .then_with(|| visits[b / n].cmp(&visits[a / n]))
+            .then(a.cmp(&b)));
         // The experts that fit, read ahead in upload order.
         let mut room: Vec<usize> = cache.pools.iter().map(|p| p.buf.len() / p.slot_bytes).collect();
         let order: Vec<usize> = order.into_iter().filter(|&i| { let r = &mut room[cache.layers[i / n].as_ref().unwrap().pool]; *r > 0 && { *r -= 1; true } }).collect();
         let pre = crate::weights::Prefetch::start();
         let mut rs = Vec::new();
         for &i in &order {
-            for name in MATS { let t = m.w.layer(i / n, name)?.expert(i % n, n); rs.push((t.data.as_ptr() as usize, t.data.len())); }
+            let (il, e) = (i / n, i % n);
+            if cache.layers[il].as_ref().unwrap().fused_gu {
+                for name in ["ffn_gate_up_exps.weight", "ffn_down_exps.weight"] {
+                    let t = m.w.phys(il, name)?.expert(e, n);
+                    rs.push((t.data.as_ptr() as usize, t.data.len()));
+                }
+            } else {
+                for name in MATS {
+                    let t = m.w.layer(il, name)?.expert(e, n);
+                    rs.push((t.data.as_ptr() as usize, t.data.len()));
+                }
+            }
         }
         pre.send(rs);
         for i in order {
@@ -154,16 +226,27 @@ impl ExpertCache {
         Ok(cache)
     }
 
-    /// Copy expert `e` of layer `il` into `slot` of its pool and point the table at it.
+    /// Copy expert `e` of physical layer `il` into `slot` of its pool and point the table at it.
     fn place(&mut self, m: &Model, gpu: &dyn Backend, il: usize, e: usize, slot: usize, sync: bool) -> anyhow::Result<()> {
         let lx = self.layers[il].as_mut().unwrap();
         let pool = &mut self.pools[lx.pool];
-        for (name, mat) in MATS.iter().zip(&lx.mats) {
-            let t = m.w.layer(il, name)?.expert(e, self.n_expert);
-            let o = slot * pool.slot_bytes + mat.off;
-            debug_assert_eq!(t.data.len(), mat.bytes);
-            gpu.htod(t.data, &pool.buf, o)?;
-            crate::weights::cold(t.data);
+        if lx.fused_gu {
+            let gu = m.w.phys(il, "ffn_gate_up_exps.weight")?.expert(e, self.n_expert);
+            let dn = m.w.phys(il, "ffn_down_exps.weight")?.expert(e, self.n_expert);
+            debug_assert_eq!(gu.data.len(), lx.mats[0].bytes + lx.mats[1].bytes);
+            debug_assert_eq!(dn.data.len(), lx.mats[2].bytes);
+            gpu.htod(gu.data, &pool.buf, slot * pool.slot_bytes + lx.mats[0].off)?;
+            crate::weights::cold(gu.data);
+            gpu.htod(dn.data, &pool.buf, slot * pool.slot_bytes + lx.mats[2].off)?;
+            crate::weights::cold(dn.data);
+        } else {
+            for (name, mat) in MATS.iter().zip(&lx.mats) {
+                let t = m.w.layer(il, name)?.expert(e, self.n_expert);
+                let o = slot * pool.slot_bytes + mat.off;
+                debug_assert_eq!(t.data.len(), mat.bytes);
+                gpu.htod(t.data, &pool.buf, o)?;
+                crate::weights::cold(t.data);
+            }
         }
         lx.table[e] = slot as i32;
         if sync { self.sync_table(gpu, il)?; }
@@ -175,14 +258,14 @@ impl ExpertCache {
         Ok(())
     }
 
-    pub fn layer(&self, il: usize) -> Option<&LayerExperts> { self.layers[il].as_ref() }
+    pub fn layer(&self, il: usize) -> Option<&LayerExperts> { self.layers.get(self.phys(il))?.as_ref() }
     pub fn base(&self, lx: &LayerExperts) -> (u64, usize) {
         let p = &self.pools[lx.pool];
         (p.buf.addr(), p.slot_bytes)
     }
     /// Cache slot of expert `e` in layer `il`, or -1.
-    pub fn slot(&self, il: usize, e: usize) -> i32 { self.layers[il].as_ref().map_or(-1, |l| l.table[e]) }
-    pub fn resident(&self, il: usize, e: usize) -> bool { self.layers[il].as_ref().is_some_and(|l| l.table[e] >= 0) }
+    pub fn slot(&self, il: usize, e: usize) -> i32 { self.layer(il).map_or(-1, |l| l.table[e]) }
+    pub fn resident(&self, il: usize, e: usize) -> bool { self.layer(il).is_some_and(|l| l.table[e] >= 0) }
     pub fn resident_count(&self) -> usize { self.pools.iter().map(|p| p.owner.len()).sum() }
     pub fn slot_bytes_total(&self) -> usize { self.pools.iter().map(|p| p.buf.len()).sum() }
     pub fn total_experts(&self) -> usize { self.layers.iter().flatten().count() * self.n_expert }
@@ -191,17 +274,17 @@ impl ExpertCache {
     /// `adapt` can all be skipped (the fast path of issue #34 R2).
     pub fn fully_resident(&self) -> bool { self.total_experts() > 0 && self.resident_count() == self.total_experts() }
 
-    /// Layers this cache holds (the model's, up to the MTP layer with a draft head).
-    pub fn layers_len(&self) -> usize { self.layers.len() }
+    /// Virtual layers this cache serves.
+    pub fn layers_len(&self) -> usize { if self.phys_layer.is_empty() { self.layers.len() } else { self.phys_layer.len() } }
 
     /// Bytes the active experts of layer `il` read per token (`k` slots of the layer's pool): the layer's working
     /// set, logged at load and against `L2` in the prefetch decision.
     pub fn active_set_bytes(&self, il: usize, k: usize) -> usize {
-        self.layers.get(il).and_then(|l| l.as_ref()).map_or(0, |l| k * self.pools[l.pool].slot_bytes)
+        self.layer(il).map_or(0, |l| k * self.pools[l.pool].slot_bytes)
     }
 
-    /// Bytes one token reads from its routed experts: `active_set_bytes` over the layers of this cache.
-    pub fn token_bytes(&self, k: usize) -> usize { (0..self.layers.len()).map(|il| self.active_set_bytes(il, k)).sum() }
+    /// Bytes one token reads from its routed experts: `active_set_bytes` over all virtual layers of this cache.
+    pub fn token_bytes(&self, k: usize) -> usize { (0..self.layers_len()).map(|il| self.active_set_bytes(il, k)).sum() }
 
     /// (expert table, slot base, slot stride, slot bytes) of layer `il`, for the prefetch kernel.
     pub fn prefetch_geom(&self, il: usize) -> Option<(u64, u64, usize, usize)> {
@@ -212,15 +295,17 @@ impl ExpertCache {
 
     pub fn record(&mut self, il: usize, ids: &[i32]) {
         self.recorded = true;
+        let p = self.phys(il);
         for &e in ids {
-            self.counts[il * self.n_expert + e as usize] += 1.0;
-            self.long[il * self.n_expert + e as usize] += 1.0;
+            self.counts[p * self.n_expert + e as usize] += 1.0;
+            self.long[p * self.n_expert + e as usize] += 1.0;
         }
     }
 
     /// Routing of a prefill chunk, for `settle`.
     pub fn record_prompt(&mut self, il: usize, ids: &[i32]) {
-        for &e in ids { self.prompt[il * self.n_expert + e as usize] += 1.0; }
+        let p = self.phys(il);
+        for &e in ids { self.prompt[p * self.n_expert + e as usize] += 1.0; }
     }
 
     /// After a prefill: the prompt's routing joins `counts`, scaled back to steady-state size, and the placement
@@ -328,10 +413,11 @@ mod tests {
         let ls = (0..layers).map(|_| Some(LayerExperts {
             pool: 0,
             mats: [Mat { ty: GgmlType::F32, rows: 0, cols: 0, off: 0, bytes: 128 }; 3],
+            fused_gu: false,
             table: vec![-1; n],
             table_dev: Buf::new(0, 4 * n, ()),
         })).collect();
-        let mut c = ExpertCache { pools: vec![pool], layers: ls, n_expert: n, counts: vec![0.0; layers * n],
+        let mut c = ExpertCache { pools: vec![pool], layers: ls, phys_layer: Vec::new(), n_expert: n, counts: vec![0.0; layers * n],
             long: vec![0.0; layers * n], prompt: vec![0.0; layers * n], steady: 1.0, profile, recorded: false, swaps: 0 };
         for il in 0..layers {
             for e in 0..resident {

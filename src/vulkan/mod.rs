@@ -120,6 +120,9 @@ const HOST: &[vk::MemoryPropertyFlags] = &[vk::MemoryPropertyFlags::from_raw(0xe
 /// load; device memory written through the BAR is seen at once. Host reads of it are uncached and slow.
 const BAR: &[vk::MemoryPropertyFlags] = &[vk::MemoryPropertyFlags::from_raw(7), vk::MemoryPropertyFlags::from_raw(0xe),
     vk::MemoryPropertyFlags::from_raw(6)];
+/// Integrated GPU mailbox (e.g. Intel Iris Xe LLC-snooped WB): prefer `DEVICE_LOCAL | HOST_VISIBLE | HOST_COHERENT | HOST_CACHED` (0xf).
+const BAR_IGPU: &[vk::MemoryPropertyFlags] = &[vk::MemoryPropertyFlags::from_raw(0xf), vk::MemoryPropertyFlags::from_raw(0xe),
+    vk::MemoryPropertyFlags::from_raw(7), vk::MemoryPropertyFlags::from_raw(6)];
 /// `BAR` with VK_AMD_device_coherent_memory: AMD's GPU caches device memory without seeing host writes through the
 /// BAR (and holds its own writes from the host), so the mailbox is memory the GPU does not cache (flags 0x40, 0x80).
 const BAR_AMD: &[vk::MemoryPropertyFlags] = &[vk::MemoryPropertyFlags::from_raw(0xc7), vk::MemoryPropertyFlags::from_raw(0xc6),
@@ -155,6 +158,8 @@ struct Inner {
     wave64: bool,
     /// Use double-precision quantizer reciprocals (`RCP_D`, spec constant 13) on AMD devices even in wave32.
     rcp_d: bool,
+    /// Physical device supports `shaderFloat64`; when false (e.g. Intel Gen12 Iris Xe), f64 ops in SPIR-V are lowered to f32.
+    has_f64: bool,
     /// VK_KHR_cooperative_matrix with the 16 x 16 x 16 f16 / f32 shape is enabled (`gemm_f`, `attn_prefill`).
     coop: bool,
     /// Without cooperative matrices: run the tiled `attn_prefill_tile` (one KV-head tile shared by 32 query/head tasks)
@@ -328,9 +333,9 @@ fn unusable(instance: &ash::Instance, pd: vk::PhysicalDevice) -> Option<String> 
     let (mut f11, mut f12, mut f13) = Default::default();
     let mut f = features(&mut f11, &mut f12, &mut f13);
     unsafe { instance.get_physical_device_features2(pd, &mut f) };
-    let (int16, int64, f64) = (f.features.shader_int16, f.features.shader_int64, f.features.shader_float64);
+    let (int16, int64) = (f.features.shader_int16, f.features.shader_int64);
     let missing: Vec<_> = [
-        ("shaderInt16", int16), ("shaderInt64", int64), ("shaderFloat64", f64), ("storageBuffer16BitAccess", f11.storage_buffer16_bit_access),
+        ("shaderInt16", int16), ("shaderInt64", int64), ("storageBuffer16BitAccess", f11.storage_buffer16_bit_access),
         ("bufferDeviceAddress", f12.buffer_device_address), ("storageBuffer8BitAccess", f12.storage_buffer8_bit_access),
         ("shaderInt8", f12.shader_int8), ("shaderFloat16", f12.shader_float16), ("vulkanMemoryModel", f12.vulkan_memory_model),
         ("vulkanMemoryModelDeviceScope", f12.vulkan_memory_model_device_scope),
@@ -442,10 +447,15 @@ impl Vk {
             .storage_buffer8_bit_access(true).timeline_semaphore(true).shader_int8(true).shader_float16(true).vulkan_memory_model(true).vulkan_memory_model_device_scope(true);
         let mut f13 = vk::PhysicalDeviceVulkan13Features::default().subgroup_size_control(true).compute_full_subgroups(true)
             .shader_integer_dot_product(true);
+        let has_f64 = {
+            let mut fa = vk::PhysicalDeviceFeatures2::default();
+            unsafe { instance.get_physical_device_features2(pd, &mut fa) };
+            fa.features.shader_float64 == vk::TRUE
+        };
         let mut f = features(&mut f11, &mut f12, &mut f13);
         f.features.shader_int16 = vk::TRUE;
         f.features.shader_int64 = vk::TRUE;
-        f.features.shader_float64 = vk::TRUE;
+        f.features.shader_float64 = if has_f64 { vk::TRUE } else { vk::FALSE };
         if coop { f = f.push_next(&mut fcoop) }
         if stats { f = f.push_next(&mut fstats) }
         if amd_coherent { f = f.push_next(&mut fdc) }
@@ -487,15 +497,16 @@ impl Vk {
             prof: if std::env::var_os("STRATA_VK_PROF").is_some() { Some((unsafe { dev.create_query_pool(&vk::QueryPoolCreateInfo::default().query_type(vk::QueryType::TIMESTAMP).query_count(65536), None) }?, vec![], HashMap::new())) } else { None }, step_pos: None };
         let cr = cond.then(|| ash::ext::conditional_rendering::Device::new(&instance, &dev));
         let ts_period = limits.timestamp_period;
-        let rcp_d = dev_props.vendor_id == 0x1002;
-        let inner = Inner { _entry: entry, instance, pd, dev, queue, tq, qfs: [qf, tf.unwrap_or(qf)], csem, tsem, mem, budget, igpu, gfx11, wave64, rcp_d, coop, dp_tile, coop_i8, amd_coherent, amd_plain, cr, llama: crate::cuda::llama_numerics() as u32, kv_mode: crate::cuda::kv_mode(), smem_limit, ts_period, stats, layout, st: Mutex::new(st) };
+        let rcp_d = dev_props.vendor_id == 0x1002 && has_f64;
+        let inner = Inner { _entry: entry, instance, pd, dev, queue, tq, qfs: [qf, tf.unwrap_or(qf)], csem, tsem, mem, budget, igpu, gfx11, wave64, rcp_d, has_f64, coop, dp_tile, coop_i8, amd_coherent, amd_plain, cr, llama: crate::cuda::llama_numerics() as u32, kv_mode: crate::cuda::kv_mode(), smem_limit, ts_period, stats, layout, st: Mutex::new(st) };
         let staging = inner.buffer(STAGING, HOST)?;
         let map = unsafe { inner.dev.map_memory(staging.1, 0, vk::WHOLE_SIZE, vk::MemoryMapFlags::empty()) };
         let mut st = inner.st();
         st.staging = staging;
         st.map = map? as usize;
         // In mailbox memory: the GPU must see the host's give-up word (err[2]) at once, as it sees the worker's answers.
-        let (b, m) = inner.buffer(12, if inner.amd_coherent { BAR_AMD } else { BAR })?;
+        let bar_wants = if inner.amd_coherent { BAR_AMD } else if inner.igpu { BAR_IGPU } else { BAR };
+        let (b, m) = inner.buffer(12, bar_wants)?;
         let p = unsafe { inner.dev.map_memory(m, 0, vk::WHOLE_SIZE, vk::MemoryMapFlags::empty()) }?;
         unsafe { (p as *mut [u32; 3]).write_volatile([0, 0, 0]) };
         st.err = (b, m, p as usize, unsafe { inner.dev.get_buffer_device_address(&vk::BufferDeviceAddressInfo::default().buffer(b)) });
@@ -797,7 +808,8 @@ impl Inner {
         let code = SPV.iter().find(|s| s.0 == name).with_context(|| format!("no Vulkan kernel {name}"))?.1;
         // One choke point for Workgroup shared memory: the driver creates such a pipeline and faults at dispatch.
         spv_smem::check_shared_memory(name, spec, self.kv_mode, self.smem_limit)?;
-        let words = ash::util::read_spv(&mut std::io::Cursor::new(code))?;
+        let mut words = ash::util::read_spv(&mut std::io::Cursor::new(code))?;
+        if !self.has_f64 { words = strip_f64_spv(&words); }
         let m = unsafe { self.dev.create_shader_module(&vk::ShaderModuleCreateInfo::default().code(&words), None) }?;
         let n = spec.len() as u32;
         let entries: Vec<_> = (0..n).map(|i| vk::SpecializationMapEntry::default().constant_id(i).offset(4 * i).size(4))
@@ -842,10 +854,93 @@ impl Vk {
     }
 }
 
+/// Rewrite a SPIR-V module for devices without `shaderFloat64` (e.g. Intel Gen12 Iris Xe): drop `OpCapability Float64`
+/// and `OpTypeFloat 64`, map all f64 types/constants/ops to the module's existing f32 type, and turn `OpFConvert`
+/// between f32 and f64 into `OpCopyObject`. Push-constant `double ts` stays at its 8-byte aligned offset (`TsArg`).
+fn strip_f64_spv(words: &[u32]) -> Vec<u32> {
+    if words.len() < 5 { return words.to_vec(); }
+    let (mut f32_ty, mut f64_ty) = (0u32, 0u32);
+    let mut i = 5;
+    while i < words.len() {
+        let (op, cnt) = (words[i] & 0xFFFF, (words[i] >> 16) as usize);
+        if cnt == 0 || i + cnt > words.len() { break; }
+        if op == 22 && cnt == 3 {
+            if words[i + 2] == 32 { f32_ty = words[i + 1]; }
+            else if words[i + 2] == 64 { f64_ty = words[i + 1]; }
+        }
+        i += cnt;
+    }
+    if f64_ty == 0 || f32_ty == 0 { return words.to_vec(); }
+    let mut f64_vals = std::collections::HashSet::<u32>::new();
+    let mut i = 5;
+    while i < words.len() {
+        let (op, cnt) = (words[i] & 0xFFFF, (words[i] >> 16) as usize);
+        if cnt == 0 || i + cnt > words.len() { break; }
+        if cnt >= 3 && !matches!(op, 5..=8 | 11 | 14..=17 | 19 | 22 | 30 | 32 | 71 | 72) && words[i + 1] == f64_ty {
+            f64_vals.insert(words[i + 2]);
+        }
+        i += cnt;
+    }
+    let mut out = Vec::with_capacity(words.len());
+    out.extend_from_slice(&words[..5]);
+    let mut i = 5;
+    while i < words.len() {
+        let (op, cnt) = (words[i] & 0xFFFF, (words[i] >> 16) as usize);
+        if cnt == 0 || i + cnt > words.len() { out.extend_from_slice(&words[i..]); break; }
+        let inst = &words[i..i + cnt];
+        i += cnt;
+        if op == 17 && cnt >= 2 && inst[1] == 10 { continue; } // OpCapability Float64
+        if op == 22 && cnt == 3 && inst[1] == f64_ty { continue; } // OpTypeFloat 64
+        if op == 43 && cnt == 5 && inst[1] == f64_ty { // OpConstant f64 -> f32
+            let d = f64::from_bits(inst[3] as u64 | ((inst[4] as u64) << 32));
+            // Cody-Waite tail of pi/2 in f64 (6.123e-17) becomes the f32 tail (pi/2 - f32(pi/2)) for accurate RoPE.
+            let f = if (d - 6.123233995736766e-17).abs() < 1e-24 {
+                (std::f64::consts::FRAC_PI_2 - (std::f64::consts::FRAC_PI_2 as f32) as f64) as f32
+            } else {
+                d as f32
+            };
+            out.extend_from_slice(&[(4 << 16) | 43, f32_ty, inst[2], f.to_bits()]);
+            continue;
+        }
+        if op == 115 && cnt == 4 && (inst[1] == f64_ty || (inst[1] == f32_ty && f64_vals.contains(&inst[3]))) {
+            // OpFConvert between f32 and f64 -> OpCopyObject (83) on f32.
+            out.extend_from_slice(&[(4 << 16) | 83, f32_ty, inst[2], inst[3]]);
+            continue;
+        }
+        if op == 30 { // OpTypeStruct: rewrite f64 member types to f32
+            out.push(inst[0]);
+            out.push(inst[1]);
+            for &m in &inst[2..] { out.push(if m == f64_ty { f32_ty } else { m }); }
+            continue;
+        }
+        if op == 32 && cnt == 4 && inst[3] == f64_ty { // OpTypePointer -> f32
+            out.extend_from_slice(&[inst[0], inst[1], inst[2], f32_ty]);
+            continue;
+        }
+        if cnt >= 3 && !matches!(op, 5..=8 | 11 | 14..=17 | 19 | 22 | 30 | 32 | 71 | 72) && inst[1] == f64_ty {
+            out.push(inst[0]);
+            out.push(f32_ty);
+            out.extend_from_slice(&inst[2..]);
+            continue;
+        }
+        out.extend_from_slice(inst);
+    }
+    out
+}
+
 /// A push constant argument: pointers are u64, the rest 32-bit, each at its natural alignment (std430).
 trait Arg { fn put(&self, v: &mut Vec<u8>); }
 impl Arg for u64 { fn put(&self, v: &mut Vec<u8>) { v.resize(v.len().next_multiple_of(8), 0); v.extend(self.to_le_bytes()) } }
 impl Arg for f64 { fn put(&self, v: &mut Vec<u8>) { v.resize(v.len().next_multiple_of(8), 0); v.extend(self.to_le_bytes()) } }
+/// RoPE `ts` argument: 8-byte aligned f64 on f64-capable GPUs, or f32 + 4 zero padding bytes on f32-only GPUs.
+struct TsArg(f64, bool);
+impl Arg for TsArg {
+    fn put(&self, v: &mut Vec<u8>) {
+        v.resize(v.len().next_multiple_of(8), 0);
+        if self.1 { v.extend(self.0.to_le_bytes()); }
+        else { v.extend((self.0 as f32).to_le_bytes()); v.extend([0u8; 4]); }
+    }
+}
 impl Arg for u32 { fn put(&self, v: &mut Vec<u8>) { v.extend(self.to_le_bytes()) } }
 impl Arg for i32 { fn put(&self, v: &mut Vec<u8>) { v.extend(self.to_le_bytes()) } }
 impl Arg for f32 { fn put(&self, v: &mut Vec<u8>) { v.extend(self.to_le_bytes()) } }
@@ -1214,11 +1309,13 @@ impl Backend for Vk {
     }
 
     fn moe_mailbox_optional(&self) -> bool { true }
+    fn moe_host_sync(&self) -> bool { self.0.igpu && !self.0.amd_coherent && std::env::var_os("STRATA_VK_NO_HOST_SYNC").is_none() }
     fn verify_rows(&self) -> usize { crate::cpu_worker::TMAX }
 
-    /// Device memory mapped through the BAR (`BAR`, or `BAR_AMD`).
+    /// Device memory mapped through the BAR (`BAR`, `BAR_IGPU`, or `BAR_AMD`).
     fn host_mailbox(&self, words: usize) -> anyhow::Result<(Buf, *mut u32)> {
-        let (b, p) = self.buf(4 * words.max(1), if self.0.amd_coherent { BAR_AMD } else { BAR })?;
+        let bar_wants = if self.0.amd_coherent { BAR_AMD } else if self.0.igpu { BAR_IGPU } else { BAR };
+        let (b, p) = self.buf(4 * words.max(1), bar_wants)?;
         Ok((b, p.cast()))
     }
     fn preflight(&self, types: &[GgmlType], verbose: bool) -> anyhow::Result<()> { Vk::preflight(self, types, verbose) }
@@ -1307,13 +1404,14 @@ impl Backend for Vk {
         self.rms_norm_q(x, x_stride, w, out, out_stride, n, rows, eps, 0, 0)
     }
     fn rms_norm_q(&self, x: u64, x_stride: usize, w: u64, out: u64, out_stride: usize, n: usize, rows: usize, eps: f32, xq: u64, res: u64) -> anyhow::Result<()> {
-        self.run("rms_norm", &[self.0.llama], [rows, 1, 1], &[&x, &w, &out, &xq, &(x_stride as u32), &(out_stride as u32), &(n as u32), &eps, &0u64, &0f64, &0u32, &0u32, &res, &0u64, &0u64, &0u64])
+        let ts = TsArg(0.0, self.0.has_f64);
+        self.run("rms_norm", &[self.0.llama], [rows, 1, 1], &[&x, &w, &out, &xq, &(x_stride as u32), &(out_stride as u32), &(n as u32), &eps, &0u64, &ts, &0u32, &0u32, &res, &0u64, &0u64, &0u64])
     }
     fn rms_norm_rope(&self, x: u64, x_stride: usize, w: u64, out: u64, n: usize, rows: usize, eps: f32, per: usize, n_rot: usize, step: u64, base: f32) -> anyhow::Result<()> {
         self.rms_norm_rope_kv(x, x_stride, w, out, n, rows, eps, per, n_rot, step, base, 0, 0, 0)
     }
     fn rms_norm_rope_kv(&self, x: u64, x_stride: usize, w: u64, out: u64, n: usize, rows: usize, eps: f32, per: usize, n_rot: usize, step: u64, base: f32, v: u64, kc: u64, vc: u64) -> anyhow::Result<()> {
-        let ts = (base as f64).powf(-2.0 / n_rot as f64);
+        let ts = TsArg((base as f64).powf(-2.0 / n_rot as f64), self.0.has_f64);
         self.run("rms_norm", &[self.0.llama], [rows, 1, 1], &[&x, &w, &out, &0u64, &(x_stride as u32), &(n as u32), &(n as u32), &eps, &step, &ts, &(per as u32), &(n_rot as u32), &0u64, &v, &kc, &vc])
     }
     fn argmax_rows(&self, x: u64, n: usize, rows: usize, out: u64) -> anyhow::Result<()> {
@@ -1328,7 +1426,7 @@ impl Backend for Vk {
         self.run("l2_norm", &[], [rows, 1, 1], &[&x, &(n as u32), &(per as u32), &(stride as u32), &eps])
     }
     fn rope_pairs(&self, x: u64, stride: usize, heads: usize, per: usize, n_rot: usize, step: u64, base: f32, lo: usize, hi: usize) -> anyhow::Result<()> {
-        let ts = (base as f64).powf(-2.0 / n_rot as f64);
+        let ts = TsArg((base as f64).powf(-2.0 / n_rot as f64), self.0.has_f64);
         self.run("rope_neox", &[], [heads / per, 1, 1], &[&x, &step, &ts, &(stride as u32), &(per as u32), &(n_rot as u32), &(lo as u32), &(hi as u32)])
     }
     fn add(&self, x: u64, y: u64, n: usize) -> anyhow::Result<()> { self.run("add", &[], [n.div_ceil(256), 1, 1], &[&x, &y, &(n as u32)]) }
@@ -1458,7 +1556,7 @@ impl Backend for Vk {
         Ok(xq)
     }
     fn qsa_pool(&self, ik: u64, ring: u64, pool: u64, w: u64, step: u64, t: usize, n_rot: usize, base: f32, eps: f32) -> anyhow::Result<()> {
-        let ts = (base as f64).powf(-2.0 / n_rot as f64);
+        let ts = TsArg((base as f64).powf(-2.0 / n_rot as f64), self.0.has_f64);
         self.run("qsa_pool", &[], [t / 4 + 1, 1, 1], &[&ik, &ring, &pool, &w, &step, &ts, &(t as u32), &(n_rot as u32), &eps])
     }
     fn qsa_select(&self, q: u64, pool: u64, score: u64, sel: u64, mask: u64, step: u64, r0: usize, rows: usize, nbs: usize, top: usize, sst: usize, mw: usize) -> anyhow::Result<()> {
@@ -1472,10 +1570,17 @@ impl Backend for Vk {
     fn moe_route(&self, p: u64, n: usize, k: usize, extra_scale: f32, table: u64, ids: u64, wts: u64, slots: u64, wh: u64, h: u64, mb: u64, nh: usize, h_off: usize, step: u64, t: usize, pid: u64, sigmoid: bool) -> anyhow::Result<()> {
         debug_assert_eq!(pid, 0, "the Vulkan backend has no next-layer prefetch");
         ensure!(n <= 512 && k <= 32, "moe_route: {n} experts, top {k}");
-        self.run("moe_route", &[], [1, 1, 1], &[&p, &table, &ids, &wts, &slots, &wh, &h, &mb, &step, &(n as u32), &(k as u32), &extra_scale, &(nh as u32), &(h_off as u32), &(t as u32), &(sigmoid as u32)])
+        self.run("moe_route", &[], [1, 1, 1], &[&p, &table, &ids, &wts, &slots, &wh, &h, &mb, &step, &(n as u32), &(k as u32), &extra_scale, &(nh as u32), &(h_off as u32), &(t as u32), &(sigmoid as u32)])?;
+        if self.0.igpu && mb != 0 {
+            let mut st = self.0.st();
+            let cb = self.0.cb(&mut st)?;
+            self.0.barrier(cb, true);
+        }
+        Ok(())
     }
     fn moe_prefetch_supported(&self) -> bool { !self.0.gfx11 && !self.0.igpu }
     fn moe_combine(&self, x: u64, ye: u64, w: u64, k: usize, sh: u64, sg: u64, mb: u64, y_off: usize, step: u64, slots: u64, n: usize, t: usize) -> anyhow::Result<()> {
+        if self.0.igpu && mb != 0 { self.host_to_shader_barrier()?; }
         let err = self.0.st().err.3;
         self.run("moe_combine", &[], [n.div_ceil(256), t, 1], &[&x, &ye, &w, &sh, &sg, &mb, &step, &slots, &err, &(k as u32), &(y_off as u32), &(n as u32)])?;
         if mb != 0 { self.0.skip_rest(&mut self.0.st())?; }
@@ -1487,6 +1592,7 @@ impl Backend for Vk {
             self.moe_gemv_nm(ty, rows, cols, w, stride, slots, t * k, h, cols, 1, ye, None, xq, t)?;
             return self.moe_combine(x, ye, wh, k, sh, sg, mb, y_off, step, slots, rows, t);
         }
+        if self.0.igpu && mb != 0 { self.host_to_shader_barrier()?; }
         // Rows per workgroup as moe_gemv's rows per subgroup: each subgroup takes a slot.
         let (rpw, err) = ((2048 / cols).clamp(1, 8), self.0.st().err.3);
         self.run("moe_down_combine", &self.wspec(ty), [rows.div_ceil(rpw), t, 1], &[&w, &slots, &xq, &(stride as u64), &x, &wh, &sh, &sg, &mb, &step,
@@ -1497,6 +1603,15 @@ impl Backend for Vk {
 }
 
 impl Vk {
+    /// Make CPU mailbox writes visible to compute shaders (L3 cache invalidate on iGPUs).
+    fn host_to_shader_barrier(&self) -> anyhow::Result<()> {
+        let mut st = self.0.st();
+        let cb = self.0.cb(&mut st)?;
+        let m = vk::MemoryBarrier::default().src_access_mask(vk::AccessFlags::HOST_WRITE).dst_access_mask(vk::AccessFlags::SHADER_READ);
+        unsafe { self.0.dev.cmd_pipeline_barrier(cb, vk::PipelineStageFlags::HOST, vk::PipelineStageFlags::COMPUTE_SHADER, vk::DependencyFlags::empty(), &[m], &[], &[]) };
+        Ok(())
+    }
+
     fn moe_gemv_nm(&self, ty: GgmlType, rows: usize, cols: usize, w: u64, stride: usize, ids: u64, k: usize, x: u64, x_stride: usize, xg: usize, y: u64, pair: Option<(i64, i64)>, xq: u64, max_dup: usize) -> anyhow::Result<()> {
         ensure!(xg > 0 && k % xg == 0, "moe_gemv: {k} slots in groups of {xg}");
         let (nc, ws, ntok) = (gemv_cols(self.0.llama, ty, cols)?, self.wspec(ty), k / xg);

@@ -61,6 +61,49 @@ pub fn gpu_weight_types(g: &crate::gguf::Gguf) -> Vec<GgmlType> {
 #[derive(Clone, Copy)]
 struct HcAt { xn: u64, lo: u64, hg: u64, inj: u64, h: u64, hq: u64, emb: u64, pk: u64, pq: u64, pg: u64, pn: u64, pv: u64, gemm: bool }
 
+struct InklingMixer {
+    is_swa: bool,
+    kv_cap: usize,
+    rel_extent: usize,
+    attn_res_q: Option<GpuTensor>,
+    attn_norm: Option<GpuTensor>,
+    q_inp_norm: Option<GpuTensor>,
+    k_inp_norm: Option<GpuTensor>,
+    v_inp_norm: Option<GpuTensor>,
+    q: GpuTensor,
+    gate: GpuTensor,
+    k: GpuTensor,
+    v: GpuTensor,
+    o: GpuTensor,
+    q_clip: GpuTensor,
+    rel: GpuTensor,
+    rel_bias: GpuTensor,
+    rel_clip: GpuTensor,
+    sink_proj: GpuTensor,
+    k_conv: GpuTensor,
+    v_conv: GpuTensor,
+    k_conv_proj: Option<GpuTensor>,
+    v_conv_proj: Option<GpuTensor>,
+    attn_post_conv: GpuTensor,
+    ffn_res_q: GpuTensor,
+    ffn_norm: GpuTensor,
+    ffn_post_conv: GpuTensor,
+    kc: Vec<Buf>,
+    vc: Vec<Buf>,
+    k_sconv: Vec<Buf>,
+    v_sconv: Vec<Buf>,
+    attn_sconv: Vec<Buf>,
+    ffn_sconv: Vec<Buf>,
+    snap: Option<[Buf; 4]>,
+}
+
+struct InklingLoopCtrl {
+    msg_query: GpuTensor,
+    down: [GpuTensor; 4],
+    forget: [GpuTensor; 4],
+    gain: [GpuTensor; 4],
+}
+
 enum Mixer {
     Delta {
         qkv: GpuTensor, gate: GpuTensor, beta: GpuTensor, alpha: GpuTensor, dt_bias: GpuTensor, a: GpuTensor,
@@ -71,6 +114,7 @@ enum Mixer {
     },
     /// `kc`, `vc`: the KV cache per slot.
     Attn { q: GpuTensor, k: GpuTensor, v: GpuTensor, qn: GpuTensor, kn: GpuTensor, o: GpuTensor, kc: Vec<Buf>, vc: Vec<Buf>, qsa: Option<Qsa>, sink: Option<GpuTensor> },
+    Inkling(Box<InklingMixer>),
 }
 
 /// QSA indexer of an attention layer (qwen4exp, see `Model::qsa`): projections and norms, the pooled keys (128 floats
@@ -94,7 +138,7 @@ struct Shared { gate_inp: Option<GpuTensor>, gate: GpuTensor, up: GpuTensor, dow
 
 enum Ffn {
     Dense { gate: GpuTensor, up: GpuTensor, down: GpuTensor },
-    Moe { router: GpuTensor, shared: Option<Shared> },
+    Moe { router: GpuTensor, bias: Option<GpuTensor>, shared: Option<Shared> },
 }
 
 /// qwen4exp hyper-connection read weights (`{p}norm/down/up/inject.weight`, see `Model::hc_read`).
@@ -116,10 +160,20 @@ struct MhcRouter { weight: GpuTensor, buf: Buf, out_dim: usize }
 struct Layer { attn_norm: Option<GpuTensor>, post_norm: Option<GpuTensor>, hc: Option<[HcRead; 2]>, mhc: Option<(u8, MhcRouter, MhcRouter)>, ple: Option<Ple>, mixer: Mixer, ffn: Ffn }
 
 /// MTP draft head: the `nextn` block (layer n_layer) with its own KV cache and CPU worker.
-/// Buffers for a copy of the DeltaNet (conv, s) states of `layers` (all or none).
+/// Buffers for a copy of recurrent states (DeltaNet conv/s or Inkling sconv states) of `layers`.
 fn alloc_saved(g: &dyn Backend, layers: &[Layer]) -> anyhow::Result<Vec<(Buf, Buf)>> {
-    layers.iter().filter_map(|l| match &l.mixer { Mixer::Delta { conv, s, .. } => Some((conv[0].len(), s[0].len())), _ => None })
-        .map(|(c, s)| Ok((g.alloc(c)?, g.alloc(s)?))).collect()
+    let mut out = Vec::new();
+    for l in layers {
+        match &l.mixer {
+            Mixer::Delta { conv, s, .. } => out.push((g.alloc(conv[0].len())?, g.alloc(s[0].len())?)),
+            Mixer::Inkling(ik) => {
+                out.push((g.alloc(ik.k_sconv[0].len())?, g.alloc(ik.v_sconv[0].len())?));
+                out.push((g.alloc(ik.attn_sconv[0].len())?, g.alloc(ik.ffn_sconv[0].len())?));
+            }
+            Mixer::Attn { .. } => {}
+        }
+    }
+    Ok(out)
 }
 
 /// A saved conversation state in host memory: its tokens, the PLE tokens before it, the `slot` buffers and the KV
@@ -401,6 +455,7 @@ fn build_shortlist(m: &Model, gpu: &dyn Backend, output: Option<&GpuTensor>) -> 
     let gpu_ids: Vec<i32> = ids.iter().map(|&x| x as i32).collect();
     let buf = gpu.zeros::<i32>(gpu_ids.len())?;
     gpu.put(&gpu_ids, &buf, 0)?;
+    eprintln!("draft vocabulary: {} of {} rows on {}", ids.len(), c.n_vocab, gpu.name());
     Ok(Some(Shortlist { buf, ids, in_set }))
 }
 
@@ -447,6 +502,9 @@ pub struct GpuModel<'a> {
     output_norm: Option<GpuTensor>,
     /// Hyper-connection read before the head (qwen4exp, in place of output_norm).
     output_hc: Option<HcRead>,
+    /// Inkling-2-Loop output residual attention query (`output_res_query.weight`) and per-physical-loop-layer control weights.
+    inkling_out_res_q: Option<GpuTensor>,
+    inkling_loop: Vec<InklingLoopCtrl>,
     /// None on all but the last part of a split model.
     output: Option<GpuTensor>,
     /// qwen4exp PLE: the normalized rows of the last 16 positions (see `ple_conv`), its copy at `save_state`, the two
@@ -718,7 +776,70 @@ impl<'a> GpuModel<'a> {
         } else {
             0
         };
+        let lt_phys = |ip: usize, s: &str| -> anyhow::Result<GpuTensor> {
+            if let Some(cached) = lt_cache.borrow().get(&(ip, s.to_string())) {
+                return Ok(cached.clone());
+            }
+            let gt = gpu.upload(&m.w.phys(ip, s)?)?;
+            lt_cache.borrow_mut().insert((ip, s.to_string()), gt.clone());
+            Ok(gt)
+        };
         let load_layer = |il: usize, kind: LayerKind| -> anyhow::Result<Layer> {
+            if let Some(ic) = &c.inkling {
+                let ip = c.phys_layer.get(il).copied().unwrap_or(il);
+                let is_swa = ic.layer_swa.get(ip).copied().unwrap_or(false);
+                let kv_cap = if is_swa { ic.sliding_window.min(ctx) } else { ctx };
+                let rel_extent = if is_swa { ic.sliding_window } else { ic.rel_extent };
+                let lags = ic.sconv_kernel.saturating_sub(1);
+                let ik = InklingMixer {
+                    is_swa,
+                    kv_cap,
+                    rel_extent,
+                    attn_res_q: if ip > 0 { Some(lt_phys(ip, "attn_res_query.weight")?) } else { None },
+                    attn_norm: if is_swa { Some(lt_phys(ip, "attn_norm.weight")?) } else { None },
+                    q_inp_norm: if !is_swa { Some(lt_phys(ip, "attn_q_inp_norm.weight")?) } else { None },
+                    k_inp_norm: if !is_swa { Some(lt_phys(ip, "attn_k_inp_norm.weight")?) } else { None },
+                    v_inp_norm: if !is_swa { Some(lt_phys(ip, "attn_v_inp_norm.weight")?) } else { None },
+                    q: lt_phys(ip, "attn_q.weight")?,
+                    gate: lt_phys(ip, "attn_gate.weight")?,
+                    k: lt_phys(ip, "attn_k.weight")?,
+                    v: lt_phys(ip, "attn_v.weight")?,
+                    o: lt_phys(ip, "attn_output.weight")?,
+                    q_clip: lt_phys(ip, "attn_q_clip.weight")?,
+                    rel: lt_phys(ip, "attn_rel.weight")?,
+                    rel_bias: lt_phys(ip, "attn_rel_bias.weight")?,
+                    rel_clip: lt_phys(ip, "attn_rel_clip.weight")?,
+                    sink_proj: lt_phys(ip, "attn_sink_proj.weight")?,
+                    k_conv: lt_phys(ip, "attn_k_conv.weight")?,
+                    v_conv: lt_phys(ip, "attn_v_conv.weight")?,
+                    k_conv_proj: if !is_swa { Some(lt_phys(ip, "attn_k_conv_proj.weight")?) } else { None },
+                    v_conv_proj: if !is_swa { Some(lt_phys(ip, "attn_v_conv_proj.weight")?) } else { None },
+                    attn_post_conv: lt_phys(ip, "attn_post_conv.weight")?,
+                    ffn_res_q: lt_phys(ip, "ffn_res_query.weight")?,
+                    ffn_norm: lt_phys(ip, "ffn_norm.weight")?,
+                    ffn_post_conv: lt_phys(ip, "ffn_post_conv.weight")?,
+                    kc: (0..ns).map(|_| gpu.zeros::<u16>(gpu.kv_words(kv_cap * kv))).collect::<anyhow::Result<_>>()?,
+                    vc: (0..ns).map(|_| gpu.zeros::<u16>(gpu.kv_words(kv_cap * kv))).collect::<anyhow::Result<_>>()?,
+                    k_sconv: (0..ns).map(|_| gpu.zeros::<f32>(lags * kv)).collect::<anyhow::Result<_>>()?,
+                    v_sconv: (0..ns).map(|_| gpu.zeros::<f32>(lags * kv)).collect::<anyhow::Result<_>>()?,
+                    attn_sconv: (0..ns).map(|_| gpu.zeros::<f32>(lags * c.n_embd)).collect::<anyhow::Result<_>>()?,
+                    ffn_sconv: (0..ns).map(|_| gpu.zeros::<f32>(lags * c.n_embd)).collect::<anyhow::Result<_>>()?,
+                    snap: if nsnap > 0 {
+                        Some([
+                            gpu.zeros::<f32>(nsnap * lags * kv)?,
+                            gpu.zeros::<f32>(nsnap * lags * kv)?,
+                            gpu.zeros::<f32>(nsnap * lags * c.n_embd)?,
+                            gpu.zeros::<f32>(nsnap * lags * c.n_embd)?,
+                        ])
+                    } else { None },
+                };
+                let ffn = Ffn::Moe {
+                    router: lt_phys(ip, "ffn_gate_inp.weight")?,
+                    bias: lt_phys(ip, "exp_probs_b.bias").ok(),
+                    shared: None,
+                };
+                return Ok(Layer { attn_norm: None, post_norm: None, hc: None, mhc: None, ple: None, mixer: Mixer::Inkling(Box::new(ik)), ffn });
+            }
             let mixer = if kind == LayerKind::Delta {
                 Mixer::Delta {
                     qkv: lt(il, "attn_qkv.weight")?, gate: lt(il, "attn_gate.weight")?, beta: lt(il, "ssm_beta.weight")?,
@@ -761,7 +882,7 @@ impl<'a> GpuModel<'a> {
                         up: lt(il, "ffn_up_shexp.weight")?, down: lt(il, "ffn_down_shexp.weight")?,
                     })
                 } else { None };
-                Ffn::Moe { router: lt(il, "ffn_gate_inp.weight")?, shared }
+                Ffn::Moe { router: lt(il, "ffn_gate_inp.weight")?, bias: None, shared }
             } else {
                 Ffn::Dense { gate: lt(il, "ffn_gate.weight")?, up: lt(il, "ffn_up.weight")?, down: lt(il, "ffn_down.weight")? }
             };
@@ -786,6 +907,28 @@ impl<'a> GpuModel<'a> {
             Ok(Layer { attn_norm, post_norm, hc, mhc, ple, mixer, ffn })
         };
         let layers = range.clone().map(|il| load_layer(il, c.layers[il])).collect::<anyhow::Result<Vec<_>>>()?;
+        let inkling_out_res_q = if last && c.inkling.is_some() { Some(up("output_res_query.weight")?) } else { None };
+        let inkling_loop = if let Some(ic) = &c.inkling {
+            ensure!(range.start == 0 && last, "inkling2_loop multi-GPU layer split is not supported yet");
+            let mut v = Vec::with_capacity(ic.loop_end - ic.loop_start);
+            for ip in ic.loop_start..ic.loop_end {
+                let mut down = Vec::with_capacity(4);
+                let mut forget = Vec::with_capacity(4);
+                let mut gain = Vec::with_capacity(4);
+                for which in ["q", "k", "v", "ffn"] {
+                    down.push(lt_phys(ip, &format!("loop_{which}_ctrl_down.weight"))?);
+                    forget.push(lt_phys(ip, &format!("loop_{which}_ctrl_forget.weight"))?);
+                    gain.push(lt_phys(ip, &format!("loop_{which}_ctrl_gain.weight"))?);
+                }
+                v.push(InklingLoopCtrl {
+                    msg_query: lt_phys(ip, "loop_msg_query.weight")?,
+                    down: down.try_into().ok().unwrap(),
+                    forget: forget.try_into().ok().unwrap(),
+                    gain: gain.try_into().ok().unwrap(),
+                });
+            }
+            v
+        } else { Vec::new() };
         let (output_norm, output_hc) = if !last { (None, None) } else if c.hc_n > 0 { (None, Some(hc_read("output_hc_")?)) } else { (Some(up("output_norm.weight")?), None) };
         let ple_ring = if c.n_embd_ple > 0 { Some((gpu.zeros::<f32>(16 * hcn * c.n_embd)?, gpu.zeros::<f32>(16 * hcn * c.n_embd)?)) } else { None };
         let output = if last { Some(up("output.weight").or_else(|_| up("token_embd.weight"))?) } else { None };
@@ -1003,6 +1146,22 @@ impl<'a> GpuModel<'a> {
             let d = c.mhc_streams * c.n_embd;
             sizes.extend([("mr", d), ("xn", d), ("mo", c.n_embd)]);
         }
+        if let Some(ic) = &c.inkling {
+            let ne = c.n_embd;
+            let rel_max = ic.rel_extent.max(ic.sliding_window);
+            sizes.extend([
+                ("ik_blocks", 8 * ne), ("ik_pre_blocks", 2 * ne), ("ik_pre_cur", ne),
+                ("ik_prev_blocks", 4 * ne), ("ik_prev_cur", ne), ("ik_msgs", 4 * ne),
+                ("ik_in3", 3 * ne), ("ik_ctrl_cat", 2 * ne), ("ik_ctrl_g", ic.gate_rank),
+                ("ik_ctrl_f", ne), ("ik_ctrl_gn", ne),
+                ("ik_xq", ne), ("ik_xk", ne), ("ik_xv", ne),
+                ("ik_xkq", ne * 9 / 32), ("ik_xvq", ne * 9 / 32),
+                ("ik_gate", c.n_head * c.head_dim), ("ik_r", c.n_head * ic.d_rel),
+                ("ik_sinks", c.n_head), ("ik_rel_tab", c.n_head * rel_max),
+                ("ik_dyn_k", c.n_head_kv * ic.sconv_kernel), ("ik_dyn_v", c.n_head_kv * ic.sconv_kernel),
+                ("ik_k2", kv), ("ik_v2", kv), ("ik_mo", ne), ("ik_mo2", ne),
+            ]);
+        }
         let mhc_ones = if c.mhc_streams > 0 {
             let d = c.mhc_streams * c.n_embd;
             let b = gpu.zeros::<f32>(d)?;
@@ -1049,7 +1208,7 @@ impl<'a> GpuModel<'a> {
         if ns > 1 { for q in &mut seqs { q.saved = alloc_saved(&*gpu, &layers)?; } }
         let saved = std::mem::take(&mut seqs[0].saved);
         // `step_batch` covers plain dense attention models in one part; the rest decode `STEP_ROWS` rows a forward.
-        let plain = output_norm.is_some() && output.is_some() && range.start == 0 && !mtp && c.hc_n == 0 && c.n_embd_ple == 0 && !qsa_on
+        let plain = output_norm.is_some() && output.is_some() && range.start == 0 && !mtp && c.hc_n == 0 && c.n_embd_ple == 0 && !qsa_on && c.inkling.is_none()
             && layers.iter().enumerate().all(|(il, l)| l.attn_norm.is_some() && l.post_norm.is_some() && matches!(l.mixer, Mixer::Attn { .. })
                 && matches!(l.ffn, Ffn::Dense { .. }) && c.rope_layer.get(il).copied().unwrap_or(true));
         let bt = match &pf {
@@ -1106,10 +1265,15 @@ impl<'a> GpuModel<'a> {
         }
         let prefetch = c.is_moe() && gpu.moe_prefetch_supported() && want_prefetch;
         let pids = if prefetch { Some(gpu.zeros::<i32>((c.n_layer + 1) * c.n_expert_used)?) } else { None };
+        let kv_per_slot_bytes: usize = layers.iter().map(|l| match &l.mixer {
+            Mixer::Attn { kc, vc, .. } => kc[0].len() + vc[0].len(),
+            Mixer::Inkling(ik) => ik.kc[0].len() + ik.vc[0].len(),
+            Mixer::Delta { .. } => 0,
+        }).sum();
         let mb = |b: usize| b as f64 / 1048576.0;
         eprintln!(
             "plan: weights+state+scratch {:.0} MB (KV {:.0} MB for {ctx} tokens{}, prefill {:.0} MB), expert slots {:.0} MB, resident experts {}/{}",
-            mb(free0.saturating_sub(free1)), mb(2 * 2 * gpu.kv_words(ctx * kv) * c.layers[range.clone()].iter().filter(|&&k| k == LayerKind::Attn).count()),
+            mb(free0.saturating_sub(free1)), mb(kv_per_slot_bytes),
             if ns > 1 { format!(" in each of {ns} slots") } else { String::new() }, mb(pf.as_ref().map_or(0, |p| p.bytes())),
             mb(cache.as_ref().map_or(0, |x| x.slot_bytes_total())),
             cache.as_ref().map_or(0, |x| x.resident_count()), cache.as_ref().map_or(0, |x| x.total_experts()),
@@ -1128,7 +1292,7 @@ impl<'a> GpuModel<'a> {
         let adapt_swaps = std::env::var("STRATA_ADAPT_SWAPS").ok().and_then(|v| v.parse().ok()).unwrap_or(64);
         let reset_counts_after_prefill = std::env::var_os("STRATA_RESET_COUNTS").is_some();
         let _ = &mut ext_draft;
-        Ok(GpuModel { m, gpu, layers, output_norm, output_hc, output, ple_ring, qsa, ple_prev: [-1, -1], saved_ple_prev: [-1, -1], ple_undo: ([-1, -1], vec![]), bufs, x, worker, logits, amax, ids, slots, step_buf, rope_buf, rope_offset: 0, hada, mrope: false, mrope_buf: gpu_mrope, ctx, pos: 0, saved, saved_pos: 0, saved_ids: vec![], sys: None, parked: vec![], owner: 0, saved_owner: 0, sys_owner: 0, cache_ram: 0, cache, adapt_every, adapt_swaps, reset_counts_after_prefill, hits: 0, misses: 0, tokens: 0, mailbox_writes: Default::default(), mailbox_reads: Default::default(), pids, cpu_time: Duration::ZERO, resumed: Default::default(), lora_applied: Default::default(), drafts: (0, 0), split_time: Default::default(), k, nsnap, short: 32, pf, prompt_cache_path: None, bt, mtp, dflash, ext_draft, ext_draft_pend: Vec::new(), mhc_ones, graph_tag: 0, ngram: None, first: range.start, next: None,
+        Ok(GpuModel { m, gpu, layers, output_norm, output_hc, inkling_out_res_q, inkling_loop, output, ple_ring, qsa, ple_prev: [-1, -1], saved_ple_prev: [-1, -1], ple_undo: ([-1, -1], vec![]), bufs, x, worker, logits, amax, ids, slots, step_buf, rope_buf, rope_offset: 0, hada, mrope: false, mrope_buf: gpu_mrope, ctx, pos: 0, saved, saved_pos: 0, saved_ids: vec![], sys: None, parked: vec![], owner: 0, saved_owner: 0, sys_owner: 0, cache_ram: 0, cache, adapt_every, adapt_swaps, reset_counts_after_prefill, hits: 0, misses: 0, tokens: 0, mailbox_writes: Default::default(), mailbox_reads: Default::default(), pids, cpu_time: Duration::ZERO, resumed: Default::default(), lora_applied: Default::default(), drafts: (0, 0), split_time: Default::default(), k, nsnap, short: 32, pf, prompt_cache_path: None, bt, mtp, dflash, ext_draft, ext_draft_pend: Vec::new(), mhc_ones, graph_tag: 0, ngram: None, first: range.start, next: None,
                       cur: 0, seqs, rows: vec![], row_tokens: 0 })
     }
 
@@ -1161,6 +1325,14 @@ impl<'a> GpuModel<'a> {
             match &l.mixer {
                 Mixer::Delta { conv, s, .. } => { self.gpu.memset(&conv[self.cur])?; self.gpu.memset(&s[self.cur])?; }
                 Mixer::Attn { kc, vc, .. } => { self.gpu.memset(&kc[self.cur])?; self.gpu.memset(&vc[self.cur])?; }
+                Mixer::Inkling(ik) => {
+                    self.gpu.memset(&ik.kc[self.cur])?;
+                    self.gpu.memset(&ik.vc[self.cur])?;
+                    self.gpu.memset(&ik.k_sconv[self.cur])?;
+                    self.gpu.memset(&ik.v_sconv[self.cur])?;
+                    self.gpu.memset(&ik.attn_sconv[self.cur])?;
+                    self.gpu.memset(&ik.ffn_sconv[self.cur])?;
+                }
             }
         }
         self.pos = 0;
@@ -1297,8 +1469,14 @@ impl<'a> GpuModel<'a> {
     /// (slot, token, whether to return its logits). Returns per row the greedy next token (argmax, first on ties) and
     /// the logits if asked (else empty: greedy rows copy back only the token). Each forward is graphed by its slots
     /// and attention regimes, so keep the rows in slot order.
+    pub(super) fn n_logits(&self) -> usize {
+        self.m.cfg.inkling.as_ref().map_or(self.m.cfg.n_vocab, |ic| {
+            if ic.vocab_size_unpadded > 0 && ic.vocab_size_unpadded < self.m.cfg.n_vocab { ic.vocab_size_unpadded } else { self.m.cfg.n_vocab }
+        })
+    }
+
     pub fn step_rows(&mut self, rows: &[(usize, u32, bool)]) -> anyhow::Result<Vec<(u32, Vec<f32>)>> {
-        let (nt, nvoc) = (rows.len(), self.m.cfg.n_vocab);
+        let (nt, nvoc, nout) = (rows.len(), self.m.cfg.n_vocab, self.n_logits());
         ensure!((1..=STEP_ROWS).contains(&nt) && self.mtp.is_none(), "step_rows: {nt} rows");
         let pos: Vec<usize> = rows.iter().map(|&(s, ..)| *self.slot_pos(s)).collect();
         if pos.iter().any(|&p| p >= self.ctx) { bail!("context full ({} tokens; raise --ctx)", self.ctx); }
@@ -1313,7 +1491,7 @@ impl<'a> GpuModel<'a> {
                 am = g.get::<i32>(&t.amax, 0, nt)?;
             }
             rows.iter().zip(am).enumerate()
-                .map(|(r, (&(.., want), t_))| Ok((t_ as u32, if want { g.get::<f32>(&t.logits, r * nvoc, nvoc)? } else { vec![] }))).collect()
+                .map(|(r, (&(.., want), t_))| Ok((t_ as u32, if want { g.get::<f32>(&t.logits, r * nvoc, nout)? } else { vec![] }))).collect()
         });
         let every = self.adapt_every;
         let swaps = self.adapt_swaps;
@@ -1344,7 +1522,8 @@ impl<'a> GpuModel<'a> {
         self.rows = rows.iter().zip(pos).map(|(r, &p)| (r.0, p)).collect();
         let mut key = 1 << 63 | nt as u64;
         for (r, &(sl, p)) in self.rows.iter().enumerate() { key |= (sl as u64) << (8 + 8 * r) | ((gq_min(p, 1) == 0) as u64) << (48 + r); }
-        if self.m.loras.is_empty() { self.gpu.graph(key, &mut || self.forward(nt, 0, None))?; } else { self.forward(nt, 0, None)?; }
+        let no_graph = self.gpu.moe_host_sync() && !self.expert_fast_path();
+        if self.m.loras.is_empty() && !no_graph { self.gpu.graph(key, &mut || self.forward(nt, 0, None))?; } else { self.forward(nt, 0, None)?; }
         if self.next.is_none() { return Ok(()); }
         self.gpu.sync()?;
         self.finish(nt, 0, None)?;
@@ -1398,7 +1577,11 @@ impl<'a> GpuModel<'a> {
     /// Put the embeddings of `tokens` into `x` (repeated per hyper-connection stream) and their PLE input into "emb".
     fn put_embed(&mut self, tokens: &[u32]) -> anyhow::Result<()> {
         let hc = self.m.cfg.hc_n.max(1);
-        let emb: Vec<f32> = tokens.iter().flat_map(|&t| self.m.embed(t).repeat(hc)).collect();
+        let emb: Vec<f32> = if self.m.cfg.inkling.is_some() {
+            tokens.iter().flat_map(|&t| self.m.inkling_embed(t)).collect()
+        } else {
+            tokens.iter().flat_map(|&t| self.m.embed(t).repeat(hc)).collect()
+        };
         self.gpu.put(&emb, &self.x, 0)?;
         if self.ple_ring.is_some() {
             self.ple_undo = (self.ple_prev, tokens.to_vec());
@@ -1423,8 +1606,9 @@ impl<'a> GpuModel<'a> {
         self.pass(1)?;
         let t2 = prof.then(std::time::Instant::now);
         let t = self.tail();
-        let mut logits = t.gpu.get::<f32>(&t.logits, 0, self.m.cfg.n_vocab)?;
-        if t.finish(1, gq_min(self.pos, 1), None)? { logits = t.gpu.get::<f32>(&t.logits, 0, self.m.cfg.n_vocab)?; }
+        let nout = t.n_logits();
+        let mut logits = t.gpu.get::<f32>(&t.logits, 0, nout)?;
+        if t.finish(1, gq_min(self.pos, 1), None)? { logits = t.gpu.get::<f32>(&t.logits, 0, nout)?; }
         let t3 = prof.then(std::time::Instant::now);
         self.after_forward(1)?;
         if let (Some(t0), Some(t1), Some(t2), Some(t3)) = (t0, t1, t2, t3) {
@@ -1443,13 +1627,13 @@ impl<'a> GpuModel<'a> {
     /// Run up to `TMAX` tokens at positions pos.. in one forward (each weight read once); returns logits per token.
     /// Hidden state t stays in row t of `x` (see `mtp_draft`).
     pub fn verify(&mut self, tokens: &[u32]) -> anyhow::Result<Vec<Vec<f32>>> {
-        let nvoc = self.m.cfg.n_vocab;
+        let (nvoc, nout) = (self.m.cfg.n_vocab, self.n_logits());
         self.verify_run(tokens)?;
         let t = self.tail();
         let mut logits = t.gpu.get::<f32>(&t.logits, 0, tokens.len() * nvoc)?;
         if t.finish(tokens.len(), gq_min(self.pos, tokens.len()), None)? { logits = t.gpu.get::<f32>(&t.logits, 0, tokens.len() * nvoc)?; }
         self.after_forward(tokens.len())?;
-        Ok(logits.chunks(nvoc).map(|c| c.to_vec()).collect())
+        Ok(logits.chunks(nvoc).map(|c| c[..nout].to_vec()).collect())
     }
 
     /// `verify` for greedy speculation: `keep` gets the argmax of every row; returns its row n and that row's argmax.
@@ -1508,11 +1692,22 @@ impl<'a> GpuModel<'a> {
         if self.saved.is_empty() { self.saved = alloc_saved(&**g, &self.layers)?; }
         let mut it = self.saved.iter();
         for l in &self.layers {
-            if let Mixer::Delta { conv, s, .. } = &l.mixer {
-                let (conv, s) = (&conv[self.cur], &s[self.cur]);
-                let (bc, bs) = it.next().unwrap();
-                g.dtod(conv, 0, bc, 0, conv.len())?;
-                g.dtod(s, 0, bs, 0, s.len())?;
+            match &l.mixer {
+                Mixer::Delta { conv, s, .. } => {
+                    let (conv, s) = (&conv[self.cur], &s[self.cur]);
+                    let (bc, bs) = it.next().unwrap();
+                    g.dtod(conv, 0, bc, 0, conv.len())?;
+                    g.dtod(s, 0, bs, 0, s.len())?;
+                }
+                Mixer::Inkling(ik) => {
+                    let (bk, bv) = it.next().unwrap();
+                    let (ba, bf) = it.next().unwrap();
+                    g.dtod(&ik.k_sconv[self.cur], 0, bk, 0, ik.k_sconv[self.cur].len())?;
+                    g.dtod(&ik.v_sconv[self.cur], 0, bv, 0, ik.v_sconv[self.cur].len())?;
+                    g.dtod(&ik.attn_sconv[self.cur], 0, ba, 0, ik.attn_sconv[self.cur].len())?;
+                    g.dtod(&ik.ffn_sconv[self.cur], 0, bf, 0, ik.ffn_sconv[self.cur].len())?;
+                }
+                Mixer::Attn { .. } => {}
             }
         }
         if let Some(h) = &self.mtp {
@@ -1551,14 +1746,15 @@ impl<'a> GpuModel<'a> {
         Ok(())
     }
 
-    /// The KV caches of the attention layers (and of the draft head/DFlash) and their QSA pooled keys, whose rows are positions.
-    fn kv_bufs(&self) -> Vec<&Buf> {
+    /// The KV caches of the attention layers (and of the draft head/DFlash) and their QSA pooled keys, with each buffer's row capacity.
+    fn kv_bufs_cap(&self) -> Vec<(&Buf, usize)> {
         self.layers.iter().chain(self.mtp.as_ref().map(|h| &h.layer))
             .flat_map(|l| match &l.mixer {
-                Mixer::Attn { kc, vc, qsa, .. } => [&kc[self.cur], &vc[self.cur]].into_iter().chain(qsa.as_ref().map(|a| &a.pool)).collect(),
+                Mixer::Attn { kc, vc, qsa, .. } => [(&kc[self.cur], self.ctx), (&vc[self.cur], self.ctx)].into_iter().chain(qsa.as_ref().map(|a| (&a.pool, self.ctx))).collect(),
+                Mixer::Inkling(ik) => vec![(&ik.kc[self.cur], ik.kv_cap), (&ik.vc[self.cur], ik.kv_cap)],
                 _ => vec![],
             })
-            .chain(self.dflash.iter().flat_map(|df| df.layers.iter().flat_map(|dl| [&dl.kc[self.cur], &dl.vc[self.cur]])))
+            .chain(self.dflash.iter().flat_map(|df| df.layers.iter().flat_map(|dl| [(&dl.kc[self.cur], self.ctx), (&dl.vc[self.cur], self.ctx)])))
             .collect()
     }
 
@@ -1569,7 +1765,7 @@ impl<'a> GpuModel<'a> {
         let mut size = 0;
         let mut p = Some(self);
         while let Some(q) = p {
-            size += q.kv_bufs().iter().map(|b| b.len() / q.ctx * n).sum::<usize>() + q.slot().iter().map(|b| b.len()).sum::<usize>();
+            size += q.kv_bufs_cap().iter().map(|&(b, cap)| b.len() / cap * n.min(cap)).sum::<usize>() + q.slot().iter().map(|b| b.len()).sum::<usize>();
             p = q.next.as_deref();
         }
         if size > self.cache_ram { return Ok(None) }
@@ -1578,7 +1774,7 @@ impl<'a> GpuModel<'a> {
         while let Some(q) = p {
             let g = &q.gpu;
             let slot = q.slot().iter().map(|b| g.get::<u8>(b, 0, b.len())).collect::<anyhow::Result<_>>()?;
-            let kv = q.kv_bufs().iter().map(|b| g.get::<u8>(b, 0, b.len() / q.ctx * n)).collect::<anyhow::Result<_>>()?;
+            let kv = q.kv_bufs_cap().iter().map(|&(b, cap)| g.get::<u8>(b, 0, b.len() / cap * n.min(cap))).collect::<anyhow::Result<_>>()?;
             parts.push(PartCopy { ple_prev: q.saved_ple_prev, slot, kv });
             p = q.next.as_deref();
         }
@@ -1629,8 +1825,9 @@ impl<'a> GpuModel<'a> {
         let mut p = Some(self);
         while let Some(q) = p {
             q.layers.len().hash(&mut h);
-            q.kv_bufs().len().hash(&mut h);
-            for b in q.kv_bufs() { (b.len() / q.ctx).hash(&mut h); }
+            let kvs = q.kv_bufs_cap();
+            kvs.len().hash(&mut h);
+            for (b, cap) in kvs { (b.len() / cap).hash(&mut h); }
             p = q.next.as_deref();
         }
         h.finish()
@@ -1779,7 +1976,7 @@ impl<'a> GpuModel<'a> {
         for c in p.parts {
             let Some(m) = q else { break };
             for (b, d) in m.slot().iter().zip(&c.slot) { m.gpu.put(d, b, 0)?; }
-            for (b, d) in m.kv_bufs().iter().zip(&c.kv) { m.gpu.put(d, b, 0)?; }
+            for ((b, _), d) in m.kv_bufs_cap().iter().zip(&c.kv) { m.gpu.put(d, b, 0)?; }
             (m.saved_pos, m.saved_ple_prev, m.saved_ids, m.saved_owner) = (p.ids.len(), c.ple_prev, p.ids.clone(), p.owner);
             q = m.next.as_deref_mut();
         }
@@ -1799,7 +1996,7 @@ impl<'a> GpuModel<'a> {
     }
 
     fn has_delta(&self) -> bool {
-        self.parts().any(|p| p.layers.iter().any(|l| matches!(l.mixer, Mixer::Delta { .. })))
+        self.parts().any(|p| p.layers.iter().any(|l| matches!(l.mixer, Mixer::Delta { .. } | Mixer::Inkling(_))))
     }
 
     /// Keep only the first `keep` tokens of the last `verify`, which started at position `start` (1 <= keep <= `k`):
@@ -1823,7 +2020,31 @@ impl<'a> GpuModel<'a> {
         }
         let nsnap = self.nsnap;
         if !(1..=nsnap).contains(&keep) || start + keep > self.pos { bail!("rollback: keep {keep} of verify at {start}"); }
-        if self.layers.iter().any(|l| matches!(l.mixer, Mixer::Delta { .. })) {
+        if self.layers.iter().any(|l| matches!(l.mixer, Mixer::Inkling(_))) {
+            let g = &self.gpu;
+            let mut do_rb = || -> anyhow::Result<()> {
+                g.batch(&mut || {
+                    for l in &self.layers {
+                        if let Mixer::Inkling(ik) = &l.mixer {
+                            if let Some(sn) = &ik.snap {
+                                let dsts = [&ik.k_sconv[self.cur], &ik.v_sconv[self.cur], &ik.attn_sconv[self.cur], &ik.ffn_sconv[self.cur]];
+                                for (sbuf, dbuf) in sn.iter().zip(dsts) {
+                                    let len = dbuf.len();
+                                    g.dtod(sbuf, (keep - 1) * len, dbuf, 0, len)?;
+                                }
+                            }
+                        }
+                    }
+                    Ok(())
+                })
+            };
+            if self.m.loras.is_empty() {
+                let key = 0x2FD0_0000_0000_0000u64 | self.graph_tag | (keep as u64) | ((self.cur as u64) << 16) | ((self.first as u64) << 24);
+                g.graph(key, &mut do_rb)?;
+            } else {
+                do_rb()?;
+            }
+        } else if self.layers.iter().any(|l| matches!(l.mixer, Mixer::Delta { .. })) {
             let g = &self.gpu;
             let stride = g.delta_snap_stride().max(1);
             let c = &self.m.cfg;
@@ -1903,11 +2124,22 @@ impl<'a> GpuModel<'a> {
         let g = &self.gpu;
         let mut it = self.saved.iter();
         for l in &self.layers {
-            if let Mixer::Delta { conv, s, .. } = &l.mixer {
-                let (conv, s) = (&conv[self.cur], &s[self.cur]);
-                let (bc, bs) = it.next().ok_or_else(|| anyhow::anyhow!("restore_state without save_state"))?;
-                g.dtod(bc, 0, conv, 0, conv.len())?;
-                g.dtod(bs, 0, s, 0, s.len())?;
+            match &l.mixer {
+                Mixer::Delta { conv, s, .. } => {
+                    let (conv, s) = (&conv[self.cur], &s[self.cur]);
+                    let (bc, bs) = it.next().ok_or_else(|| anyhow::anyhow!("restore_state without save_state"))?;
+                    g.dtod(bc, 0, conv, 0, conv.len())?;
+                    g.dtod(bs, 0, s, 0, s.len())?;
+                }
+                Mixer::Inkling(ik) => {
+                    let (bk, bv) = it.next().ok_or_else(|| anyhow::anyhow!("restore_state without save_state"))?;
+                    let (ba, bf) = it.next().ok_or_else(|| anyhow::anyhow!("restore_state without save_state"))?;
+                    g.dtod(bk, 0, &ik.k_sconv[self.cur], 0, ik.k_sconv[self.cur].len())?;
+                    g.dtod(bv, 0, &ik.v_sconv[self.cur], 0, ik.v_sconv[self.cur].len())?;
+                    g.dtod(ba, 0, &ik.attn_sconv[self.cur], 0, ik.attn_sconv[self.cur].len())?;
+                    g.dtod(bf, 0, &ik.ffn_sconv[self.cur], 0, ik.ffn_sconv[self.cur].len())?;
+                }
+                Mixer::Attn { .. } => {}
             }
         }
         self.pos = self.saved_pos;
@@ -1938,7 +2170,8 @@ impl<'a> GpuModel<'a> {
     /// Run the forward of `nt` tokens as a recorded graph (graph key `nt` and the attention regime), recorded on first use.
     fn run(&self, nt: usize) -> anyhow::Result<()> {
         let gq = gq_min(self.pos, nt);
-        if self.m.loras.is_empty() {
+        let no_graph = self.gpu.moe_host_sync() && !self.expert_fast_path();
+        if self.m.loras.is_empty() && !no_graph {
             // The RoPE path (fused, offset positions, M-RoPE) is part of the recorded ops.
             let rope = if self.mrope { 2 } else { (self.rope_offset != 0) as u64 };
             self.gpu.graph(self.graph_tag | nt as u64 | (gq as u32 as u64) << 8 | (self.cur as u64) << 40 | rope << 48, &mut || self.forward(nt, gq, None))
@@ -1948,6 +2181,9 @@ impl<'a> GpuModel<'a> {
     /// Enqueue (or record into a graph) the forward of `nt` tokens; per-token values come from `step_buf`. `from`:
     /// resume at that layer's MoE combine (see `finish`).
     fn forward(&self, nt: usize, gq: i32, from: Option<usize>) -> anyhow::Result<()> {
+        if self.m.cfg.inkling.is_some() {
+            return self.forward_inkling(nt, gq, from);
+        }
         // A resume keeps the marks of layers that already ran; a fresh forward starts clean.
         if from.is_none() { self.lora_applied.borrow_mut().clear(); }
         let c = &self.m.cfg;
@@ -2013,6 +2249,300 @@ impl<'a> GpuModel<'a> {
         } else {
             g.gemvq(out_w, p("h"), ne, p("hq"), self.logits.addr(), c.n_vocab, nt)
         }
+    }
+
+    fn forward_inkling(&self, nt: usize, gq: i32, from: Option<usize>) -> anyhow::Result<()> {
+        if from.is_none() { self.lora_applied.borrow_mut().clear(); }
+        let c = &self.m.cfg;
+        let ic = c.inkling.as_ref().unwrap();
+        let (g, eps, ne, step) = (&self.gpu, c.eps, c.n_embd, self.step_buf.addr());
+        let (hd, nh, nkv) = (c.head_dim, c.n_head, c.n_head_kv);
+        let kv = nkv * hd;
+        let k = c.n_expert_used;
+        let kt = nt * k;
+        let p = |n: &str| self.bufs[n].addr();
+        let x = self.x.addr();
+        let b_stride = TMAX * ne;
+        let q_stride = TMAX * ne;
+        let row_bytes = 4 * nt * ne;
+        let blk_buf = &self.bufs["ik_blocks"];
+        let rows = !self.rows.is_empty();
+        let route_scale = if c.expert_weights_scale > 0.0 { c.expert_weights_scale } else { 1.0 };
+
+        let run_ctrl = |lc: &InklingLoopCtrl, idx: usize, cur_addr: u64, msg_addr: u64, out_addr: u64| -> anyhow::Result<()> {
+            g.inkling_ctrl_prep(cur_addr, msg_addr, p("ik_ctrl_cat"), ne, nt)?;
+            self.mv(&lc.down[idx], p("ik_ctrl_cat"), 2 * ne, p("ik_ctrl_g"), ic.gate_rank, nt)?;
+            g.gemvq2(&lc.forget[idx], &lc.gain[idx], p("ik_ctrl_g"), ic.gate_rank, 0, p("ik_ctrl_f"), p("ik_ctrl_gn"), nt)?;
+            g.inkling_ctrl_apply(cur_addr, msg_addr, p("ik_ctrl_f"), p("ik_ctrl_gn"), out_addr, nt * ne)
+        };
+
+        let run_layer = |il: usize, ip: usize, lc: Option<&InklingLoopCtrl>, n_blocks: &mut usize| -> anyhow::Result<()> {
+            let skip = from.is_some_and(|f| il < f);
+            let resume = from == Some(il);
+            let boundary = ip % ic.attn_res_block == 0;
+            if skip {
+                if boundary { *n_blocks += 1; }
+                return Ok(());
+            }
+            let ly = &self.layers[il - self.first];
+            let Mixer::Inkling(ik) = &ly.mixer else { unreachable!() };
+            let Ffn::Moe { router, bias, .. } = &ly.ffn else { unreachable!() };
+            let save_snap = nt > 1 && !rows && ik.snap.is_some();
+            let (sn_k, sn_v, sn_a, sn_f, ns_arg) = if save_snap {
+                let s = ik.snap.as_ref().unwrap();
+                (s[0].addr(), s[1].addr(), s[2].addr(), s[3].addr(), self.nsnap)
+            } else {
+                (0, 0, 0, 0, 0)
+            };
+
+            if !resume {
+                let (in_q, in_k, in_v) = if ip > 0 {
+                    let nq = if ik.is_swa { 1 } else { 3 };
+                    g.inkling_attn_res(blk_buf.addr(), 0, *n_blocks, x, ik.attn_res_q.as_ref().unwrap().ptr, p("ik_in3"), ne, nq, nt, b_stride, q_stride)?;
+                    if ik.is_swa {
+                        (p("ik_in3"), p("ik_in3"), p("ik_in3"))
+                    } else {
+                        (p("ik_in3"), p("ik_in3") + 4 * q_stride as u64, p("ik_in3") + 8 * q_stride as u64)
+                    }
+                } else {
+                    (x, x, x)
+                };
+
+                let shared_qkv_in = ik.is_swa && lc.is_none();
+                if let Some(lc) = lc {
+                    run_ctrl(lc, 0, in_q, p("ik_msgs"), p("ik_xq"))?;
+                    run_ctrl(lc, 1, in_k, p("ik_msgs") + 4 * q_stride as u64, p("ik_xk"))?;
+                    run_ctrl(lc, 2, in_v, p("ik_msgs") + 8 * q_stride as u64, p("ik_xv"))?;
+                    let (nq_w, nk_w, nv_w) = if ik.is_swa {
+                        let w = ik.attn_norm.as_ref().unwrap().ptr;
+                        (w, w, w)
+                    } else {
+                        (ik.q_inp_norm.as_ref().unwrap().ptr, ik.k_inp_norm.as_ref().unwrap().ptr, ik.v_inp_norm.as_ref().unwrap().ptr)
+                    };
+                    g.batch(&mut || {
+                        g.rms_norm_q(p("ik_xq"), ne, nq_w, p("ik_xq"), ne, ne, nt, eps, p("hq"), 0)?;
+                        g.rms_norm_q(p("ik_xk"), ne, nk_w, p("ik_xk"), ne, ne, nt, eps, p("ik_xkq"), 0)?;
+                        g.rms_norm_q(p("ik_xv"), ne, nv_w, p("ik_xv"), ne, ne, nt, eps, p("ik_xvq"), 0)
+                    })?;
+                } else if ik.is_swa {
+                    g.rms_norm_q(in_q, ne, ik.attn_norm.as_ref().unwrap().ptr, p("ik_xq"), ne, ne, nt, eps, p("hq"), 0)?;
+                } else {
+                    g.batch(&mut || {
+                        g.rms_norm_q(in_q, ne, ik.q_inp_norm.as_ref().unwrap().ptr, p("ik_xq"), ne, ne, nt, eps, p("hq"), 0)?;
+                        g.rms_norm_q(in_k, ne, ik.k_inp_norm.as_ref().unwrap().ptr, p("ik_xk"), ne, ne, nt, eps, p("ik_xkq"), 0)?;
+                        g.rms_norm_q(in_v, ne, ik.v_inp_norm.as_ref().unwrap().ptr, p("ik_xv"), ne, ne, nt, eps, p("ik_xvq"), 0)
+                    })?;
+                }
+
+                let (xk_ptr, xkq_ptr, xv_ptr, xvq_ptr) = if shared_qkv_in {
+                    (p("ik_xq"), p("hq"), p("ik_xq"), p("hq"))
+                } else {
+                    (p("ik_xk"), p("ik_xkq"), p("ik_xv"), p("ik_xvq"))
+                };
+                g.batch(&mut || {
+                    g.gemvq2(&ik.q, &ik.gate, p("ik_xq"), ne, p("hq"), p("q"), p("ik_gate"), nt)?;
+                    g.gemvq2(&ik.rel, &ik.sink_proj, p("ik_xq"), ne, p("hq"), p("ik_r"), p("ik_sinks"), nt)?;
+                    g.gemvq(&ik.k, xk_ptr, ne, xkq_ptr, p("kraw"), kv, nt)?;
+                    g.gemvq(&ik.v, xv_ptr, ne, xvq_ptr, p("v"), kv, nt)?;
+                    if !ik.is_swa {
+                        g.gemvq(ik.k_conv_proj.as_ref().unwrap(), xk_ptr, ne, xkq_ptr, p("ik_dyn_k"), nkv * ic.sconv_kernel, nt)?;
+                        g.gemvq(ik.v_conv_proj.as_ref().unwrap(), xv_ptr, ne, xvq_ptr, p("ik_dyn_v"), nkv * ic.sconv_kernel, nt)?;
+                    }
+                    Ok(())
+                })?;
+
+                let win = if ik.is_swa { ik.kv_cap } else { 0 };
+                let kv_cap_arg = if ik.is_swa { ik.kv_cap } else { 0 };
+                let scale = 1.0 / (hd as f32).sqrt();
+                if rows {
+                    let at = |n: &str, r: usize, w: usize| p(n) + (4 * r * w) as u64;
+                    let nhd = nh * hd;
+                    let ndr = nh * ic.d_rel;
+                    let dyn_w = nkv * ic.sconv_kernel;
+                    for (r, &(sl, pos)) in self.rows.iter().enumerate() {
+                        let (dk, dv, nh_arg) = if ik.is_swa {
+                            (0, 0, 0)
+                        } else {
+                            (at("ik_dyn_k", r, dyn_w), at("ik_dyn_v", r, dyn_w), nkv)
+                        };
+                        g.inkling_sconv(at("kraw", r, kv), ik.k_sconv[sl].addr(), ik.k_conv.ptr, dk, at("ik_k2", r, kv), kv, ic.sconv_kernel, nh_arg, 1, 0, 0)?;
+                        g.inkling_sconv(at("v", r, kv), ik.v_sconv[sl].addr(), ik.v_conv.ptr, dv, at("ik_v2", r, kv), kv, ic.sconv_kernel, nh_arg, 1, 0, 0)?;
+                        g.inkling_qkvr_kv(
+                            at("q", r, nhd), at("ik_k2", r, kv), at("ik_v2", r, kv), at("ik_r", r, ndr),
+                            ik.q_clip.ptr, ik.rel_clip.ptr, ik.kc[sl].addr(), ik.vc[sl].addr(),
+                            step + 8 * r as u64, nh, nkv, hd, ic.d_rel, 1,
+                            ic.qk_l2_clip, ic.rel_l2_clip, eps, ic.log_scaling_n_floor, ic.log_scaling_alpha,
+                            ik.is_swa, kv_cap_arg, true,
+                        )?;
+                        let use_gqa = !ik.is_swa && gq_min(pos, 1) == 0;
+                        g.inkling_attn_decode(
+                            at("q", r, nhd), ik.kc[sl].addr(), ik.vc[sl].addr(), at("ik_gate", r, nhd),
+                            at("ik_r", r, ndr), ik.rel_bias.ptr, p("ik_rel_tab"), at("ik_sinks", r, nh),
+                            at("att", r, nhd), p("attp"), step + 8 * r as u64,
+                            nh, nkv, hd, ic.d_rel, scale, 1, win, kv_cap_arg, ik.rel_extent, use_gqa, 0,
+                        )?;
+                    }
+                    g.quant_xq(p("att"), nhd, nhd, nt, p("attq"))?;
+                    g.gemvq(&ik.o, p("att"), nhd, p("attq"), p("mix"), ne, nt)?;
+                    for (r, &(sl, _)) in self.rows.iter().enumerate() {
+                        g.inkling_sconv(at("mix", r, ne), ik.attn_sconv[sl].addr(), ik.attn_post_conv.ptr, 0, at("ik_mo", r, ne), ne, ic.sconv_kernel, 0, 1, 0, 0)?;
+                    }
+                } else {
+                    let (dk, dv, nh_arg) = if ik.is_swa { (0, 0, 0) } else { (p("ik_dyn_k"), p("ik_dyn_v"), nkv) };
+                    g.batch(&mut || {
+                        g.inkling_sconv(p("kraw"), ik.k_sconv[self.cur].addr(), ik.k_conv.ptr, dk, p("ik_k2"), kv, ic.sconv_kernel, nh_arg, nt, sn_k, ns_arg)?;
+                        g.inkling_sconv(p("v"), ik.v_sconv[self.cur].addr(), ik.v_conv.ptr, dv, p("ik_v2"), kv, ic.sconv_kernel, nh_arg, nt, sn_v, ns_arg)
+                    })?;
+                    g.inkling_qkvr_kv(
+                        p("q"), p("ik_k2"), p("ik_v2"), p("ik_r"),
+                        ik.q_clip.ptr, ik.rel_clip.ptr, ik.kc[self.cur].addr(), ik.vc[self.cur].addr(),
+                        step, nh, nkv, hd, ic.d_rel, nt,
+                        ic.qk_l2_clip, ic.rel_l2_clip, eps, ic.log_scaling_n_floor, ic.log_scaling_alpha,
+                        ik.is_swa, kv_cap_arg, true,
+                    )?;
+                    let use_gqa = !ik.is_swa && gq == 0;
+                    let aq = g.inkling_attn_decode(
+                        p("q"), ik.kc[self.cur].addr(), ik.vc[self.cur].addr(), p("ik_gate"),
+                        p("ik_r"), ik.rel_bias.ptr, p("ik_rel_tab"), p("ik_sinks"),
+                        p("att"), p("attp"), step,
+                        nh, nkv, hd, ic.d_rel, scale, nt, win, kv_cap_arg, ik.rel_extent, use_gqa, p("attq"),
+                    )?;
+                    g.gemvq(&ik.o, p("att"), nh * hd, aq, p("mix"), ne, nt)?;
+                    g.inkling_sconv(p("mix"), ik.attn_sconv[self.cur].addr(), ik.attn_post_conv.ptr, 0, p("ik_mo"), ne, ic.sconv_kernel, 0, nt, sn_a, ns_arg)?;
+                }
+
+                if boundary {
+                    g.dtod(&self.x, 0, blk_buf, 4 * (*n_blocks * b_stride), row_bytes)?;
+                    *n_blocks += 1;
+                    g.dtod(&self.bufs["ik_mo"], 0, &self.x, 0, row_bytes)?;
+                } else {
+                    g.add(x, p("ik_mo"), nt * ne)?;
+                }
+
+                g.inkling_attn_res(blk_buf.addr(), 0, *n_blocks, x, ik.ffn_res_q.ptr, p("ik_in3"), ne, 1, nt, b_stride, q_stride)?;
+                let ffn_in = if let Some(lc) = lc {
+                    run_ctrl(lc, 3, p("ik_in3"), p("ik_msgs") + 12 * q_stride as u64, p("ik_xq"))?;
+                    p("ik_xq")
+                } else {
+                    p("ik_in3")
+                };
+                g.rms_norm_q(ffn_in, ne, ik.ffn_norm.ptr, p("h"), ne, ne, nt, eps, p("hq"), 0)?;
+            } else if boundary {
+                *n_blocks += 1;
+            }
+
+            let cache = self.cache.as_ref().unwrap();
+            let lx = cache.layer(il).unwrap();
+            let (base, stride) = cache.base(lx);
+            let [mg, mu, md] = lx.mats;
+            let w = self.worker.as_ref().unwrap();
+            let fast = cache.fully_resident() && g.moe_mailbox_optional();
+            let mb = if fast { 0 } else { w.dev + (4 * il * w.layout.stride) as u64 };
+            if !fast { self.mailbox_writes.set(self.mailbox_writes.get() + 1); }
+            let pid = self.pids.as_ref().map_or(0, |b| b.addr() + (4 * k * il) as u64);
+            let dq = if resume {
+                if md.ty.float_x() { 0 } else { p("ffq") }
+            } else {
+                self.prefetch_next(il, &**g, cache, k)?;
+                g.gemvq(router, p("h"), ne, p("hq"), p("rl"), c.n_expert, nt)?;
+                let bias_ptr = bias.as_ref().map_or(0, |b| b.ptr);
+                g.moe_route_bias(p("rl"), c.n_expert, k, route_scale, lx.table_dev.addr(), self.ids.addr(), p("wts"), self.slots.addr(), p("wh"), p("h"), mb, ne, w.layout.h, step, nt, pid, 2, bias_ptr)?;
+                let pair = (mu.off as i64 - mg.off as i64, p("ue") as i64 - p("ge") as i64);
+                g.moe_gemv(mg.ty, mg.rows, mg.cols, base + mg.off as u64, stride, self.slots.addr(), kt, p("h"), ne, k, p("ge"), Some(pair), p("hq"))?;
+                if md.ty.float_x() {
+                    g.inkling_situ_q(p("ge"), p("ue"), c.n_ff_exp, kt, 0, ic.situ_beta, ic.situ_linear_beta)?;
+                    0
+                } else {
+                    g.inkling_situ_q(p("ge"), p("ue"), c.n_ff_exp, kt, p("ffq"), ic.situ_beta, ic.situ_linear_beta)?
+                }
+            };
+            g.moe_gemv(md.ty, md.rows, md.cols, base + md.off as u64, stride, self.slots.addr(), kt, p("ge"), c.n_ff_exp, 1, p("ye"), None, dq)?;
+            g.moe_combine_ov(p("ik_mo"), p("ye"), p("wh"), k, 0, 0, mb, w.layout.y, step, self.slots.addr(), ne, nt, true)?;
+            if rows {
+                let at = |n: &str, r: usize, w: usize| p(n) + (4 * r * w) as u64;
+                for (r, &(sl, _)) in self.rows.iter().enumerate() {
+                    g.inkling_sconv(at("ik_mo", r, ne), ik.ffn_sconv[sl].addr(), ik.ffn_post_conv.ptr, 0, at("ik_mo2", r, ne), ne, ic.sconv_kernel, 0, 1, 0, 0)?;
+                }
+            } else {
+                g.inkling_sconv(p("ik_mo"), ik.ffn_sconv[self.cur].addr(), ik.ffn_post_conv.ptr, 0, p("ik_mo2"), ne, ic.sconv_kernel, 0, nt, sn_f, ns_arg)?;
+            }
+            g.add(x, p("ik_mo2"), nt * ne)?;
+
+            if let Some(df) = &self.dflash {
+                if let Some(idx) = df.cfg.target_layer_ids.iter().position(|&tl| tl == il) {
+                    let n_ids = df.cfg.target_layer_ids.len();
+                    for r in 0..nt {
+                        g.dtod(&self.x, 4 * r * ne, &df.feat, 4 * (r * n_ids + idx) * ne, 4 * ne)?;
+                    }
+                }
+            }
+            Ok(())
+        };
+
+        let mut n_blocks = 0usize;
+        for il in 0..ic.loop_start {
+            run_layer(il, il, None, &mut n_blocks)?;
+        }
+        let n_pre_blocks = n_blocks;
+        if from.is_none_or(|f| f <= ic.loop_start) {
+            if n_pre_blocks > 0 {
+                g.dtod(blk_buf, 0, &self.bufs["ik_pre_blocks"], 0, 4 * n_pre_blocks * b_stride)?;
+            }
+            g.dtod(&self.x, 0, &self.bufs["ik_pre_cur"], 0, row_bytes)?;
+        }
+        let loop_len = ic.loop_end - ic.loop_start;
+        let mut n_bank = 0usize;
+        for pass in 0..ic.loop_count {
+            let pass_start_il = ic.loop_start + pass * loop_len;
+            if pass > 0 {
+                let start = n_pre_blocks + 1;
+                n_bank = n_blocks.saturating_sub(start);
+                if from.is_none_or(|f| f <= pass_start_il) {
+                    if n_bank > 0 {
+                        g.dtod(blk_buf, 4 * start * b_stride, &self.bufs["ik_prev_blocks"], 0, 4 * n_bank * b_stride)?;
+                    }
+                    g.dtod(&self.x, 0, &self.bufs["ik_prev_cur"], 0, row_bytes)?;
+                    if n_pre_blocks > 0 {
+                        g.dtod(&self.bufs["ik_pre_blocks"], 0, blk_buf, 0, 4 * n_pre_blocks * b_stride)?;
+                    }
+                    g.dtod(&self.bufs["ik_pre_cur"], 0, &self.x, 0, row_bytes)?;
+                }
+                n_blocks = n_pre_blocks;
+            }
+            for li in 0..loop_len {
+                let ip = ic.loop_start + li;
+                let il = pass_start_il + li;
+                let lc = if pass > 0 {
+                    let lc = &self.inkling_loop[li];
+                    if from.is_none_or(|f| il > f) {
+                        g.inkling_attn_res(p("ik_prev_blocks"), 0, n_bank, p("ik_prev_cur"), lc.msg_query.ptr, p("ik_msgs"), ne, 4, nt, b_stride, q_stride)?;
+                    }
+                    Some(lc)
+                } else {
+                    None
+                };
+                run_layer(il, ip, lc, &mut n_blocks)?;
+            }
+        }
+        let post_base = ic.loop_start + ic.loop_count * loop_len;
+        for (i, ip) in (ic.loop_end..c.n_phys).enumerate() {
+            run_layer(post_base + i, ip, None, &mut n_blocks)?;
+        }
+
+        g.inkling_attn_res(blk_buf.addr(), 0, n_blocks, x, self.inkling_out_res_q.as_ref().unwrap().ptr, p("ik_in3"), ne, 1, nt, b_stride, q_stride)?;
+        g.rms_norm_q(p("ik_in3"), ne, self.output_norm.as_ref().unwrap().ptr, p("h"), ne, ne, nt, eps, p("hq"), 0)?;
+        if let Some(df) = &self.dflash {
+            let n_ids = df.cfg.target_layer_ids.len();
+            if let Some(idx) = df.cfg.target_layer_ids.iter().position(|&tl| tl == c.n_layer) {
+                for r in 0..nt {
+                    g.dtod(&self.bufs["h"], 4 * r * ne, &df.feat, 4 * (r * n_ids + idx) * ne, 4 * ne)?;
+                }
+            }
+            self.mv(&df.fc, df.feat.addr(), n_ids * ne, df.x.addr(), ne, nt)?;
+            g.rms_norm(df.x.addr(), ne, df.hidden_norm.ptr, df.th.addr(), ne, ne, nt, df.cfg.eps)?;
+        }
+        g.gemvq(self.output.as_ref().unwrap(), p("h"), ne, p("hq"), self.logits.addr(), c.n_vocab, nt)?;
+        g.inkling_logit_softcap(self.logits.addr(), ic.vocab_size_unpadded, c.n_vocab, nt, ic.final_logit_softcapping)
     }
 
     /// Per-stream RMSNorm of nt stacks (rows of hc * n_embd) at `x` with the hc * n_embd gamma `w` into `out`.
@@ -2924,7 +3454,7 @@ impl<'a> GpuModel<'a> {
         // `run` keys are token counts (below 8); the top bit keeps these keys apart from them.
         let gq = gq_min(h.pos, nt);
         let key = { let mut s = std::hash::DefaultHasher::new(); (hid, nt, head, gq, self.cur, short_on).hash(&mut s); s.finish() | 1 << 63 };
-        if self.m.loras.is_empty() { g.graph(key, &mut || self.mtp_forward(hid, nt, head, gq, false, short_on))?; } else { self.mtp_forward(hid, nt, head, gq, false, short_on)?; }
+        if self.m.loras.is_empty() && !(g.moe_host_sync() && !fast) { g.graph(key, &mut || self.mtp_forward(hid, nt, head, gq, false, short_on))?; } else { self.mtp_forward(hid, nt, head, gq, false, short_on)?; }
         let is_eagle = self.mtp.as_ref().is_some_and(|h| h.eagle.is_some());
         let mut d = if head { g.get::<i32>(&self.amax, 0, 1)?[0] as u32 } else { if !is_eagle { g.sync()?; } 0 };
         if self.finish(nt, gq, Some((hid, head, short_on)))? && head { d = self.gpu.get::<i32>(&self.amax, 0, 1)?[0] as u32; }
@@ -3275,6 +3805,7 @@ impl<'a> GpuModel<'a> {
                     }
                     }
                 }
+                Mixer::Inkling(_) => unreachable!("inkling2_loop runs in forward_inkling"),
             }
             let post_hq = match &l.ffn {
                 Ffn::Dense { down, .. } if vg && ne % 64 == 0 && down.cols % 64 == 0 => 0,
@@ -3326,7 +3857,7 @@ impl<'a> GpuModel<'a> {
                     }
                     return Ok(p("ye"));
                 }
-                Ffn::Moe { router, shared } => {
+                Ffn::Moe { router, shared, .. } => {
                     let k = c.n_expert_used;
                     let kt = nt * k;
                     let ids = self.ids.addr();
@@ -3381,6 +3912,8 @@ impl<'a> GpuModel<'a> {
                     // ponytail: a launch of its own; it fits the router's batch if it shows in the decode profile.
                     if let Some((s, r)) = rot { g.hadamard(p("h"), 0, s[0].addr(), hx, ne, r.block, nt)?; }
                     g.moe_route(p("rl"), c.n_expert, k, c.expert_weights_scale, lx.table_dev.addr(), ids, p("wts"), slots, p("wh"), p("h"), mb, ne, w.layout.h, step, nt, pid, c.router_sigmoid)?;
+                    let host_sync = mb != 0 && g.moe_host_sync();
+                    if host_sync { g.kick()?; }
                     g.batch(&mut || {
                         if mg.ty == mu.ty && (mg.rows, mg.cols) == (mu.rows, mu.cols) {
                             let pair = (mu.off as i64 - mg.off as i64, p("ue") as i64 - p("ge") as i64);
@@ -3404,6 +3937,10 @@ impl<'a> GpuModel<'a> {
                             if let Some(s) = shared { g.gemvq(&s.down, p("shg"), c.n_ff_shexp, sq, p("shy"), ne, nt)?; }
                             Ok(())
                         })?;
+                    }
+                    if host_sync {
+                        g.kick()?;
+                        w.wait_done(il)?;
                     }
                     }
                     let (sh, sg) = match shared { Some(s) => (p("shy"), if s.gate_inp.is_some() { p("sg") } else { 0 }), None => (0, 0) };

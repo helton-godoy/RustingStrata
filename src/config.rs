@@ -52,6 +52,32 @@ impl DFlashConfig {
     pub fn is_dflash2(&self) -> bool { self.selector_rank > 0 }
 }
 
+/// Inkling-2-Loop loop/message-passing parameters (text decoder only).
+#[derive(Clone, Debug)]
+pub struct InklingLoopConfig {
+    pub loop_start: usize,
+    pub loop_end: usize,
+    pub loop_count: usize,
+    pub gate_rank: usize,
+    pub d_rel: usize,
+    pub rel_extent: usize,
+    pub log_scaling_n_floor: f32,
+    pub log_scaling_alpha: f32,
+    pub qk_l2_clip: f32,
+    pub rel_l2_clip: f32,
+    pub situ_beta: f32,
+    pub situ_linear_beta: f32,
+    pub attn_res_block: usize,
+    pub sconv_kernel: usize,
+    pub sliding_window: usize,
+    pub layer_swa: Vec<bool>,
+    pub mlp_gate_softcap: f32,
+    pub mlp_up_softcap: f32,
+    pub final_logit_softcapping: f32,
+    pub vocab_size_unpadded: usize,
+    pub router_sigmoid: bool,
+}
+
 /// What differs between the supported architectures; everything else comes from GGUF metadata.
 struct Arch {
     /// DeltaNet layers with full attention every `full_attention_interval` layers; otherwise all attention.
@@ -76,6 +102,8 @@ fn arch(name: &str) -> Option<Arch> {
         "qwen35" | "qwen35moe" => Arch { hybrid: true, q_gate: true, k_interleave: false, aliases: &[] },
         // SenseNova-Loop: Qwen3.5 hybrid DeltaNet/Attn with shared-weight looped middle layers and mHC Sinkhorn routing.
         "sensenova_loop" => Arch { hybrid: true, q_gate: true, k_interleave: false, aliases: SENSENOVA_LOOP },
+        // Inkling-2-Loop: looped MoE decoder with attention residuals, short convs, relative bias, sinks, and per-pass loop messages.
+        "inkling2_loop" => Arch { hybrid: false, q_gate: false, k_interleave: false, aliases: &[] },
         // Qwen3.8-Flash-Next: qwen35-style DeltaNet pairing, plus hyper-connections and PLE read from metadata.
         "qwen4exp" => Arch { hybrid: true, q_gate: true, k_interleave: false, aliases: &[] },
         "qwen3next" => Arch { hybrid: true, q_gate: true, k_interleave: true, aliases: &[] },
@@ -197,6 +225,8 @@ fn hadamard_rotation_is_the_matrix_product() {
 pub struct ModelConfig {
     pub arch: String,
     pub n_layer: usize,
+    /// Number of distinct physical weight blocks in the GGUF (`== n_layer` unless looped).
+    pub n_phys: usize,
     pub n_nextn: usize,
     pub n_embd: usize,
     pub n_head: usize,
@@ -245,6 +275,8 @@ pub struct ModelConfig {
     pub mhc_layer_kinds: Vec<u8>,
     /// Physical weight layer index for each virtual execution layer `0..n_layer` (`phys_layer[il] == il` unless looped).
     pub phys_layer: Vec<usize>,
+    /// Inkling-2-Loop: looped decoder with shared-weight core passes and per-pass message passing.
+    pub inkling: Option<InklingLoopConfig>,
     /// Per-layer (n-gram) embedding width (qwen4exp; 0 = none).
     pub n_embd_ple: usize,
     /// QSA sparse attention indexer (qwen4exp): heads, head size, and the number of cells kept per row
@@ -267,50 +299,84 @@ impl ModelConfig {
         let Some(a) = self::arch(&arch) else {
             bail!("unsupported architecture '{arch}' (supported: qwen3, qwen3moe, qwen3next, qwen35, qwen35moe, qwen4exp, flint, sensenova_loop)")
         };
-        let opt = |k: &str| g.meta.get(&format!("{arch}.{k}")).and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+        let arr_first = |v: &crate::gguf::Value| -> Option<u64> {
+            if let Some(a) = v.as_arr() { a.first().and_then(|x| x.as_u64()) } else { v.as_u64() }
+        };
+        let opt = |k: &str| g.meta.get(&format!("{arch}.{k}")).and_then(arr_first).unwrap_or(0) as usize;
         let req = |k: &str| -> anyhow::Result<usize> {
             let key = format!("{arch}.{k}");
-            Ok(g.get(&key)?.as_u64().with_context(|| format!("{key}: not an integer"))? as usize)
+            arr_first(g.get(&key)?).with_context(|| format!("{key}: not an integer"))? as usize;
+            Ok(arr_first(g.get(&key)?).unwrap() as usize)
         };
         let f = |k: &str| g.meta.get(&format!("{arch}.{k}")).and_then(|v| v.as_f32());
         let n_nextn = opt("nextn_predict_layers");
-        let n_layer = req("block_count")? - n_nextn;
-        let flags = |k: &str| -> anyhow::Result<Option<Vec<bool>>> {
+        let n_phys = req("block_count")? - n_nextn;
+        let flags_phys = |k: &str, n: usize| -> anyhow::Result<Option<Vec<bool>>> {
             let key = format!("{arch}.{k}");
             let Some(v) = g.meta.get(&key) else { return Ok(None) };
             let a = v.as_arr().with_context(|| format!("{key}: not an array"))?;
-            anyhow::ensure!(a.len() >= n_layer, "{key} has {} entries for {n_layer} layers", a.len());
-            Ok(Some(a[..n_layer].iter().map(|v| match v {
+            anyhow::ensure!(a.len() >= n, "{key} has {} entries for {n} layers", a.len());
+            Ok(Some(a[..n].iter().map(|v| match v {
                 crate::gguf::Value::Bool(b) => *b,
                 _ => v.as_u64().unwrap_or(0) != 0,
             }).collect()))
         };
-        let layers: Vec<LayerKind> = if let Some(rec) = flags("attention.recurrent_layers")? {
+        let layers_phys: Vec<LayerKind> = if let Some(rec) = flags_phys("attention.recurrent_layers", n_phys)? {
             rec.into_iter().map(|r| if r { LayerKind::Delta } else { LayerKind::Attn }).collect()
         } else if a.hybrid {
             let every = match opt("full_attention_interval") { 0 => 4, v => v };
-            (0..n_layer).map(|il| if (il + 1) % every == 0 { LayerKind::Attn } else { LayerKind::Delta }).collect()
+            (0..n_phys).map(|il| if (il + 1) % every == 0 { LayerKind::Attn } else { LayerKind::Delta }).collect()
         } else {
-            vec![LayerKind::Attn; n_layer]
+            vec![LayerKind::Attn; n_phys]
         };
-        let has_delta = layers.contains(&LayerKind::Delta);
+        let mut n_layer = n_phys;
+        let has_delta = layers_phys.contains(&LayerKind::Delta);
         let ssm = |k: &str| if has_delta { req(k) } else { Ok(opt(k)) };
         let (n_embd, n_head) = (req("embedding_length")?, req("attention.head_count")?);
         let head_dim = match opt("attention.key_length") { 0 => n_embd / n_head, v => v };
         let n_expert = opt("expert_count");
         anyhow::ensure!(n_expert <= 512, "{n_expert} experts (at most 512 supported)");
         let n_dense = opt("leading_dense_block_count");
-        anyhow::ensure!(n_dense <= n_layer, "{n_dense} leading dense blocks for {n_layer} layers");
+        anyhow::ensure!(n_dense <= n_phys, "{n_dense} leading dense blocks for {n_phys} layers");
         let mhc_streams = opt("mhc.streams");
         let loop_start = opt("loop.start");
         let loop_end = opt("loop.end");
         let loop_count = opt("loop.count").max(1);
+        let inkling = if arch == "inkling2_loop" {
+            let swa_pat = flags_phys("attention.sliding_window_pattern", n_phys)?.unwrap_or_else(|| vec![false; n_phys]);
+            anyhow::ensure!(swa_pat.len() >= n_phys, "inkling2_loop: sliding_window_pattern shorter than block_count");
+            anyhow::ensure!(loop_end > loop_start && loop_end <= n_phys && loop_count >= 1, "inkling2_loop: invalid loop range {loop_start}..{loop_end} count={loop_count}");
+            n_layer = loop_start + (loop_end - loop_start) * loop_count + (n_phys - loop_end);
+            Some(InklingLoopConfig {
+                loop_start,
+                loop_end,
+                loop_count,
+                gate_rank: opt("loop.gate_rank").max(1),
+                d_rel: req("attention.relative_length")?,
+                rel_extent: req("attention.relative_extent")?,
+                log_scaling_n_floor: f("attention.log_scale_floor").unwrap_or(8192.0),
+                log_scaling_alpha: f("attention.log_scale_alpha").unwrap_or(0.0),
+                qk_l2_clip: f("attention.qk_clip").unwrap_or(0.0),
+                rel_l2_clip: f("attention.relative_clip").unwrap_or(0.0),
+                situ_beta: f("activation.situ_beta").unwrap_or(4.0),
+                situ_linear_beta: f("activation.situ_linear_beta").unwrap_or(25.0),
+                attn_res_block: opt("attn_res.block_size").max(1),
+                sconv_kernel: opt("shortconv.l_cache").max(1),
+                sliding_window: opt("attention.sliding_window"),
+                layer_swa: swa_pat[..n_phys].to_vec(),
+                mlp_gate_softcap: f("activation.situ_beta").unwrap_or(4.0),
+                mlp_up_softcap: f("activation.situ_linear_beta").unwrap_or(25.0),
+                final_logit_softcapping: f("final_logit_softcapping").unwrap_or(0.0),
+                vocab_size_unpadded: opt("vocab_size_unpadded"),
+                router_sigmoid: true,
+            })
+        } else { None };
         let mhc_layer_kinds: Vec<u8> = match g.meta.get(&format!("{arch}.mhc.layer_kinds")).and_then(|v| v.as_arr()) {
-            Some(arr) if arr.len() >= n_layer => arr[..n_layer].iter().map(|v| v.as_u64().unwrap_or(0) as u8).collect(),
+            Some(arr) if arr.len() >= n_phys => arr[..n_phys].iter().map(|v| v.as_u64().unwrap_or(0) as u8).collect(),
             _ if mhc_streams > 0 && opt("mhc.end") > opt("mhc.start") => {
                 let (ms, me) = (opt("mhc.start"), opt("mhc.end"));
-                let total_mhc = (ms + (me - ms) * loop_count).min(n_layer);
-                (0..n_layer).map(|il| {
+                let total_mhc = (ms + (me - ms) * loop_count).min(n_phys);
+                (0..n_phys).map(|il| {
                     if il < ms || il >= total_mhc { 0 }
                     else if il == ms { 1 }
                     else if il + 1 == total_mhc { 2 }
@@ -333,27 +399,47 @@ impl ModelConfig {
         } else {
             None
         };
-        let first_missing = (0..n_layer).find(|&il| !has_blk(il));
-        let phys_layer: Vec<usize> = (0..n_layer).map(|il| {
-            if has_blk(il) {
-                il
-            } else if let Some((st, en)) = loop_span {
-                st + (il.saturating_sub(st)) % (en - st)
-            } else if let Some(fm) = first_missing.filter(|&fm| fm > 0) {
-                let miss_end = (fm..n_layer).find(|&j| has_blk(j)).unwrap_or(n_layer);
-                let span = (miss_end - fm).min(fm).max(1);
-                (fm - span) + (il - fm) % span
-            } else {
-                il
-            }
-        }).collect();
-        let swa = flags("attention.sliding_window_pattern")?.unwrap_or_else(|| vec![false; n_layer]);
-        let rope_layer = flags("attention.rope_pattern")?.unwrap_or_else(|| vec![true; n_layer]);
+        let phys_layer: Vec<usize> = if arch == "inkling2_loop" {
+            let (ls, le, lc) = (loop_start, loop_end, loop_count);
+            let mut v = Vec::with_capacity(n_layer);
+            v.extend(0..ls);
+            for _ in 0..lc { v.extend(ls..le); }
+            v.extend(le..n_phys);
+            anyhow::ensure!(v.len() == n_layer, "inkling2_loop: phys_layer len {} != virtual {n_layer}", v.len());
+            v
+        } else {
+            let first_missing = (0..n_phys).find(|&il| !has_blk(il));
+            (0..n_phys).map(|il| {
+                if has_blk(il) {
+                    il
+                } else if let Some((st, en)) = loop_span {
+                    st + (il.saturating_sub(st)) % (en - st)
+                } else if let Some(fm) = first_missing.filter(|&fm| fm > 0) {
+                    let miss_end = (fm..n_phys).find(|&j| has_blk(j)).unwrap_or(n_phys);
+                    let span = (miss_end - fm).min(fm).max(1);
+                    (fm - span) + (il - fm) % span
+                } else {
+                    il
+                }
+            }).collect()
+        };
+        let swa_phys = if let Some(ik) = &inkling { ik.layer_swa.clone() } else { flags_phys("attention.sliding_window_pattern", n_phys)?.unwrap_or_else(|| vec![false; n_phys]) };
+        let rope_layer_phys = flags_phys("attention.rope_pattern", n_phys)?.unwrap_or_else(|| vec![true; n_phys]);
         let n_swa = opt("attention.sliding_window");
-        anyhow::ensure!(!swa.contains(&true) || n_swa > 0, "sliding-window layers without attention.sliding_window");
+        if arch != "inkling2_loop" {
+            anyhow::ensure!(!swa_phys.contains(&true) || n_swa > 0, "sliding-window layers without attention.sliding_window");
+        }
+        let swa = phys_layer.iter().map(|&p| *swa_phys.get(p).unwrap_or(&false)).collect();
+        let rope_layer = if arch == "inkling2_loop" {
+            vec![false; n_layer]
+        } else {
+            phys_layer.iter().map(|&p| *rope_layer_phys.get(p).unwrap_or(&true)).collect()
+        };
+        let layers = phys_layer.iter().map(|&p| layers_phys.get(p).copied().unwrap_or(LayerKind::Attn)).collect();
         let emb = g.tensors.get("token_embd.weight").context("missing tensor token_embd.weight")?;
         let c = ModelConfig {
             n_layer,
+            n_phys,
             n_nextn,
             n_embd,
             n_head,
@@ -376,12 +462,12 @@ impl ModelConfig {
             n_ff_shexp: opt("expert_shared_feed_forward_length"),
             n_dense,
             expert_weights_scale: f("expert_weights_scale").unwrap_or(0.0),
-            router_sigmoid: arch == "flint" && opt("expert_gating_func") == 2,
+            router_sigmoid: arch == "flint" && opt("expert_gating_func") == 2 || arch == "inkling2_loop",
             hadamard: Hadamard::from_gguf(g)?,
             n_swa,
             swa,
             rope_layer,
-            attn_sinks: g.tensors.contains_key("blk.0.attn_sinks.weight"),
+            attn_sinks: g.tensors.contains_key("blk.0.attn_sinks.weight") || g.tensors.contains_key("blk.0.attn_sink_proj.weight"),
             ssm_d_inner: ssm("ssm.inner_size")?,
             ssm_d_state: ssm("ssm.state_size")?,
             ssm_n_group: ssm("ssm.group_count")?,
@@ -392,6 +478,7 @@ impl ModelConfig {
             mhc_streams,
             mhc_layer_kinds,
             phys_layer,
+            inkling,
             n_embd_ple: opt("embedding_length_per_layer_input"),
             idx_n_head: opt("attention.indexer.head_count"),
             idx_head_dim: opt("attention.indexer.key_length"),

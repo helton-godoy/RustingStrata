@@ -1,0 +1,31 @@
+{
+  "name": "l1-kvq8",
+  "base_url": "http://127.0.0.1:8080",
+  "model": "Inkling-2-Mini-Q4_K_M",
+  "require_ac": true,
+  "temperature": 0.6,
+  "decode_tokens": 256,
+  "concurrency": 1,
+  "prefill_lengths": [4096, 8192],
+  "health_timeout_s": 600,
+  "extra_body": {
+    "chat_template_kwargs": {
+      "enable_thinking": false
+    }
+  },
+  "memory": {
+    "probe": ["/home/helton/git/RustingStrata/exp-inkling2/scripts/mem.sh", "stack"],
+    "cap_gib": 28,
+    "interval_s": 3
+  },
+  "launch": [
+    "/home/helton/git/RustingStrata/exp-inkling2/scripts/srv.sh",
+    "start",
+    "--",
+    "--gpu", "--ctx", "65536", "--kv", "q8", "--chunk", "512", "--threads", "4", "--vram-margin", "256"
+  ],
+  "stop": [
+    "/home/helton/git/RustingStrata/exp-inkling2/scripts/srv.sh",
+    "stop"
+  ]
+}

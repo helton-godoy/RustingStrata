@@ -385,18 +385,64 @@ pub trait Backend: Send {
     fn attn_decode_gq(&self, q: u64, kc: u64, vc: u64, qg: u64, out: u64, part: u64, step: u64, nh: usize, nkv: usize, hd: usize, scale: f32, gq_min: i32, nt: usize, sink: u64, win: usize) -> anyhow::Result<()>;
     /// Route `t` tokens (logit rows of n, ids / wts rows of k). `sigmoid` selects sigmoid scores instead of softmax.
     fn router_topk(&self, p: u64, n: usize, k: usize, extra_scale: f32, ids: u64, wts: u64, t: usize, sigmoid: bool) -> anyhow::Result<()>;
+    fn router_topk_bias(&self, p: u64, n: usize, k: usize, extra_scale: f32, ids: u64, wts: u64, t: usize, sigmoid: i32, bias: u64) -> anyhow::Result<()> {
+        let _ = bias;
+        self.router_topk(p, n, k, extra_scale, ids, wts, t, sigmoid != 0)
+    }
     /// Decode routing: `router_topk`, the expert cache lookup (slots[j] = table[ids[j]], -1 = not resident; wh[j] =
     /// wts[j] on a hit, else 0), then the routing and (on a miss) `h` (rows of nh) written to the layer mailbox at
     /// `mb` and its request flag raised. `mb` = 0 skips every mailbox store where `moe_mailbox_optional` holds. `pid`
     /// (0 = none) receives the last token's ids, the prediction the next token's prefetch uses.
     fn moe_route(&self, p: u64, n: usize, k: usize, extra_scale: f32, table: u64, ids: u64, wts: u64, slots: u64, wh: u64, h: u64, mb: u64, nh: usize, h_off: usize, step: u64, t: usize, pid: u64, sigmoid: bool) -> anyhow::Result<()>;
+    fn moe_route_bias(&self, p: u64, n: usize, k: usize, extra_scale: f32, table: u64, ids: u64, wts: u64, slots: u64, wh: u64, h: u64, mb: u64, nh: usize, h_off: usize, step: u64, t: usize, pid: u64, sigmoid: i32, bias: u64) -> anyhow::Result<()> {
+        let _ = bias;
+        self.moe_route(p, n, k, extra_scale, table, ids, wts, slots, wh, h, mb, nh, h_off, step, t, pid, sigmoid != 0)
+    }
     /// `mb` = 0: no CPU part. Otherwise adds the CPU result at word `y_off` of the mailbox once its done flag is `seq`.
     fn moe_combine(&self, x: u64, ye: u64, w: u64, k: usize, sh: u64, sg: u64, mb: u64, y_off: usize, step: u64, slots: u64, n: usize, t: usize) -> anyhow::Result<()>;
+    fn moe_combine_ov(&self, x: u64, ye: u64, w: u64, k: usize, sh: u64, sg: u64, mb: u64, y_off: usize, step: u64, slots: u64, n: usize, t: usize, _overwrite: bool) -> anyhow::Result<()> {
+        self.moe_combine(x, ye, w, k, sh, sg, mb, y_off, step, slots, n, t)
+    }
+    fn moe_combine_seq_ov(&self, x: u64, ye: u64, wts: u64, inv: u64, k: usize, sh: u64, sg: u64, n: usize, t: usize, _overwrite: bool) -> anyhow::Result<()> {
+        self.moe_combine_seq(x, ye, wts, inv, k, sh, sg, n, t)
+    }
+    // ---- Inkling-2-Loop dedicated backend ops ----
+    fn inkling_attn_res(&self, _blocks: u64, _b_start: usize, _n_blocks: usize, _cur: u64, _queries: u64, _out: u64, _ne: usize, _nq: usize, _nt: usize, _b_stride: usize, _q_stride: usize) -> anyhow::Result<()> {
+        anyhow::bail!("{}: inkling2_loop not implemented", self.name())
+    }
+    fn inkling_ctrl_prep(&self, _cur: u64, _msg: u64, _cat: u64, _ne: usize, _nt: usize) -> anyhow::Result<()> {
+        anyhow::bail!("{}: inkling2_loop not implemented", self.name())
+    }
+    fn inkling_ctrl_apply(&self, _cur: u64, _msg: u64, _forget: u64, _gain: u64, _out: u64, _n: usize) -> anyhow::Result<()> {
+        anyhow::bail!("{}: inkling2_loop not implemented", self.name())
+    }
+    fn inkling_sconv(&self, _x: u64, _state: u64, _sw: u64, _dyn_w: u64, _out: u64, _ch: usize, _width: usize, _n_heads: usize, _nt: usize, _snap: u64, _nsnap: usize) -> anyhow::Result<()> {
+        anyhow::bail!("{}: inkling2_loop not implemented", self.name())
+    }
+    fn inkling_qkvr_kv(&self, _q: u64, _k: u64, _v: u64, _r: u64, _q_clip: u64, _r_clip: u64, _kc: u64, _vc: u64, _step: u64, _nh: usize, _nkv: usize, _hd: usize, _d_rel: usize, _nt: usize, _qk_thr: f32, _rel_thr: f32, _eps: f32, _log_floor: f32, _log_alpha: f32, _is_swa: bool, _kv_cap: usize, _pos_step: bool) -> anyhow::Result<()> {
+        anyhow::bail!("{}: inkling2_loop not implemented", self.name())
+    }
+    fn inkling_attn_decode(&self, _q: u64, _kc: u64, _vc: u64, _gate: u64, _r: u64, _rel_bias: u64, _rel_tab: u64, _sinks: u64, _out: u64, _part: u64, _step: u64, _nh: usize, _nkv: usize, _hd: usize, _d_rel: usize, _scale: f32, _nt: usize, _win: usize, _kv_cap: usize, _rel_extent: usize, _use_gqa: bool, _xq: u64) -> anyhow::Result<u64> {
+        anyhow::bail!("{}: inkling2_loop not implemented", self.name())
+    }
+    fn inkling_attn_prefill(&self, _q: u64, _kc: u64, _vc: u64, _gate: u64, _r: u64, _rel_bias: u64, _sinks: u64, _out: u64, _step: u64, _t: usize, _nh: usize, _nkv: usize, _hd: usize, _scale: f32, _win: usize, _kv_cap: usize, _rel_extent: usize) -> anyhow::Result<()> {
+        anyhow::bail!("{}: inkling2_loop not implemented", self.name())
+    }
+    fn inkling_situ_q(&self, _g: u64, _u: u64, _n: usize, _rows: usize, _xq: u64, _beta: f32, _lbeta: f32) -> anyhow::Result<u64> {
+        anyhow::bail!("{}: inkling2_loop not implemented", self.name())
+    }
+    fn inkling_logit_softcap(&self, _logits: u64, _n_unpadded: usize, _n_padded: usize, _rows: usize, _cap: f32) -> anyhow::Result<()> {
+        anyhow::bail!("{}: inkling2_loop not implemented", self.name())
+    }
     /// Whether `moe_route`/`moe_combine` accept `mb = 0`, i.e. a fully resident expert cache costs the CPU worker
     /// nothing (no mailbox traffic at all). False where the kernels read the mailbox unconditionally (Vulkan).
     /// Most tokens of one `gemvn`/verify forward: 4 unless the backend's kernels take `cpu_worker::TMAX`.
     fn verify_rows(&self) -> usize { 4 }
     fn moe_mailbox_optional(&self) -> bool { false }
+    /// Whether partial-MoE forwards should kick after `moe_route` and wait for the CPU worker on the host before
+    /// `moe_down_combine` (needed on integrated GPUs like Intel Iris Xe whose L3 cache does not snoop CPU mailbox
+    /// writes mid-submission).
+    fn moe_host_sync(&self) -> bool { false }
 
     /// Whether `moe_prefetch` does anything here (CUDA: yes; Vulkan: no kernel, the knob is ignored).
     fn moe_prefetch_supported(&self) -> bool { false }

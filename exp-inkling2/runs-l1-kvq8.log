@@ -1,0 +1,40 @@
+17:19:51 healthy after 52.1 s
+17:22:54 c1 median 9.6 [10.26, 9.98, 9.22, 10.01, 9.18, 9.16]
+17:24:09 prefill ~4096 44.2 tok/s over 3300 tokens
+17:26:25 prefill ~8192 47.4 tok/s over 6488 tokens
+{
+ "name": "l1-kvq8",
+ "time": "2026-11-28T17:18:43",
+ "env_pre": {
+  "gpu_temp_c": 58,
+  "gpu_power_w": 18.73,
+  "gpu_vram_mib": 3520,
+  "cpu_pkg_temp_c": 59.0,
+  "governor": "performance"
+ },
+ "startup_s": 52.1,
+ "ttft_short_ms": 1299.3,
+ "c1_decode": 9.6,
+ "c1_all": [
+  10.26,
+  9.98,
+  9.22,
+  10.01,
+  9.18,
+  9.16
+ ],
+ "prefill_4096": 44.2,
+ "prefill_4096_tokens": 3300,
+ "prefill_8192": 47.4,
+ "prefill_8192_tokens": 6488,
+ "ok": true,
+ "env_post": {
+  "gpu_temp_c": 60,
+  "gpu_power_w": 25.6,
+  "gpu_vram_mib": 3488,
+  "cpu_pkg_temp_c": 68.0,
+  "governor": "performance"
+ },
+ "mem_peak_gib": 7.28,
+ "flags": []
+}

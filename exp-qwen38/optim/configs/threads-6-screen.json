@@ -1,0 +1,27 @@
+{
+  "binary": "target/release/rustingstrata",
+  "prompt": "prompt_short.txt",
+  "flags": [
+    "--kv",
+    "q8",
+    "--ctx",
+    "16384",
+    "--chunk",
+    "1024",
+    "--mtp",
+    "1",
+    "--spec-type",
+    "none",
+    "--vram-margin",
+    "64",
+    "--threads",
+    "6",
+    "-n",
+    "192"
+  ],
+  "env": {
+    "STRATA_AVX512": "1",
+    "STRATA_GEMM_FMA": "1"
+  },
+  "samples": 1
+}

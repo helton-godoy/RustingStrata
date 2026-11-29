@@ -1,0 +1,42 @@
+listening on http://127.0.0.1:8080/ (models folder: /home/helton/.local/share/rusting_strata/models)
+loading /home/helton/.lmstudio/models/lmstudio-community/Inkling-2-Mini-GGUF/Inkling-2-Mini-Q4_K_M.gguf
+page cache: reading 16668 MB of Inkling-2-Mini-Q4_K_M.gguf in the background (it shows as buff/cache, not as used memory)
+cuda device 0: NVIDIA GeForce GTX 1650, sm_75 (Turing, m16n8k8)
+cuda shared memory: opt-in 65536 B per block, attn_decode_gqa*: 2112 B static, dynamic max 63424 B, carveout default
+cuda shared memory: opt-in 65536 B per block, attn_prefill_*: 0 B static, dynamic max 53760 B, carveout default
+cuda shared memory: opt-in 65536 B per block, gemvn_*: 0 B static, dynamic max 65536 B, carveout default
+warning: not calibrated on this machine, so the prefill chunk, MTP drafts and the short-prompt threshold are defaults: run `rustingstrata calibrate --model /home/helton/.lmstudio/models/lmstudio-community/Inkling-2-Mini-GGUF/Inkling-2-Mini-Q4_K_M.gguf` (a few minutes, once per model)
+plan: weights+state+scratch 3360 MB (KV 2208 MB for 65536 tokens, prefill 291 MB), expert slots 0 MB, resident experts 0/3072
+expert traffic: 44.3 MB per layer active set (top-8), 1913.6 MB per token over 24 MoE layers
+chat template: Inkling
+loaded Inkling-2-Mini-Q4_K_M
+request: POST /v1/chat/completions key=open model=Inkling-2-Mini-Q4_K_M prompt=16 tok stream=true tools=0
+sampling: temp=0.6 top_k=0 top_p=1 presence=0 frequency=0 repeat=1/64 dry=0/1.75/2
+done: key=open model=Inkling-2-Mini-Q4_K_M prompt=16 tok (0 cached) -> 16 tok in 2.62 s, decode 6.1 tok/s, prefill 6.1 tok/s, finish=length
+request: POST /v1/chat/completions key=open model=Inkling-2-Mini-Q4_K_M prompt=20 tok stream=true tools=0
+sampling: temp=0.6 top_k=0 top_p=1 presence=0 frequency=0 repeat=1/64 dry=0/1.75/2
+done: key=open model=Inkling-2-Mini-Q4_K_M prompt=20 tok (10 cached) -> 8 tok in 1.09 s, decode 7.3 tok/s, prefill 5.6 tok/s, finish=length
+request: POST /v1/chat/completions key=open model=Inkling-2-Mini-Q4_K_M prompt=37 tok stream=true tools=0
+sampling: temp=0.6 top_k=0 top_p=1 presence=0 frequency=0 repeat=1/64 dry=0/1.75/2
+done: key=open model=Inkling-2-Mini-Q4_K_M prompt=37 tok (10 cached) -> 256 tok in 41.93 s, decode 6.1 tok/s, prefill 6.2 tok/s, finish=length
+request: POST /v1/chat/completions key=open model=Inkling-2-Mini-Q4_K_M prompt=33 tok stream=true tools=0
+sampling: temp=0.6 top_k=0 top_p=1 presence=0 frequency=0 repeat=1/64 dry=0/1.75/2
+done: key=open model=Inkling-2-Mini-Q4_K_M prompt=33 tok (10 cached) -> 256 tok in 41.32 s, decode 6.2 tok/s, prefill 6.2 tok/s, finish=length
+request: POST /v1/chat/completions key=open model=Inkling-2-Mini-Q4_K_M prompt=37 tok stream=true tools=0
+sampling: temp=0.6 top_k=0 top_p=1 presence=0 frequency=0 repeat=1/64 dry=0/1.75/2
+done: key=open model=Inkling-2-Mini-Q4_K_M prompt=37 tok (10 cached) -> 256 tok in 41.06 s, decode 6.2 tok/s, prefill 6.2 tok/s, finish=length
+request: POST /v1/chat/completions key=open model=Inkling-2-Mini-Q4_K_M prompt=39 tok stream=true tools=0
+sampling: temp=0.6 top_k=0 top_p=1 presence=0 frequency=0 repeat=1/64 dry=0/1.75/2
+done: key=open model=Inkling-2-Mini-Q4_K_M prompt=39 tok (10 cached) -> 256 tok in 41.46 s, decode 6.2 tok/s, prefill 6.1 tok/s, finish=length
+request: POST /v1/chat/completions key=open model=Inkling-2-Mini-Q4_K_M prompt=40 tok stream=true tools=0
+sampling: temp=0.6 top_k=0 top_p=1 presence=0 frequency=0 repeat=1/64 dry=0/1.75/2
+done: key=open model=Inkling-2-Mini-Q4_K_M prompt=40 tok (10 cached) -> 256 tok in 46.36 s, decode 5.5 tok/s, prefill 6.4 tok/s, finish=length
+request: POST /v1/chat/completions key=open model=Inkling-2-Mini-Q4_K_M prompt=32 tok stream=true tools=0
+sampling: temp=0.6 top_k=0 top_p=1 presence=0 frequency=0 repeat=1/64 dry=0/1.75/2
+done: key=open model=Inkling-2-Mini-Q4_K_M prompt=32 tok (10 cached) -> 256 tok in 41.70 s, decode 6.1 tok/s, prefill 4.6 tok/s, finish=length
+request: POST /v1/chat/completions key=open model=Inkling-2-Mini-Q4_K_M prompt=3300 tok stream=true tools=0
+sampling: temp=0 top_k=0 top_p=1 presence=0 frequency=0 repeat=1/64 dry=0/1.75/2
+done: key=open model=Inkling-2-Mini-Q4_K_M prompt=3300 tok (10 cached) -> 1 tok in 0.24 s, decode 4.2 tok/s, prefill 40.3 tok/s, finish=length
+request: POST /v1/chat/completions key=open model=Inkling-2-Mini-Q4_K_M prompt=6488 tok stream=true tools=0
+sampling: temp=0 top_k=0 top_p=1 presence=0 frequency=0 repeat=1/64 dry=0/1.75/2
+done: key=open model=Inkling-2-Mini-Q4_K_M prompt=6488 tok (10 cached) -> 1 tok in 0.17 s, decode 6.0 tok/s, prefill 43.0 tok/s, finish=length

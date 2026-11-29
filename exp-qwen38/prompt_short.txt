@@ -1,0 +1,7 @@
+<|im_start|>user
+You are a senior systems Rust engineer. Write a lock-free single-producer single-consumer (SPSC) bounded ring buffer in Rust with cache-line padding to prevent false sharing, proper Acquire/Release atomic memory ordering, try_push, try_pop, bulk push_slice/pop_slice methods, and a unit test verifying FIFO ordering under concurrent producer and consumer threads. Keep explanations concise and provide complete compilable code.<|im_end|>
+<|im_start|>assistant
+<think>
+
+</think>
+

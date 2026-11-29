@@ -17,11 +17,14 @@ const QTYPES: [GgmlType; 27] = {
     use GgmlType::*;
     [F32, BF16, Q8_0, Q2K, Q3K, Q4K, Q5K, Q6K, IQ1S, IQ1M, IQ2XXS, IQ2XS, IQ2S, IQ3XXS, IQ3S, IQ4XS, IQ4NL, Q2_0, TQ1_0, TQ2_0, TQ2T, TQK6, TQK7, Q4_1, Q5_1, Q4_0, Q5_0]
 };
-const KERNELS: [&str; 38] = [
+const KERNELS: [&str; 49] = [
     "rope_freq", "qsa_pool", "qsa_score", "qsa_select", "rms_norm", "quant_xq", "argmax_part", "argmax_rows", "l2_norm", "rope_neox", "rms_norm_rope", "add", "swiglu", "swiglu_q", "ssm_gates", "conv_silu", "deltanet_seq", "norm_gate",
     "kv_store", "attn_merge", "router_topk", "moe_combine", "moe_route", "conv_seq", "conv_state",
     "moe_combine_seq", "moe_prefetch", "attn_prefill_64", "attn_prefill_128", "attn_prefill_256", "quant_q8",
     "hc_silu", "hc_mix", "hc_write", "ple_gate", "ple_conv", "dflash2_conv", "hadamard",
+    "inkling_attn_res", "inkling_ctrl_prep", "inkling_ctrl_apply", "inkling_sconv", "inkling_qkvr_kv",
+    "inkling_rel_table", "inkling_attn_decode_128", "inkling_attn_merge", "inkling_attn_prefill_128",
+    "inkling_situ_q", "inkling_logit_softcap",
 ];
 
 pub use crate::backend::{ATT_GQA_MIN, ATT_SPLITS, GEMM_BM, GpuTensor};
@@ -240,7 +243,8 @@ fn device_log(device: usize, name: &str, arch: &str, cc: (i32, i32), gemm_fma: b
         (c, _) if c < (7, 0) => " (pre-Volta, not supported)",  // not reached from `Gpu::new`: `min_arch_error`
         (c, false) if c < (7, 5) => " (Volta, m8n8k4)",
         (c, true) if c < (7, 5) => " (Volta fallback)",
-        (c, _) if c < (8, 0) => " (Turing, m16n8k8)",
+        (c, false) if c < (8, 0) => " (Turing, m16n8k8)",
+        (c, true) if c < (8, 0) => " (Turing, FMA fallback)",
         _ => "",  // sm_80+ always uses mma.m16n8k16
     };
     format!("cuda device {device}: {name}, {arch}{path}")
@@ -355,12 +359,16 @@ fn smem_log(family: &str, optin: usize, stat: usize, set: Option<usize>, carveou
 
 /// The kernel names to load from the cubin: the full list on sm_80+, without the int8 prefill GEMM (`gemmi_*` and
 /// `gemmis_*`, 20 non-float types x 2) on a device where that code is not compiled in. Pure so a CPU test can pin
-/// both lists (282 / 242 names).
+/// both lists.
 fn kernel_names(sm80: bool) -> Vec<String> {
     let int8 = move |&&t: &&GgmlType| sm80 && !t.float_x();
     KERNELS.iter().map(|s| s.to_string())
         .chain(QTYPES.iter().flat_map(|&t| ["dequant", "gemv", "gemvn", "moe_gemv", "gemm", "gemms"].map(|p| kname(p, t))))
         .chain(QTYPES.iter().flat_map(|&t| ["gemv", "gemvn", "moe_gemv"].map(|p| kname(p, t) + "_p")))
+        .chain(QTYPES.iter().filter(|t| !t.float_x()).flat_map(|&t| {
+            let name = kname("gemv_rows", t);
+            [format!("{name}_p"), name]
+        }))
         .chain(QTYPES.iter().filter(int8).flat_map(|&t| [kname("gemmi", t), kname("gemmis", t)]))
         .chain([64, 128, 256, 512].iter().flat_map(|h| [format!("attn_decode_{h}"), format!("attn_decode_gqa_{h}")]))
         .chain(["attn_decode_gqa4_128".to_string()])
@@ -480,7 +488,7 @@ impl Gpu {
         let gemm_fma = gemm_fma();
         eprintln!("{}", device_log(device, &ctx.name().unwrap_or_default(), arch, (maj, min), gemm_fma));
         let stream = ctx.new_stream()?;
-        let module = ctx.load_module(ptx(&source(kv_mode, !gemm_fma && (maj, min) < (7, 5)), arch, (maj, min))?).context("load cubin")?;
+        let module = ctx.load_module(ptx(&source(kv_mode, !gemm_fma && (maj, min) < (8, 0)), arch, (maj, min))?).context("load cubin")?;
         let i8_gemm = int8_gemm_arch((maj, min));
         let turing = !int8_mma && (maj, min) >= (7, 5);
         // The per-block dynamic shared memory ceiling the driver reports: 96 KiB on Volta per the roadmap, but
@@ -923,6 +931,20 @@ impl Backend for Gpu {
         Ok(())
     }
 
+    fn supports_gemv_rows(&self) -> bool {
+        std::env::var("STRATA_CUDA_MTP_SHORTLIST").is_ok_and(|v| v == "1")
+    }
+
+    fn gemv_rows(&self, w: &GpuTensor, x: u64, ids: u64, n_rows: usize, y: u64) -> anyhow::Result<()> {
+        anyhow::ensure!(!w.ty.float_x(), "gemv_rows: float weights unsupported");
+        if n_rows == 0 { return Ok(()); }
+        let (cols, name) = Self::gemv_cols("gemv_rows", w.ty, w.cols)?;
+        let (config, rpw) = Self::gemv_cfg(w.ty, n_rows, w.cols, 1);
+        anyhow::ensure!(config.shared_mem_bytes <= 48 << 10, "gemv_rows: {} columns exceed shared memory", w.cols);
+        launch!(self, &name, config, w.ptr, x, ids, y, n_rows as i32, cols, rpw);
+        Ok(())
+    }
+
     fn gemvn(&self, w: &GpuTensor, x: u64, x_stride: usize, y: u64, y_stride: usize, nt: usize) -> anyhow::Result<()> {
         self.gemvq(w, x, x_stride, 0, y, y_stride, nt)
     }
@@ -1109,7 +1131,11 @@ impl Backend for Gpu {
     }
 
     fn moe_combine_seq(&self, x: u64, ye: u64, wts: u64, inv: u64, k: usize, sh: u64, sg: u64, n: usize, t: usize) -> anyhow::Result<()> {
-        launch!(self, "moe_combine_seq", Self::grid(n * t), x, ye, wts, inv, k as i32, sh, sg, n as i32, t as i32);
+        self.moe_combine_seq_ov(x, ye, wts, inv, k, sh, sg, n, t, false)
+    }
+
+    fn moe_combine_seq_ov(&self, x: u64, ye: u64, wts: u64, inv: u64, k: usize, sh: u64, sg: u64, n: usize, t: usize, overwrite: bool) -> anyhow::Result<()> {
+        launch!(self, "moe_combine_seq", Self::grid(n * t), x, ye, wts, inv, k as i32, sh, sg, n as i32, t as i32, overwrite as i32);
         Ok(())
     }
 
@@ -1180,14 +1206,22 @@ impl Backend for Gpu {
     }
 
     fn router_topk(&self, p: u64, n: usize, k: usize, extra_scale: f32, ids: u64, wts: u64, t: usize, sigmoid: bool) -> anyhow::Result<()> {
+        self.router_topk_bias(p, n, k, extra_scale, ids, wts, t, sigmoid as i32, 0)
+    }
+
+    fn router_topk_bias(&self, p: u64, n: usize, k: usize, extra_scale: f32, ids: u64, wts: u64, t: usize, sigmoid: i32, bias: u64) -> anyhow::Result<()> {
         anyhow::ensure!(n <= 512 && k <= 32, "router_topk: {n} experts, top {k}");
-        launch!(self, "router_topk", cfg((t as u32, 1), 32, 0), p, n as i32, k as i32, extra_scale, ids, wts, sigmoid as i32);
+        launch!(self, "router_topk", cfg((t as u32, 1), 32, 0), p, n as i32, k as i32, extra_scale, ids, wts, sigmoid, bias);
         Ok(())
     }
 
     fn moe_route(&self, p: u64, n: usize, k: usize, extra_scale: f32, table: u64, ids: u64, wts: u64, slots: u64, wh: u64, h: u64, mb: u64, nh: usize, h_off: usize, step: u64, t: usize, pid: u64, sigmoid: bool) -> anyhow::Result<()> {
+        self.moe_route_bias(p, n, k, extra_scale, table, ids, wts, slots, wh, h, mb, nh, h_off, step, t, pid, sigmoid as i32, 0)
+    }
+
+    fn moe_route_bias(&self, p: u64, n: usize, k: usize, extra_scale: f32, table: u64, ids: u64, wts: u64, slots: u64, wh: u64, h: u64, mb: u64, nh: usize, h_off: usize, step: u64, t: usize, pid: u64, sigmoid: i32, bias: u64) -> anyhow::Result<()> {
         anyhow::ensure!(n <= 512 && k <= 32, "moe_route: {n} experts, top {k}");
-        launch!(self, "moe_route", cfg((1, 1), 256, 0), p, n as i32, k as i32, extra_scale, table, ids, wts, slots, wh, h, mb, nh as i32, h_off as i32, step, t as i32, pid, sigmoid as i32);
+        launch!(self, "moe_route", cfg((1, 1), 256, 0), p, n as i32, k as i32, extra_scale, table, ids, wts, slots, wh, h, mb, nh as i32, h_off as i32, step, t as i32, pid, sigmoid, bias);
         Ok(())
     }
 
@@ -1202,9 +1236,77 @@ impl Backend for Gpu {
     }
 
     fn moe_combine(&self, x: u64, ye: u64, w: u64, k: usize, sh: u64, sg: u64, mb: u64, y_off: usize, step: u64, slots: u64, n: usize, t: usize) -> anyhow::Result<()> {
+        self.moe_combine_ov(x, ye, w, k, sh, sg, mb, y_off, step, slots, n, t, false)
+    }
+
+    fn moe_combine_ov(&self, x: u64, ye: u64, w: u64, k: usize, sh: u64, sg: u64, mb: u64, y_off: usize, step: u64, slots: u64, n: usize, t: usize, overwrite: bool) -> anyhow::Result<()> {
         let mut c = Self::grid(n);
         c.grid_dim.1 = t as u32;
-        launch!(self, "moe_combine", c, x, ye, w, k as i32, sh, sg, mb, y_off as i32, step, slots, n as i32);
+        launch!(self, "moe_combine", c, x, ye, w, k as i32, sh, sg, mb, y_off as i32, step, slots, n as i32, overwrite as i32);
+        Ok(())
+    }
+
+    fn inkling_attn_res(&self, blocks: u64, b_start: usize, n_blocks: usize, cur: u64, queries: u64, out: u64, ne: usize, nq: usize, nt: usize, b_stride: usize, q_stride: usize) -> anyhow::Result<()> {
+        launch!(self, "inkling_attn_res", cfg((nt as u32, nq as u32), 256, 0),
+            blocks, b_start as i32, n_blocks as i32, cur, queries, out, ne as i32, nq as i32, nt as i32, b_stride as i32, q_stride as i32);
+        Ok(())
+    }
+
+    fn inkling_ctrl_prep(&self, cur: u64, msg: u64, cat: u64, ne: usize, nt: usize) -> anyhow::Result<()> {
+        launch!(self, "inkling_ctrl_prep", cfg((nt as u32, 2), 256, 0), cur, msg, cat, ne as i32, nt as i32);
+        Ok(())
+    }
+
+    fn inkling_ctrl_apply(&self, cur: u64, msg: u64, forget: u64, gain: u64, out: u64, n: usize) -> anyhow::Result<()> {
+        launch!(self, "inkling_ctrl_apply", Self::grid(n), cur, msg, forget, gain, out, n as i32);
+        Ok(())
+    }
+
+    fn inkling_sconv(&self, x: u64, state: u64, sw: u64, dyn_w: u64, out: u64, ch: usize, width: usize, n_heads: usize, nt: usize, snap: u64, nsnap: usize) -> anyhow::Result<()> {
+        launch!(self, "inkling_sconv", Self::grid(ch), x, state, sw, dyn_w, out, ch as i32, width as i32, n_heads as i32, nt as i32, snap, nsnap as i32);
+        Ok(())
+    }
+
+    fn inkling_qkvr_kv(&self, q: u64, k: u64, v: u64, r: u64, q_clip: u64, r_clip: u64, kc: u64, vc: u64, step: u64, nh: usize, nkv: usize, hd: usize, d_rel: usize, nt: usize, qk_thr: f32, rel_thr: f32, eps: f32, log_floor: f32, log_alpha: f32, is_swa: bool, kv_cap: usize, pos_step: bool) -> anyhow::Result<()> {
+        anyhow::ensure!(hd == 128 && d_rel <= 32, "inkling_qkvr_kv: hd={hd} d_rel={d_rel} unsupported");
+        launch!(self, "inkling_qkvr_kv", cfg(((2 * nh + 2 * nkv) as u32, nt as u32), 128, 0),
+            q, k, v, r, q_clip, r_clip, kc, vc, step, nh as i32, nkv as i32, hd as i32, d_rel as i32, nt as i32,
+            qk_thr, rel_thr, eps, log_floor, log_alpha, is_swa as i32, kv_cap as i32, pos_step as i32);
+        Ok(())
+    }
+
+    fn inkling_attn_decode(&self, q: u64, kc: u64, vc: u64, gate: u64, r: u64, rel_bias: u64, rel_tab: u64, sinks: u64, out: u64, part: u64, step: u64, nh: usize, nkv: usize, hd: usize, d_rel: usize, scale: f32, nt: usize, win: usize, kv_cap: usize, rel_extent: usize, use_gqa: bool, xq: u64) -> anyhow::Result<u64> {
+        anyhow::ensure!(hd == 128, "inkling_attn_decode: hd={hd} unsupported");
+        let xq = if llama_numerics() { 0 } else { xq };
+        launch!(self, "inkling_rel_table", LaunchConfig { grid_dim: (rel_extent.div_ceil(128) as u32, nh as u32, nt as u32), block_dim: (128, 1, 1), shared_mem_bytes: 0 },
+            r, rel_bias, rel_tab, nh as i32, d_rel as i32, rel_extent as i32, nt as i32);
+        let group = nh / nkv;
+        let g = if use_gqa && group == 3 { 3 } else { 1 };
+        let ns = if use_gqa { ATT_SPLITS } else { ATT_SPLITS_1 };
+        let pz = (nh * ns * (hd + 2)) as i32;
+        launch!(self, "inkling_attn_decode_128", cfg(((nh / g * nt) as u32, ns as u32), 256, 0),
+            q, kc, vc, rel_tab, part, step, nh as i32, nkv as i32, scale, pz, nt as i32, win as i32, kv_cap as i32, rel_extent as i32, g as i32);
+        launch!(self, "inkling_attn_merge", LaunchConfig { grid_dim: (nh as u32, 1, nt as u32), block_dim: (128, 1, 1), shared_mem_bytes: 0 },
+            part, gate, sinks, out, hd as i32, ns as i32, xq);
+        Ok(xq)
+    }
+
+    fn inkling_attn_prefill(&self, q: u64, kc: u64, vc: u64, gate: u64, r: u64, rel_bias: u64, sinks: u64, out: u64, step: u64, t: usize, nh: usize, nkv: usize, hd: usize, scale: f32, win: usize, kv_cap: usize, rel_extent: usize) -> anyhow::Result<()> {
+        anyhow::ensure!(hd == 128, "inkling_attn_prefill: hd={hd} unsupported");
+        let smem = (attn_prefill_smem_bk(128, FA_BK) + FA_BQ * 16 * 4) as u32;
+        launch!(self, "inkling_attn_prefill_128", cfg((t.div_ceil(FA_BQ) as u32, nh as u32), 128, smem),
+            q, kc, vc, gate, r, rel_bias, sinks, out, step, t as i32, nh as i32, nkv as i32, scale, win as i32, kv_cap as i32, rel_extent as i32);
+        Ok(())
+    }
+
+    fn inkling_situ_q(&self, g: u64, u: u64, n: usize, rows: usize, xq: u64, beta: f32, lbeta: f32) -> anyhow::Result<u64> {
+        launch!(self, "inkling_situ_q", cfg((n.div_ceil(256) as u32, rows as u32), 32, 0), g, u, n as i32, xq, beta, lbeta);
+        Ok(xq)
+    }
+
+    fn inkling_logit_softcap(&self, logits: u64, n_unpadded: usize, n_padded: usize, rows: usize, cap: f32) -> anyhow::Result<()> {
+        launch!(self, "inkling_logit_softcap", cfg((n_padded.div_ceil(256) as u32, rows as u32), 256, 0),
+            logits, n_unpadded as i32, n_padded as i32, rows as i32, cap);
         Ok(())
     }
 }
@@ -1380,18 +1482,18 @@ mod tests {
         assert!(super::int8_gemm_arch((9, 0)));
     }
 
-    /// M1-T5, CPU-only: the loaded name list drops `gemmi_*`/`gemmis_*` only on a device where kernels.cu compiles
-    /// them out. 306 names today (sm_80); 22 non-float types x 2 fewer names = 262 on sm_70.
+    /// Only sm_80+ loads the integer prefill GEMMs. Indexed GEMVs work on both paths.
     #[test]
     fn kernel_names() {
         let (sm70, sm80) = (super::kernel_names(false), super::kernel_names(true));
-        assert_eq!(sm80.len(), 334);
-        assert_eq!(sm70.len(), 290);
+        assert_eq!(sm80.len(), 389);
+        assert_eq!(sm70.len(), 345);
         assert!(sm70.iter().all(|n| !n.starts_with("gemmi") && !n.starts_with("gemmis")),
             "sm_70 must not load the int8 prefill GEMM: {:?}",
             sm70.iter().filter(|n| n.starts_with("gemmi")).collect::<Vec<_>>());
         assert!(sm80.contains(&"gemmi_q4_k".to_string()));
         assert!(sm80.contains(&"gemmis_q2_k".to_string()));
+        assert!(sm70.contains(&"gemv_rows_q6_k".to_string()));
     }
 
     /// M1-T7/M2-T3, CPU-only: the per-family dynamic shared memory a launch can ask for, from the launcher's tile

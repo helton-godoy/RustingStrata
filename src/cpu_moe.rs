@@ -1105,6 +1105,52 @@ mod avx512 {
         }
     }
 
+    /// Q4_K multi-vector dot: reads and unpacks each 144-byte super-block once for up to 4 Q8_K inputs (`xs`),
+    /// cutting RAM traffic by up to 4x when multiple tokens in a speculative verify batch miss on the same expert.
+    pub fn dot_q4k_multi(row: &[u8], xs: &[&[Q8K]], out: &mut [f32]) {
+        debug_assert_eq!(xs.len(), out.len());
+        match xs {
+            [a] => out[0] = dot_q4k(row, a),
+            &[a, b] => dot_q4k_multi_n(row, [a, b], out),
+            &[a, b, c] => dot_q4k_multi_n(row, [a, b, c], out),
+            &[a, b, c, d] => dot_q4k_multi_n(row, [a, b, c, d], out),
+            _ => unreachable!("expected one to four activation vectors"),
+        }
+    }
+
+    // The verifier most often passes two rows. A fixed width lets LLVM keep their accumulators in registers.
+    fn dot_q4k_multi_n<const N: usize>(row: &[u8], xs: [&[Q8K]; N], out: &mut [f32]) {
+        unsafe {
+            let (m4, zero) = (_mm512_set1_epi8(0xF), _mm512_setzero_si512());
+            let mut sumf = [0.0f32; N];
+            let nblk = row.len() / 144;
+            for bi in 0..nblk {
+                let b = &row[bi * 144..(bi + 1) * 144];
+                let sm: [(u8, u8); 8] = std::array::from_fn(|j| crate::quant::scale_min_k4(j, &b[4..16]));
+                let mut sumi = [zero; N];
+                for j in 0..4 {
+                    let bits256 = _mm256_loadu_si256(b[16 + 32 * j..].as_ptr() as *const __m256i);
+                    let bits = _mm512_inserti64x4(_mm512_castsi256_si512(bits256), bits256, 1);
+                    let hi = _mm512_srli_epi16(bits, 4);
+                    let w = _mm512_and_si512(_mm512_mask_blend_epi32(0xFF00, bits, hi), m4);
+                    let sv = _mm512_mask_set1_epi32(_mm512_set1_epi32(sm[2 * j].0 as i32), 0xFF00, sm[2 * j + 1].0 as i32);
+                    for t in 0..N {
+                        let d32 = _mm512_dpbusd_epi32(zero, w, q8_512(&xs[t][bi], 64 * j));
+                        sumi[t] = _mm512_add_epi32(sumi[t], _mm512_mullo_epi32(d32, sv));
+                    }
+                }
+                let db = d16(b);
+                let dm = d16(&b[2..]);
+                for t in 0..N {
+                    let y = &xs[t][bi];
+                    let mv: i32 = (0..8).map(|j| sm[j].1 as i32 * (y.bs[2 * j] + y.bs[2 * j + 1]) as i32).sum();
+                    sumf[t] += y.d * db * _mm512_reduce_add_epi32(sumi[t]) as f32 - y.d * dm * mv as f32;
+                }
+            }
+            out.copy_from_slice(&sumf);
+        }
+    }
+
     /// Q6_K: 4 x 64 weights per super-block using 512-bit `vpdpbusd`.
     pub fn dot_q6k(row: &[u8], xq: &[Q8K]) -> f32 {
         unsafe {
@@ -1134,6 +1180,60 @@ mod avx512 {
                 sumf += d * (_mm512_reduce_add_epi32(sumi) as f32 - 32.0 * m as f32);
             }
             sumf
+        }
+    }
+
+    /// Q6_K multi-vector dot: reads and unpacks each 210-byte super-block once for up to 4 Q8_K inputs (`xs`).
+    pub fn dot_q6k_multi(row: &[u8], xs: &[&[Q8K]], out: &mut [f32]) {
+        debug_assert_eq!(xs.len(), out.len());
+        match xs {
+            [a] => out[0] = dot_q6k(row, a),
+            &[a, b] => dot_q6k_multi_n(row, [a, b], out),
+            &[a, b, c] => dot_q6k_multi_n(row, [a, b, c], out),
+            &[a, b, c, d] => dot_q6k_multi_n(row, [a, b, c, d], out),
+            _ => unreachable!("expected one to four activation vectors"),
+        }
+    }
+
+    fn dot_q6k_multi_n<const N: usize>(row: &[u8], xs: [&[Q8K]; N], out: &mut [f32]) {
+        unsafe {
+            let (m4, m2, zero) = (_mm512_set1_epi8(0xF), _mm512_set1_epi8(3), _mm512_setzero_si512());
+            let mut sumf = [0.0f32; N];
+            let nblk = row.len() / 210;
+            for bi in 0..nblk {
+                let b = &row[bi * 210..(bi + 1) * 210];
+                let sc = |g: usize| b[192 + g] as i8 as i32;
+                let mut sumi = [zero; N];
+                for n in 0..2 {
+                    let ql = _mm512_loadu_si512(b[64 * n..].as_ptr() as *const __m512i);
+                    let qh256 = _mm256_loadu_si256(b[128 + 32 * n..].as_ptr() as *const __m256i);
+                    let qh = _mm512_inserti64x4(_mm512_castsi256_si512(qh256), qh256, 1);
+                    let lo_h = _mm512_and_si512(ql, m4);
+                    let hi_h = _mm512_and_si512(_mm512_srli_epi16(ql, 4), m4);
+                    let h0 = _mm512_slli_epi16(_mm512_and_si512(_mm512_mask_blend_epi32(0xFF00, qh, _mm512_srli_epi16(qh, 2)), m2), 4);
+                    let h1 = _mm512_slli_epi16(_mm512_and_si512(_mm512_mask_blend_epi32(0xFF00, _mm512_srli_epi16(qh, 4), _mm512_srli_epi16(qh, 6)), m2), 4);
+                    let w0 = _mm512_or_si512(lo_h, h0);
+                    let w1 = _mm512_or_si512(hi_h, h1);
+                    let g = 8 * n;
+                    let s0 = _mm512_set_epi32(sc(g + 3), sc(g + 3), sc(g + 3), sc(g + 3), sc(g + 2), sc(g + 2), sc(g + 2), sc(g + 2),
+                                              sc(g + 1), sc(g + 1), sc(g + 1), sc(g + 1), sc(g), sc(g), sc(g), sc(g));
+                    let s1 = _mm512_set_epi32(sc(g + 7), sc(g + 7), sc(g + 7), sc(g + 7), sc(g + 6), sc(g + 6), sc(g + 6), sc(g + 6),
+                                              sc(g + 5), sc(g + 5), sc(g + 5), sc(g + 5), sc(g + 4), sc(g + 4), sc(g + 4), sc(g + 4));
+                    for t in 0..N {
+                        let y = &xs[t][bi];
+                        sumi[t] = _mm512_add_epi32(sumi[t], _mm512_mullo_epi32(_mm512_dpbusd_epi32(zero, w0, q8_512(y, 128 * n)), s0));
+                        sumi[t] = _mm512_add_epi32(sumi[t], _mm512_mullo_epi32(_mm512_dpbusd_epi32(zero, w1, q8_512(y, 128 * n + 64)), s1));
+                    }
+                }
+                let db = d16(&b[208..]);
+                for t in 0..N {
+                    let y = &xs[t][bi];
+                    let mv: i32 = (0..16).map(|g| sc(g) * y.bs[g] as i32).sum();
+                    let d = y.d * db;
+                    sumf[t] += d * (_mm512_reduce_add_epi32(sumi[t]) as f32 - 32.0 * mv as f32);
+                }
+            }
+            out.copy_from_slice(&sumf);
         }
     }
 
@@ -1353,16 +1453,27 @@ pub fn matvec(t: &Tensor, x: &[f32], y: &mut [f32]) {
     });
 }
 
+pub fn int_dot_multi(ty: GgmlType) -> Option<fn(&[u8], &[&[Q8K]], &mut [f32])> {
+    #[cfg(all(target_arch = "x86_64", target_feature = "avx512f", target_feature = "avx512bw", target_feature = "avx512vnni", target_feature = "avx512vbmi"))]
+    if std::env::var_os("STRATA_SCALAR").is_none() && std::env::var_os("STRATA_AVX512").is_some() {
+        match ty {
+            GgmlType::Q4K => return Some(avx512::dot_q4k_multi),
+            GgmlType::Q6K => return Some(avx512::dot_q6k_multi),
+            _ => {}
+        }
+    }
+    None
+}
+
 /// Rows `out.len()` of a batch of matrices: out[i] = mats[i / rows] row (i % rows) · x of that matrix, where
 /// matrix j uses xs[j * xs.len() / mats.len()] (one x for all, or one each), so a shared x is quantized once.
 fn batch_rows(mats: &[Tensor], xs: &[&[f32]], out: &mut [f32]) {
     let rows = out.len() / mats.len();
     let (dot, fdot) = (int_dot(mats[0].ty), float_dot(mats[0].ty));
     let xq: Vec<Vec<Q8K>> = if dot.is_some() { xs.iter().map(|x| quantize_q8k(x)).collect() } else { vec![] };
-    // Q2_0 experts benefit from fewer Rayon tasks on AVX2. Keep enough chunks to occupy the pool,
-    // including when only one expert misses; other formats keep their existing granularity.
+    let nt = rayon::current_num_threads().max(1);
     let batch = if mats[0].ty == GgmlType::Q2_0 && cfg!(target_feature = "avx2")
-        && out.len() / 64 >= rayon::current_num_threads() { 64 } else { 16 };
+        && out.len() / 64 >= nt { 64 } else { (out.len() / (nt * 4)).clamp(16, 64) };
     out.par_chunks_mut(batch).enumerate().for_each_init(|| if dot.is_none() { vec![0f32; mats[0].cols] } else { Vec::new() }, |buf, (c, ys)| {
         for (k, v) in ys.iter_mut().enumerate() {
             let i = c * batch + k;
@@ -1377,33 +1488,109 @@ fn batch_rows(mats: &[Tensor], xs: &[&[f32]], out: &mut [f32]) {
     });
 }
 
+/// Deduplicated multi-token batch over unique weight matrices `mats`: entry `g` evaluates matrix `mats[g]` against
+/// every `(x_idx, out_slot)` in `groups[g]` in one pass over the weight rows, avoiding redundant RAM reads and
+/// redundant Q8_K quantizations during speculative verify batches.
+fn batch_rows_dedup(mats: &[Tensor], groups: &[Vec<(usize, usize)>], xq: &[Vec<Q8K>], out: &mut [f32], rows: usize) {
+    let ty = mats[0].ty;
+    let mdot = int_dot_multi(ty);
+    let dot = int_dot(ty).expect("batch_rows_dedup requires int_dot");
+    let rb = mats[0].data.len() / mats[0].rows;
+    let nt = rayon::current_num_threads().max(1);
+    let total_rows = mats.len() * rows;
+    let chunk = (total_rows / (nt * 4)).clamp(16, 64);
+    let chunks_per_mat = rows.div_ceil(chunk);
+    // Disjoint writes: each `(g, r)` writes only to `out[slot * rows + r]`, and every `(slot, r)` appears once.
+    let out_ptr = out.as_mut_ptr() as usize;
+    (0..mats.len() * chunks_per_mat).into_par_iter().for_each(|ci| {
+        let g = ci / chunks_per_mat;
+        let start = ci % chunks_per_mat * chunk;
+        let end = (start + chunk).min(rows);
+        let weights = &mats[g].data;
+        let grp = &groups[g];
+        let mdot = mdot.filter(|_| grp.len() > 1);
+        let mut xptrs: [&[Q8K]; 4] = [&[]; 4];
+        let mut tmp = [0f32; 4];
+        let base = out_ptr as *mut f32;
+        for (r, row) in (start..end).zip(weights[start * rb..end * rb].chunks_exact(rb)) {
+            if let Some(md) = mdot {
+                for sub in grp.chunks(4) {
+                    for (j, &(xi, _)) in sub.iter().enumerate() { xptrs[j] = &xq[xi]; }
+                    md(row, &xptrs[..sub.len()], &mut tmp[..sub.len()]);
+                    for (j, &(_, slot)) in sub.iter().enumerate() {
+                        unsafe { *base.add(slot * rows + r) = tmp[j]; }
+                    }
+                }
+            } else {
+                for &(xi, slot) in grp {
+                    unsafe { *base.add(slot * rows + r) = dot(row, &xq[xi]); }
+                }
+            }
+        }
+    });
+}
+
+#[inline]
+fn apply_ffn_act(a: &[f32], ff: usize, situ: Option<(f32, f32)>, out: &mut [f32]) {
+    if let Some((beta, lbeta)) = situ {
+        let (ib, ilb) = (1.0 / beta, 1.0 / lbeta);
+        for (g, o) in a.chunks_exact(2 * ff).zip(out.chunks_exact_mut(ff)) {
+            for i in 0..ff {
+                let gv = g[i];
+                let uv = g[ff + i];
+                o[i] = beta * (gv * ib).tanh() * ops::sigmoid(gv) * lbeta * (uv * ilb).tanh();
+            }
+        }
+    } else {
+        for (g, o) in a.chunks_exact(2 * ff).zip(out.chunks_exact_mut(ff)) {
+            for i in 0..ff { o[i] = ops::silu(g[i]) * g[ff + i]; }
+        }
+    }
+}
+
 /// Weighted sum of the given routed experts of layer `il` applied to `h` (no router, no shared expert).
 pub fn experts(m: &Model, il: usize, h: &[f32], sel: &[(usize, f32)]) -> Vec<f32> {
     let c = &m.cfg;
     let mut y = vec![0f32; c.n_embd];
     if sel.is_empty() { return y; }
-    let t = |s: &str| m.w.layer(il, s).unwrap_or_else(|e| panic!("{e:#}"));
-    let (gate, up, down) = (t("ffn_gate_exps.weight"), t("ffn_up_exps.weight"), t("ffn_down_exps.weight"));
+    let il_phys = c.phys_layer.get(il).copied().unwrap_or(il);
+    let down = m.w.phys(il_phys, "ffn_down_exps.weight").unwrap_or_else(|e| panic!("{e:#}"));
     let (n, ff, k) = (c.n_expert, c.n_ff_exp, sel.len());
-    // Gate and up of every expert in one parallel pass (gate and up share a type in all supported files).
-    let gu: Vec<Tensor> = sel.iter().flat_map(|&(e, _)| [gate.expert(e, n), up.expert(e, n)]).collect();
     let mut a = vec![0f32; 2 * k * ff];
     // Gyro files: the routed experts read rotated inputs (`config::Hadamard`); the LoRA delta below reads `acts`.
     let rot = c.hadamard.as_ref();
     let hr = rot.map(|r| r.rotated(h));
     let h = hr.as_deref().unwrap_or(h);
-    if gate.ty == up.ty {
+    if let Ok(fused) = m.w.phys(il_phys, "ffn_gate_up_exps.weight") {
+        let gu: Vec<Tensor> = sel.iter().map(|&(e, _)| fused.expert(e, n)).collect();
         batch_rows(&gu, &[h], &mut a);
     } else {
-        for (i, t) in gu.iter().enumerate() { matvec(t, h, &mut a[i * ff..(i + 1) * ff]); }
+        let gate = m.w.layer(il, "ffn_gate_exps.weight").unwrap_or_else(|e| panic!("{e:#}"));
+        let up = m.w.layer(il, "ffn_up_exps.weight").unwrap_or_else(|e| panic!("{e:#}"));
+        let gu: Vec<Tensor> = sel.iter().flat_map(|&(e, _)| [gate.expert(e, n), up.expert(e, n)]).collect();
+        if gate.ty == up.ty {
+            batch_rows(&gu, &[h], &mut a);
+        } else {
+            for (i, t) in gu.iter().enumerate() { matvec(t, h, &mut a[i * ff..(i + 1) * ff]); }
+        }
     }
-    let acts: Vec<Vec<f32>> = a.chunks_exact(2 * ff).map(|g| (0..ff).map(|i| ops::silu(g[i]) * g[ff + i]).collect()).collect();
-    let racts: Option<Vec<Vec<f32>>> = rot.map(|r| acts.iter().map(|a| r.rotated(a)).collect());
+    let situ = c.inkling.as_ref().map(|ic| (ic.situ_beta, ic.situ_linear_beta));
+    let mut acts = vec![0f32; k * ff];
+    apply_ffn_act(&a, ff, situ, &mut acts);
+    let racts: Option<Vec<f32>> = rot.map(|r| {
+        let mut rv = acts.clone();
+        for ch in rv.chunks_exact_mut(ff) { r.rotate(ch); }
+        rv
+    });
+    let act_src = racts.as_deref().unwrap_or(&acts);
+    let act_slices: Vec<&[f32]> = act_src.chunks_exact(ff).collect();
     let ds: Vec<Tensor> = sel.iter().map(|&(e, _)| down.expert(e, n)).collect();
     let mut o = vec![0f32; k * c.n_embd];
-    batch_rows(&ds, &racts.as_ref().unwrap_or(&acts).iter().map(|v| v.as_slice()).collect::<Vec<_>>(), &mut o);
-    for (j, &(e, _)) in sel.iter().enumerate() {
-        m.lora_delta(&format!("blk.{il}.ffn_down_exps.weight"), &acts[j], &mut o[j * c.n_embd..(j + 1) * c.n_embd], Some(e));
+    batch_rows(&ds, &act_slices, &mut o);
+    if !m.loras.is_empty() {
+        for (j, &(e, _)) in sel.iter().enumerate() {
+            m.lora_delta(&format!("blk.{il_phys}.ffn_down_exps.weight"), &acts[j * ff..(j + 1) * ff], &mut o[j * c.n_embd..(j + 1) * c.n_embd], Some(e));
+        }
     }
     for (oj, &(_, w)) in o.chunks_exact(c.n_embd).zip(sel) {
         for (yy, oo) in y.iter_mut().zip(oj) { *yy += w * oo; }
@@ -1420,28 +1607,83 @@ pub fn experts_multi(m: &Model, il: usize, hs: &[Vec<f32>], sels: &[Vec<(usize, 
     // (token, expert, weight) of every routed expert, in token and router order.
     let pairs: Vec<(usize, usize, f32)> = sels.iter().enumerate().flat_map(|(t, s)| s.iter().map(move |&(e, w)| (t, e, w))).collect();
     if pairs.is_empty() { return ys; }
-    let t = |s: &str| m.w.layer(il, s).unwrap_or_else(|e| panic!("{e:#}"));
-    let (gate, up, down) = (t("ffn_gate_exps.weight"), t("ffn_up_exps.weight"), t("ffn_down_exps.weight"));
+    let il_phys = c.phys_layer.get(il).copied().unwrap_or(il);
+    let down = m.w.phys(il_phys, "ffn_down_exps.weight").unwrap_or_else(|e| panic!("{e:#}"));
     let (n, ff, k) = (c.n_expert, c.n_ff_exp, pairs.len());
-    let gu: Vec<Tensor> = pairs.iter().flat_map(|&(_, e, _)| [gate.expert(e, n), up.expert(e, n)]).collect();
     // Gyro files: the routed experts read rotated inputs (`config::Hadamard`); the LoRA delta below reads `acts`.
     let rot = c.hadamard.as_ref();
     let hr: Option<Vec<Vec<f32>>> = rot.map(|r| hs.iter().map(|h| r.rotated(h)).collect());
     let hs = hr.as_deref().unwrap_or(hs);
-    let xs: Vec<&[f32]> = pairs.iter().map(|&(t, ..)| hs[t].as_slice()).collect();
-    let mut a = vec![0f32; 2 * k * ff];
-    if gate.ty == up.ty {
-        batch_rows(&gu, &xs, &mut a);
-    } else {
-        for (i, t) in gu.iter().enumerate() { matvec(t, xs[i / 2], &mut a[i * ff..(i + 1) * ff]); }
+    // Group pairs by unique expert id so each expert's weights are read from RAM once across tokens in the verify batch.
+    let mut uniq_e: Vec<usize> = Vec::with_capacity(k);
+    let mut e_groups: Vec<Vec<(usize, usize)>> = Vec::with_capacity(k); // (tok_idx, pair_idx)
+    for (pi, &(t, e, _)) in pairs.iter().enumerate() {
+        if let Some(gi) = uniq_e.iter().position(|&u| u == e) {
+            e_groups[gi].push((t, pi));
+        } else {
+            uniq_e.push(e);
+            e_groups.push(vec![(t, pi)]);
+        }
     }
-    let acts: Vec<Vec<f32>> = a.chunks_exact(2 * ff).map(|g| (0..ff).map(|i| ops::silu(g[i]) * g[ff + i]).collect()).collect();
-    let racts: Option<Vec<Vec<f32>>> = rot.map(|r| acts.iter().map(|a| r.rotated(a)).collect());
-    let ds: Vec<Tensor> = pairs.iter().map(|&(_, e, _)| down.expert(e, n)).collect();
+    let mut a = vec![0f32; 2 * k * ff];
+    if let Ok(fused) = m.w.phys(il_phys, "ffn_gate_up_exps.weight") {
+        if int_dot(fused.ty).is_some() {
+            let hxq: Vec<Vec<Q8K>> = hs.iter().map(|h| quantize_q8k(h)).collect();
+            let gu: Vec<Tensor> = uniq_e.iter().map(|&e| fused.expert(e, n)).collect();
+            batch_rows_dedup(&gu, &e_groups, &hxq, &mut a, 2 * ff);
+        } else {
+            let xs: Vec<&[f32]> = pairs.iter().map(|&(t, ..)| hs[t].as_slice()).collect();
+            let gu: Vec<Tensor> = pairs.iter().map(|&(_, e, _)| fused.expert(e, n)).collect();
+            batch_rows(&gu, &xs, &mut a);
+        }
+    } else {
+        let gate = m.w.layer(il, "ffn_gate_exps.weight").unwrap_or_else(|e| panic!("{e:#}"));
+        let up = m.w.layer(il, "ffn_up_exps.weight").unwrap_or_else(|e| panic!("{e:#}"));
+        if gate.ty == up.ty && int_dot(gate.ty).is_some() {
+            let hxq: Vec<Vec<Q8K>> = hs.iter().map(|h| quantize_q8k(h)).collect();
+            let mut gu: Vec<Tensor> = Vec::with_capacity(2 * uniq_e.len());
+            let mut gu_groups: Vec<Vec<(usize, usize)>> = Vec::with_capacity(2 * uniq_e.len());
+            for (&e, grp) in uniq_e.iter().zip(&e_groups) {
+                gu.push(gate.expert(e, n));
+                gu_groups.push(grp.iter().map(|&(t, pi)| (t, 2 * pi)).collect());
+                gu.push(up.expert(e, n));
+                gu_groups.push(grp.iter().map(|&(t, pi)| (t, 2 * pi + 1)).collect());
+            }
+            batch_rows_dedup(&gu, &gu_groups, &hxq, &mut a, ff);
+        } else {
+            let xs: Vec<&[f32]> = pairs.iter().map(|&(t, ..)| hs[t].as_slice()).collect();
+            let gu: Vec<Tensor> = pairs.iter().flat_map(|&(_, e, _)| [gate.expert(e, n), up.expert(e, n)]).collect();
+            if gate.ty == up.ty {
+                batch_rows(&gu, &xs, &mut a);
+            } else {
+                for (i, t) in gu.iter().enumerate() { matvec(t, xs[i / 2], &mut a[i * ff..(i + 1) * ff]); }
+            }
+        }
+    }
+    let situ = c.inkling.as_ref().map(|ic| (ic.situ_beta, ic.situ_linear_beta));
+    let mut acts = vec![0f32; k * ff];
+    apply_ffn_act(&a, ff, situ, &mut acts);
+    let racts: Option<Vec<f32>> = rot.map(|r| {
+        let mut rv = acts.clone();
+        for ch in rv.chunks_exact_mut(ff) { r.rotate(ch); }
+        rv
+    });
+    let act_src = racts.as_deref().unwrap_or(&acts);
     let mut o = vec![0f32; k * c.n_embd];
-    batch_rows(&ds, &racts.as_ref().unwrap_or(&acts).iter().map(|v| v.as_slice()).collect::<Vec<_>>(), &mut o);
+    if int_dot(down.ty).is_some() {
+        let axq: Vec<Vec<Q8K>> = act_src.chunks_exact(ff).map(quantize_q8k).collect();
+        let ds: Vec<Tensor> = uniq_e.iter().map(|&e| down.expert(e, n)).collect();
+        let d_groups: Vec<Vec<(usize, usize)>> = e_groups.iter().map(|grp| grp.iter().map(|&(_, pi)| (pi, pi)).collect()).collect();
+        batch_rows_dedup(&ds, &d_groups, &axq, &mut o, c.n_embd);
+    } else {
+        let act_slices: Vec<&[f32]> = act_src.chunks_exact(ff).collect();
+        let ds: Vec<Tensor> = pairs.iter().map(|&(_, e, _)| down.expert(e, n)).collect();
+        batch_rows(&ds, &act_slices, &mut o);
+    }
     for (j, (oj, &(t, e, w))) in o.chunks_exact_mut(c.n_embd).zip(&pairs).enumerate() {
-        m.lora_delta(&format!("blk.{il}.ffn_down_exps.weight"), &acts[j], oj, Some(e));
+        if !m.loras.is_empty() {
+            m.lora_delta(&format!("blk.{il_phys}.ffn_down_exps.weight"), &acts[j * ff..(j + 1) * ff], oj, Some(e));
+        }
         for (yy, oo) in ys[t].iter_mut().zip(oj.iter()) { *yy += w * oo; }
     }
     ys
@@ -1606,6 +1848,37 @@ mod tests {
             assert!((got512 - got256).abs() <= 1e-5 * got256.abs().max(1.0), "{} n={n}: avx512={got512} vs avx2={got256}", ty.name());
             for got in [got512, got256] {
                 assert!(((got as f64 - want) / want.abs().max(0.05)).abs() < 1e-5, "{} n={n}: {got} vs {want} (avx512={got512}, avx2={got256})", ty.name());
+            }
+        }
+        // Verify multi-vector Q4_K and Q6_K match single-vector AVX-512 bit-for-bit across m=1..=4.
+        let xs: Vec<Vec<Q8K>> = (0..4)
+            .map(|k| {
+                let xv: Vec<f32> = (0..1024).map(|i| (((i + k * 37) as f32 * 0.7548777).fract() - 0.5) * 2.0).collect();
+                quantize_q8k(&xv)
+            })
+            .collect();
+        let xrefs: Vec<&[Q8K]> = xs.iter().map(Vec::as_slice).collect();
+        for ty in [GgmlType::Q4K, GgmlType::Q6K] {
+            let mut row: Vec<u8> = (0..1024 / ty.block_elems() * ty.block_bytes()).map(|_| rnd()).collect();
+            let fs: &[usize] = if ty == GgmlType::Q6K { &[208] } else { &[0, 2] };
+            for b in row.chunks_exact_mut(ty.block_bytes()) {
+                for &o in fs { b[o..o + 2].copy_from_slice(&f16::from_f32(0.01).to_le_bytes()); }
+            }
+            for m in 1..=4 {
+                let mut out = vec![0f32; m];
+                match ty {
+                    GgmlType::Q4K => avx512::dot_q4k_multi(&row, &xrefs[..m], &mut out),
+                    GgmlType::Q6K => avx512::dot_q6k_multi(&row, &xrefs[..m], &mut out),
+                    _ => unreachable!(),
+                }
+                for t in 0..m {
+                    let ref_v = match ty {
+                        GgmlType::Q4K => avx512::dot_q4k(&row, xrefs[t]),
+                        GgmlType::Q6K => avx512::dot_q6k(&row, xrefs[t]),
+                        _ => unreachable!(),
+                    };
+                    assert_eq!(out[t].to_bits(), ref_v.to_bits(), "{} multi m={m} t={t}: {} vs {}", ty.name(), out[t], ref_v);
+                }
             }
         }
     }
