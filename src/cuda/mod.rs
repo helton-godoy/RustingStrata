@@ -298,7 +298,7 @@ fn source_with(k_mode: u32, v_mode: u32, gemm_tc: bool, tune: Tune) -> String {
          __device__ const unsigned char ksigns_iq2xs[128] = {{{}}};\n\
          __device__ const signed char kvalues_iq4nl[16] = {{{}}};\n\
          __device__ const float tq_lut[4096] = {{{}}};\n\
-          #define LLAMA_Q8 {}\n#define KV_MODE {}\n#define K_MODE {}\n#define V_MODE {}\n#define TQ_KBITS {}\n#define TQ_VBITS {}\n#define GEMM_TC {}\n\
+          #define LLAMA_Q8 {}\n#define KV_MODE {}\n#define K_MODE {}\n#define V_MODE {}\n#define TQ_KBITS {}\n#define TQ_VBITS {}\n#define GEMM_TC {}\n#define STRATA_TURING_FMA {}\n\
          #define GEMM_BM {}\n#define GEMM_BK {}\n#define GEMM_MIN_BLOCKS {}\n#define GEMV_LOADW {}\n\
          #define FA_BQ {}\n#define FA_BK {}\n{}",
         join(IQ2XS_GRID.iter().map(|v| format!("{v:#x}ULL")).collect()),
@@ -317,6 +317,7 @@ fn source_with(k_mode: u32, v_mode: u32, gemm_tc: bool, tune: Tune) -> String {
         tq_bits(k_mode),
         tq_bits(v_mode),
         gemm_tc as u8,
+        gemm_fma() as u8,
         GEMM_BM,
         tune.gemm_bk,
         tune.gemm_min_blocks,
@@ -364,7 +365,8 @@ fn device_log(device: usize, name: &str, arch: &str, cc: (i32, i32), gemm_fma: b
         (c, _) if c < (7, 0) => " (pre-Volta, not supported)",  // not reached from `Gpu::new`: `min_arch_error`
         (c, false) if c < (7, 5) => " (Volta, m8n8k4)",
         (c, true) if c < (7, 5) => " (Volta fallback)",
-        (c, _) if c < (8, 0) => " (Turing, m16n8k8)",
+        (c, true) if c < (8, 0) => " (Turing, FMA fallback)",
+        (c, false) if c < (8, 0) => " (Turing, m16n8k8)",
         _ => "",  // sm_80+ always uses mma.m16n8k16
     };
     format!("cuda device {device}: {name}, {arch}{path}")
@@ -486,6 +488,10 @@ pub(crate) fn kernel_names(sm80: bool) -> Vec<String> {
     KERNELS.iter().map(|s| s.to_string())
         .chain(QTYPES.iter().flat_map(|&t| ["dequant", "gemv", "gemvn", "moe_gemv", "gemm", "gemms", "gemmm"].map(|p| kname(p, t))))
         .chain(QTYPES.iter().flat_map(|&t| ["gemv", "gemvn", "moe_gemv"].map(|p| kname(p, t) + "_p")))
+        .chain(QTYPES.iter().filter(|t| !t.float_x()).flat_map(|&t| {
+            let name = kname("gemv_rows", t);
+            [format!("{name}_p"), name]
+        }))
         .chain(QTYPES.iter().filter(int8).flat_map(|&t| [kname("gemmi", t), kname("gemmis", t), kname("gemmd", t)]))
         .chain([64, 128, 256, 512].iter().flat_map(|h| [format!("attn_decode_{h}"), format!("attn_decode_gqa_{h}")]))
         .chain(["attn_decode_gqa4_128".to_string()])
@@ -1279,6 +1285,20 @@ impl Backend for Gpu {
         Ok(())
     }
 
+    fn supports_gemv_rows(&self) -> bool {
+        std::env::var("STRATA_CUDA_MTP_SHORTLIST").is_ok_and(|v| v == "1")
+    }
+
+    fn gemv_rows(&self, w: &GpuTensor, x: u64, ids: u64, n_rows: usize, y: u64) -> anyhow::Result<()> {
+        anyhow::ensure!(!w.ty.float_x(), "gemv_rows: float weights unsupported");
+        if n_rows == 0 { return Ok(()); }
+        let (cols, name) = Self::gemv_cols("gemv_rows", w.ty, w.cols)?;
+        let (config, rpw) = Self::gemv_cfg(w.ty, n_rows, w.cols, 1);
+        anyhow::ensure!(config.shared_mem_bytes <= 48 << 10, "gemv_rows: {} columns exceed shared memory", w.cols);
+        launch!(self, &name, config, w.ptr, x, ids, y, n_rows as i32, cols, rpw, w.scale);
+        Ok(())
+    }
+
     fn gemvn(&self, w: &GpuTensor, x: u64, x_stride: usize, y: u64, y_stride: usize, nt: usize) -> anyhow::Result<()> {
         self.gemvq(w, x, x_stride, 0, y, y_stride, nt)
     }
@@ -1953,8 +1973,8 @@ mod tests {
     #[test]
     fn kernel_names() {
         let (sm70, sm80) = (super::kernel_names(false), super::kernel_names(true));
-        assert_eq!(sm80.len(), 444);
-        assert_eq!(sm70.len(), 375);
+        assert_eq!(sm80.len(), 490);
+        assert_eq!(sm70.len(), 421);
         assert!(sm70.iter().all(|n| !n.starts_with("gemmi") && !n.starts_with("gemmd")),
             "sm_70 must not load the int8 prefill GEMM: {:?}",
             sm70.iter().filter(|n| n.starts_with("gemmi")).collect::<Vec<_>>());

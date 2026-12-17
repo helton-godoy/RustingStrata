@@ -982,6 +982,26 @@ FTYPES(DEF_FGEMV)
     }
 ITYPES(DEF_IGEMV)
 
+// Draft heads only need logits for the selected token IDs. Reuse the ordinary dot product and emit packed logits.
+#define DEF_IGEMV_ROWS(T, NAME, SBB) \
+    DEF_IGEMV_ROWS_(T, NAME, SBB, false) DEF_IGEMV_ROWS_(T, NAME##_p, SBB, true)
+#define DEF_IGEMV_ROWS_(T, NAME, SBB, P) \
+    extern "C" __global__ void gemv_rows_##NAME(const u8* w, const float* x, const int* ids, float* y, \
+                                                int rows, int cols, int rpw, float scale) { \
+        extern __shared__ __align__(16) signed char sx[]; \
+        float* xd = (float*)(sx + cols); \
+        QS<T>::load(); \
+        quant_x<P>(x, cols, sx, xd); \
+        int nw = blockDim.x >> 5, warp = threadIdx.x >> 5; \
+        int first = blockIdx.x * nw * rpw; \
+        int end = min(rows, first + nw * rpw); \
+        for (int row = first + warp; row < end; row += nw) { \
+            const u8* weight_row = w + (size_t)ids[row] * ROWB(cols, SBB); \
+            gemv_row_q<T, SBB, P, QS<T>>(weight_row, sx, xd, y, row, cols, scale); \
+        } \
+    }
+ITYPES(DEF_IGEMV_ROWS)
+
 // gemvn: y[t] = W x[t] for t < nt <= 4 (x t at x + t * xs, y t at y + t * ys); each weight block is read once.
 // grid.z = 2 also runs a second matrix of rows2 <= rows rows at byte offset w2 into output at byte offset y2, whose
 // token stride is rows2 (gemv and float types too).
@@ -1085,7 +1105,7 @@ __device__ __forceinline__ void ldsm4t(u32* r, const u16* p) {
 }
 __device__ __forceinline__ void mma16816(float* c, u32 a0, u32 a1, u32 a2, u32 a3, u32 b0, u32 b1) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800
-#if __CUDA_ARCH__ >= 750
+#if __CUDA_ARCH__ >= 750 && !STRATA_TURING_FMA
     // Turing (sm_75) has no m16n8k16 f16 mma: the same product is two m16n8k8 steps, k = 0..7 and k = 8..15
     // (the a0/a1, a2/a3 and b0, b1 fragments are those half-K fragments of the k16 layout).
     asm volatile("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5}, {%6}, {%0,%1,%2,%3};"
