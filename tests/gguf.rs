@@ -313,3 +313,86 @@ fn flint_config() {
     assert!(c.attn_sinks && c.router_sigmoid && !c.q_gate && !c.k_interleave);
     assert!(!c.is_moe_layer(0) && c.is_moe_layer(1) && c.is_moe());
 }
+
+/// Valida o fatiamento zero-copy de `hc_attn_down_inject` e `hc_ffn_down_inject` em Qwen4-35B-A3B (`qwen4exp`),
+/// cobrindo tanto camadas do trunk quanto o bloco MTP in-file (`blk.{n_layer}`).
+#[test]
+fn qwen4_hc_down_inject_splits_trunk_and_mtp() {
+    let mut b = Vec::new();
+    b.extend(b"GGUF");
+    b.extend(3u32.to_le_bytes());
+    let specs: &[(&str, [u64; 2])] = &[
+        ("token_embd.weight", [8, 16]),
+        ("blk.0.hc_attn_down_inject.weight", [32, 10]), // hc_rank=6 + hc_n=4
+        ("blk.0.hc_ffn_down_inject.weight", [32, 10]),
+        ("blk.1.hc_attn_down_inject.weight", [32, 10]), // bloco MTP (n_layer=1, nextn=1)
+        ("blk.1.hc_ffn_down_inject.weight", [32, 10]),
+    ];
+    b.extend((specs.len() as u64).to_le_bytes());
+    b.extend(14u64.to_le_bytes()); // kv count
+    w_str(&mut b, "general.architecture"); b.extend(8u32.to_le_bytes()); w_str(&mut b, "qwen4exp");
+    kv_u32(&mut b, "qwen4exp.block_count", 2);
+    kv_u32(&mut b, "qwen4exp.nextn_predict_layers", 1);
+    kv_u32(&mut b, "qwen4exp.embedding_length", 8);
+    kv_u32(&mut b, "qwen4exp.attention.head_count", 2);
+    kv_u32(&mut b, "qwen4exp.attention.head_count_kv", 1);
+    kv_u32(&mut b, "qwen4exp.ssm.inner_size", 8);
+    kv_u32(&mut b, "qwen4exp.ssm.state_size", 4);
+    kv_u32(&mut b, "qwen4exp.ssm.group_count", 2);
+    kv_u32(&mut b, "qwen4exp.ssm.time_step_rank", 2);
+    kv_u32(&mut b, "qwen4exp.ssm.conv_kernel", 4);
+    kv_u32(&mut b, "qwen4exp.hyper_connection.count", 4);
+    kv_u32(&mut b, "qwen4exp.hyper_connection.low_rank", 6);
+    kv_f32(&mut b, "qwen4exp.attention.layer_norm_rms_epsilon", 1e-6);
+
+    let mut off = 0u64;
+    let mut offsets = Vec::new();
+    for (name, dims) in specs {
+        w_str(&mut b, name);
+        b.extend(2u32.to_le_bytes());
+        for d in dims { b.extend(d.to_le_bytes()); }
+        b.extend(0u32.to_le_bytes()); // F32
+        b.extend(off.to_le_bytes());
+        offsets.push(off as usize);
+        off += (dims[0] * dims[1] * 4).next_multiple_of(32);
+    }
+    while b.len() % 32 != 0 { b.push(0); }
+    let data_start = b.len();
+    b.resize(data_start + off as usize, 0);
+    // Preenche cada linha r com (tensor_idx * 100 + r) para confirmar fatiamento exato.
+    for (ti, (_, dims)) in specs.iter().enumerate() {
+        let base = data_start + offsets[ti];
+        for r in 0..dims[1] as usize {
+            let val = (ti * 100 + r) as f32;
+            for c in 0..dims[0] as usize {
+                let p = base + (r * dims[0] as usize + c) * 4;
+                b[p..p + 4].copy_from_slice(&val.to_le_bytes());
+            }
+        }
+    }
+    let p = std::env::temp_dir().join(format!("strata-{}-qwen4-hc.gguf", std::process::id()));
+    std::fs::write(&p, &b).unwrap();
+    let g = Gguf::open(&p).unwrap();
+    std::fs::remove_file(&p).ok();
+
+    let c = ModelConfig::from_gguf(&g).unwrap();
+    assert_eq!((c.n_layer, c.n_nextn, c.hc_n, c.hc_rank), (1, 1, 4, 6));
+    let w = Weights::new(&g).unwrap();
+    let mut row = vec![0f32; 32];
+    for (ti_base, il) in [(1usize, 0usize), (3usize, 1usize)] {
+        for (k_off, kind) in ["attn", "ffn"].iter().enumerate() {
+            let down = w.get(&format!("blk.{il}.hc_{kind}_down.weight")).unwrap();
+            let inj = w.get(&format!("blk.{il}.hc_{kind}_inject.weight")).unwrap();
+            assert_eq!((down.rows, down.cols, inj.rows, inj.cols), (6, 32, 4, 32));
+            let ti = ti_base + k_off;
+            down.row(0, &mut row);
+            assert_eq!(row[0], (ti * 100) as f32);
+            down.row(5, &mut row);
+            assert_eq!(row[0], (ti * 100 + 5) as f32);
+            inj.row(0, &mut row);
+            assert_eq!(row[0], (ti * 100 + 6) as f32);
+            inj.row(3, &mut row);
+            assert_eq!(row[0], (ti * 100 + 9) as f32);
+        }
+    }
+}

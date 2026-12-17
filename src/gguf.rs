@@ -42,10 +42,14 @@ pub struct Gguf {
 
 /// A mapped model file. `weights::preload` counted its bytes; unmapping takes them off the count, so a file that was
 /// opened only to read its metadata, or the model before a switch, does not make the next one look too large for RAM.
-struct Map(Mmap, PathBuf);
+/// O terceiro campo indica se o shard contem apenas a tabela PLE (contabilizado separadamente em `PLE_MAPPED`).
+struct Map(Mmap, PathBuf, bool);
 
 impl Drop for Map {
-    fn drop(&mut self) { crate::weights::unmapped(self.0.len()); }
+    fn drop(&mut self) {
+        if self.2 { crate::weights::unmapped_ple(self.0.len()); }
+        else { crate::weights::unmapped(self.0.len()); }
+    }
 }
 
 struct Cur<'a> { b: &'a [u8], p: usize }
@@ -110,8 +114,17 @@ impl Gguf {
         // pages are not mapped into the process, so its resident size does not grow.
         #[cfg(target_os = "linux")]
         if crate::weights::fits_ram() && !crate::weights::net_fs(path) {
-            crate::say!("page cache: reading {} MB of {} in the background (it shows as buff/cache, not as used memory)",
-                g.files.iter().map(|(m, _)| m.0.len()).sum::<usize>() >> 20, path.file_name().and_then(|s| s.to_str()).unwrap_or("the model"));
+            let include_ple = crate::weights::ple_fits_ram();
+            let mb: usize = g.files.iter()
+                .filter(|(m, _)| include_ple || !m.2)
+                .map(|(m, _)| m.0.len())
+                .sum::<usize>() >> 20;
+            crate::say!("page cache: reading {mb} MB of {} in the background (it shows as buff/cache, not as used memory)",
+                path.file_name().and_then(|s| s.to_str()).unwrap_or("the model"));
+            if !include_ple && g.files.iter().any(|(m, _)| m.2) {
+                let ple_mb: usize = g.files.iter().filter(|(m, _)| m.2).map(|(m, _)| m.0.len()).sum::<usize>() >> 20;
+                crate::say!("n-gram table: keeping {ple_mb} MB PLE shard out of page cache preload (trunk + PLE exceed RAM headroom)");
+            }
         }
         Ok(g)
     }
@@ -164,17 +177,13 @@ impl Gguf {
 
     fn open_one(path: &Path, file: usize, read: bool) -> anyhow::Result<Gguf> {
         let f = std::fs::File::open(path).with_context(|| format!("open {}", path.display()))?;
-        let mmap = unsafe { Mmap::map(&f)? };
+        let raw_mmap = unsafe { Mmap::map(&f)? };
         // Expert rows are 2 MB apart in a file the page cache reads at random: huge pages save TLB misses.
         #[cfg(target_os = "linux")]
         if std::env::var_os("STRATA_HUGEPAGE").is_some() {
-            let _ = mmap.advise(memmap2::Advice::HugePage);
+            let _ = raw_mmap.advise(memmap2::Advice::HugePage);
         }
-        crate::weights::preload(&mmap, read && !crate::weights::net_fs(path));
-        #[cfg(target_os = "linux")]
-        if read { crate::weights::warn_compressed_fs(path); }
-        let mmap = Map(mmap, path.to_path_buf());
-        let mut c = Cur { b: &mmap.0, p: 0 };
+        let mut c = Cur { b: &raw_mmap, p: 0 };
         if c.take(4)? != b"GGUF" { bail!("{}: not a GGUF file", path.display()); }
         let ver = c.u32()?;
         if !(2..=3).contains(&ver) { bail!("unsupported GGUF version {ver}"); }
@@ -200,10 +209,22 @@ impl Gguf {
         for t in tensors.values() {
             let Ok(ty) = GgmlType::from_u32(t.ty) else { continue };  // Weights::validate reports it
             let n = t.dims.iter().skip(1).try_fold(ty.row_bytes(t.dims.first().copied().unwrap_or(0)) as u64, |a, &d| a.checked_mul(d));
-            if n.and_then(|n| n.checked_add(t.offset)).is_none_or(|e| e > (mmap.0.len() as u64).saturating_sub(data_offset as u64)) {
+            if n.and_then(|n| n.checked_add(t.offset)).is_none_or(|e| e > (raw_mmap.len() as u64).saturating_sub(data_offset as u64)) {
                 bail!("{}: GGUF truncated (tensor {} lies past the end of the file; re-download it)", path.display(), t.name);
             }
         }
+        // Um shard exclusivo de `per_layer_token_embd.weight` (ex.: shard 2 do Qwen4-35B-A3B, 10,73 GiB)
+        // e contabilizado separadamente para nao desabilitar o preload em RAM do shard 1 (experts MoE).
+        let ple_only = tensors.len() == 1 && tensors.contains_key("per_layer_token_embd.weight");
+        let do_read = read && !crate::weights::net_fs(path);
+        if ple_only {
+            crate::weights::preload_ple(&raw_mmap, do_read);
+        } else {
+            crate::weights::preload(&raw_mmap, do_read);
+        }
+        #[cfg(target_os = "linux")]
+        if read { crate::weights::warn_compressed_fs(path); }
+        let mmap = Map(raw_mmap, path.to_path_buf(), ple_only);
         Ok(Gguf { meta, tensors, files: vec![(mmap, data_offset)] })
     }
 

@@ -123,6 +123,8 @@ pub struct Inkling2Model<'a> {
     pub drafts: (usize, usize),
     /// DSpark's draft length, following its acceptance.
     ds_gate: DraftGate,
+    /// Optional Latin/ASCII/special token IDs for fast DSpark LM-head drafting (`gemv_rows`).
+    pub(super) shortlist_ids: Vec<u32>,
 }
 
 /// A DSpark draft length that follows acceptance (#154): one longer after a draft taken whole, one shorter after a
@@ -468,8 +470,7 @@ fn run_experts(list: &[(Mat, Mat, f32, f32)], x: &[f32], cfg: &Inkling2Config) -
             let gus: Vec<Mat> = list.iter().map(|e| e.0).collect();
             let downs: Vec<Mat> = list.iter().map(|e| e.1).collect();
             let gs: Vec<f32> = list.iter().map(|e| e.3).collect();
-            let gx: Vec<&[f32]> = vec![x; list.len()];
-            if let Some(y) = matvec_many_cpu(&gus, &gx) {
+            if let Some(y) = crate::deepseek::mat::matvec_many_cpu_shared(&gus, x) {
                 let a: Vec<f32> = y.chunks_exact(2 * nf).zip(&gs).flat_map(|(y, &s)| situ(y, s, cfg)).collect();
                 let acts: Vec<&[f32]> = a.chunks_exact(nf).collect();
                 if let Some(dy) = matvec_many_cpu(&downs, &acts) {
@@ -490,6 +491,57 @@ fn run_experts(list: &[(Mat, Mat, f32, f32)], x: &[f32], cfg: &Inkling2Config) -
     mix
 }
 
+/// Build a compact Latin/ASCII/code/special vocabulary shortlist for DSpark's LM-head drafting.
+/// Never used by the target model's verification pass, so greedy output stays 100% exact.
+fn build_ink_shortlist_ids(g: &Gguf, n_vocab: usize) -> Vec<u32> {
+    if n_vocab <= 65536 || std::env::var("STRATA_INK_SHORTLIST").as_deref() == Ok("0") {
+        return Vec::new();
+    }
+    let Ok(crate::gguf::Value::Arr(arr)) = g.get("tokenizer.ggml.tokens") else { return Vec::new(); };
+    if arr.len() < n_vocab { return Vec::new(); }
+    let mut u2b = [0xFFFFu16; 512];
+    for ch in (b'!'..=b'~').chain(0xA1..=0xAC).chain(0xAE..=0xFF) { u2b[ch as usize] = ch as u16; }
+    let mut next_cp = 256usize;
+    for b in 0..=255u8 { if u2b[b as usize] == 0xFFFF { u2b[next_cp] = b as u16; next_cp += 1; } }
+    let decode_bpe = |s: &str| -> Vec<u8> {
+        let mut raw = Vec::with_capacity(s.len());
+        for ch in s.chars() {
+            let cu = ch as usize;
+            if cu < 512 && u2b[cu] != 0xFFFF { raw.push(u2b[cu] as u8); } else { return s.as_bytes().to_vec(); }
+        }
+        raw
+    };
+    let max_n = std::env::var("STRATA_INK_SHORTLIST_MAX")
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok())
+        .unwrap_or(0);
+    let mut ids = Vec::with_capacity(if max_n > 0 { max_n.min(n_vocab) } else { n_vocab / 2 });
+    let mut non_special = 0usize;
+    for (i, v) in arr.iter().take(n_vocab).enumerate() {
+        let Some(s) = v.as_str() else { return Vec::new(); };
+        if s.starts_with("<|") {
+            ids.push(i as u32);
+            continue;
+        }
+        if max_n > 0 && non_special >= max_n {
+            continue;
+        }
+        let keep = i < 4096
+            || {
+                let raw = decode_bpe(s);
+                match std::str::from_utf8(&raw) {
+                    Ok(txt) => txt.chars().all(|ch| (ch as u32) <= 0x03FF || (0x2000..=0x2BFF).contains(&(ch as u32))),
+                    Err(_) => raw.len() <= 2,
+                }
+            };
+        if keep {
+            ids.push(i as u32);
+            non_special += 1;
+        }
+    }
+    if ids.is_empty() || ids.len() >= n_vocab * 4 / 5 { Vec::new() } else { ids }
+}
+
 impl<'a> Inkling2Model<'a> {
     pub fn new(g: &'a Gguf) -> Result<Self> {
         Self::new_with_ctx(g, 0)
@@ -498,7 +550,8 @@ impl<'a> Inkling2Model<'a> {
     /// Load the model with a context limit up to `cfg.ctx`.
     pub fn new_with_ctx(g: &'a Gguf, max_ctx: usize) -> Result<Self> {
         if std::env::var_os("STRATA_DS_GPU_FRACTION").is_none() {
-            unsafe { std::env::set_var("STRATA_DS_GPU_FRACTION", "0.6,0.9"); }
+            let frac = if crate::deepseek::mat::dev_margin() > 0 { "0.97,0.97" } else { "0.6,0.9" };
+            unsafe { std::env::set_var("STRATA_DS_GPU_FRACTION", frac); }
         }
         let cfg = Inkling2Config::from_gguf(g)?;
         let has = |n: &str| g.tensors.contains_key(n);
@@ -571,6 +624,7 @@ impl<'a> Inkling2Model<'a> {
             loops.push(Loop { msg_query, down: ctrl("down")?, gain: ctrl("gain")?, forget: ctrl("forget")? });
         }
         let ctx_cap = if max_ctx == 0 { cfg.n_ctx } else { max_ctx.clamp(1, cfg.n_ctx) };
+        let shortlist_ids = build_ink_shortlist_ids(g, cfg.n_vocab);
         let mut m = Self {
             max_ctx: ctx_cap,
             tok_embd: host_mat(g, "token_embd.weight")?,
@@ -595,6 +649,7 @@ impl<'a> Inkling2Model<'a> {
             spec_draft_max: 3,
             drafts: (0, 0),
             ds_gate: DraftGate::default(),
+            shortlist_ids,
             cfg,
         };
         if !m.trace && std::env::var_os("STRATA_DS_DUMP").is_none() {
@@ -616,6 +671,11 @@ impl<'a> Inkling2Model<'a> {
     /// Layers whose experts all sit on a card as one slab (`bench` counts them as resident; the expert cache never sees them).
     pub fn slab_layers(&self) -> usize {
         self.device.as_ref().map_or(0, |d| d.slab_layers())
+    }
+
+    /// Cumulative pool stats `(hits, misses, swaps, worker_ms_per_tok)` when running with an expert pool.
+    pub fn pool_summary(&self) -> Option<(usize, usize, usize, f64)> {
+        self.device.as_ref().and_then(|d| d.pool_summary())
     }
 
     pub fn has_spec(&self) -> bool {
@@ -1171,8 +1231,10 @@ impl<'a> Inkling2Model<'a> {
 
     pub fn step_argmax(&mut self, tok: u32) -> u32 {
         if self.dspark.is_some() {
-            let l = self.verify_one(tok);
-            return crate::ops::argmax(&l) as u32;
+            let pos0 = self.toks.len();
+            let (ids, feats) = self.verify_batch_argmax(&[tok], true);
+            self.commit_batch(pos0, 1, 1, &[tok], feats.as_deref());
+            return ids.first().copied().unwrap_or(0);
         }
         let out = self.step_with(tok, |d, m| d.step_argmax(m, tok), |l| crate::ops::argmax(&l) as u32);
         if let Some(ng) = &mut self.ngram { ng.accept(&[tok]); }
@@ -1215,6 +1277,36 @@ impl<'a> Inkling2Model<'a> {
         self.host_verify_forward(cand, capture_dspark)
     }
 
+    fn verify_batch_argmax(&mut self, cand: &[u32], capture_dspark: bool) -> (Vec<u32>, Option<Vec<f32>>) {
+        let pos0 = self.toks.len();
+        if self.device.is_none() && !self.no_device {
+            self.device = device::Device::new(self).map(Box::new);
+            self.no_device = self.device.is_none();
+        }
+        if let Some(mut d) = self.device.take() {
+            match d.prepare(self, pos0 + cand.len() - 1) {
+                Ok(()) => match d.verify_forward_argmax(self, cand, capture_dspark) {
+                    Ok(res) => {
+                        self.device = Some(d);
+                        return res;
+                    }
+                    Err(e) => {
+                        crate::say!("inkling2: GPU verify argmax failed ({e:#}); falling back to host");
+                        d.to_host(&self.cfg, &self.layers, &mut self.slots, pos0, self.max_ctx);
+                        self.no_device = true;
+                    }
+                },
+                Err(e) => {
+                    crate::say!("inkling2: no room in VRAM for verify ({e:#}); falling back to host");
+                    d.to_host(&self.cfg, &self.layers, &mut self.slots, pos0, self.max_ctx);
+                    self.no_device = true;
+                }
+            }
+        }
+        let (logits, feats) = self.host_verify_forward(cand, capture_dspark);
+        (logits.iter().map(|l| crate::ops::argmax(l) as u32).collect(), feats)
+    }
+
     fn commit_batch(&mut self, pos0: usize, keep: usize, nt: usize, cand: &[u32], feats: Option<&[f32]>) {
         if let Some(d) = &self.device {
             d.commit_verify(self, pos0, keep, nt).expect("inkling2 commit_verify");
@@ -1240,7 +1332,11 @@ impl<'a> Inkling2Model<'a> {
         }
         let ds = draft.is_empty() && cap_ds > 0 && self.dspark.is_some();
         if ds {
-            let n = self.ds_gate.take(cap_ds);
+            let n = if std::env::var("STRATA_INK_NO_GATE").is_ok_and(|v| v != "0") {
+                cap_ds
+            } else {
+                self.ds_gate.take(cap_ds)
+            };
             if n > 0 {
                 let pos0 = self.toks.len();
                 let ds = self.dspark.take().unwrap();
@@ -1267,16 +1363,16 @@ impl<'a> Inkling2Model<'a> {
         let mut cand = Vec::with_capacity(1 + draft.len());
         cand.push(anchor_tok);
         cand.extend_from_slice(&draft);
-        let (logits, feats) = self.verify_batch(&cand, self.dspark.is_some());
+        let (argmax_ids, feats) = self.verify_batch_argmax(&cand, self.dspark.is_some());
         // The host fallback verifies the anchor only.
-        cand.truncate(logits.len());
+        cand.truncate(argmax_ids.len());
         let (draft, nt) = (&draft[..cand.len() - 1], cand.len());
         let mut out = Vec::with_capacity(nt);
         let mut accepted = 0usize;
         let mut hit_eos = false;
         let mut bonus = None;
         for (j, &d_tok) in draft.iter().enumerate() {
-            let want = crate::ops::argmax(&logits[j]) as u32;
+            let want = argmax_ids[j];
             if want == d_tok {
                 accepted += 1;
                 out.push(d_tok);
@@ -1290,7 +1386,7 @@ impl<'a> Inkling2Model<'a> {
             }
         }
         if !hit_eos {
-            let b = bonus.unwrap_or_else(|| crate::ops::argmax(&logits[accepted]) as u32);
+            let b = bonus.unwrap_or_else(|| argmax_ids[accepted]);
             out.push(b);
         }
         let keep = 1 + accepted;
@@ -1432,7 +1528,8 @@ impl<'a> Inkling2Model<'a> {
                 let target_end = self.toks.len() + seq.len() - 1;
                 match d.prepare(self, target_end) {
                     Ok(()) => {
-                        let chunk = env_chunk.unwrap_or(device::pf_tokens()).clamp(1, device::pf_tokens());
+                        let pf_cap = d.pf_tokens();
+                        let chunk = env_chunk.unwrap_or(pf_cap).clamp(1, pf_cap);
                         let chunk = d.prefill_rows(self, chunk.min(seq.len()).max(1));
                         let mut logits = vec![];
                         let mut done = 0usize;

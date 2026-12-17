@@ -58,6 +58,8 @@ struct Arch {
     hybrid: bool,
     /// `attn_q` is [query | sigmoid output gate] per head (2 * head_dim wide).
     q_gate: bool,
+    /// Separate `attn_gate.weight` projection ([n_embd, n_head * head_dim]) applied via sigmoid to attention output.
+    attn_gate_sep: bool,
     /// DeltaNet value head h reads key head h / (nv / nk) (llama.cpp qwen3next), not h % nk.
     k_interleave: bool,
     /// Canonical tensor suffix to this architecture's suffix.
@@ -73,15 +75,17 @@ fn arch(name: &str) -> Option<Arch> {
         ("mhc_ffn.bias", "hc_ffn_fn.bias"),
     ];
     Some(match name {
-        "qwen35" | "qwen35moe" => Arch { hybrid: true, q_gate: true, k_interleave: false, aliases: &[] },
+        "qwen35" | "qwen35moe" => Arch { hybrid: true, q_gate: true, attn_gate_sep: false, k_interleave: false, aliases: &[] },
         // SenseNova-Loop: Qwen3.5 hybrid DeltaNet/Attn with shared-weight looped middle layers and mHC Sinkhorn routing.
-        "sensenova_loop" => Arch { hybrid: true, q_gate: true, k_interleave: false, aliases: SENSENOVA_LOOP },
+        "sensenova_loop" => Arch { hybrid: true, q_gate: true, attn_gate_sep: false, k_interleave: false, aliases: SENSENOVA_LOOP },
         // Qwen3.8-Flash-Next: qwen35-style DeltaNet pairing, plus hyper-connections and PLE read from metadata.
-        "qwen4exp" => Arch { hybrid: true, q_gate: true, k_interleave: false, aliases: &[] },
-        "qwen3next" => Arch { hybrid: true, q_gate: true, k_interleave: true, aliases: &[] },
+        "qwen4exp" => Arch { hybrid: true, q_gate: true, attn_gate_sep: false, k_interleave: false, aliases: &[] },
+        "qwen3next" => Arch { hybrid: true, q_gate: true, attn_gate_sep: false, k_interleave: true, aliases: &[] },
         // Recursive Flint: Qwen-style attention with sliding windows, per-head QK norms and attention sinks.
-        "flint" => Arch { hybrid: false, q_gate: false, k_interleave: false, aliases: FFN_NORM },
-        "qwen3" | "qwen3moe" => Arch { hybrid: false, q_gate: false, k_interleave: false, aliases: FFN_NORM },
+        "flint" => Arch { hybrid: false, q_gate: false, attn_gate_sep: false, k_interleave: false, aliases: FFN_NORM },
+        "qwen3" | "qwen3moe" => Arch { hybrid: false, q_gate: false, attn_gate_sep: false, k_interleave: false, aliases: FFN_NORM },
+        // MiniCPM5 MoE: gated GQA (separate attn_gate.weight, no Q/K norm), leading dense block, sigmoid+bias MoE.
+        "minicpm5_moe" => Arch { hybrid: false, q_gate: false, attn_gate_sep: true, k_interleave: false, aliases: FFN_NORM },
         _ => return None,
     })
 }
@@ -301,6 +305,7 @@ pub struct ModelConfig {
     /// Mixer of each main layer (MTP layers are attention).
     pub layers: Vec<LayerKind>,
     pub q_gate: bool,
+    pub attn_gate_sep: bool,
     pub k_interleave: bool,
     pub aliases: &'static [(&'static str, &'static str)],
     pub eagle3: Option<Eagle3Config>,
@@ -315,7 +320,7 @@ impl ModelConfig {
         let arch = g.get("general.architecture")?.as_str().context("general.architecture")?.to_string();
         let Some(a) = self::arch(&arch) else {
             ensure!(!OWN_ARCHS.contains(&arch.as_str()), "'{arch}' models run with chat, generate, bench and serve only");
-            bail!("unsupported architecture '{arch}' (supported: qwen3, qwen3moe, qwen3next, qwen35, qwen35moe, qwen4exp, flint, sensenova_loop)")
+            bail!("unsupported architecture '{arch}' (supported: qwen3, qwen3moe, qwen3next, qwen35, qwen35moe, qwen4exp, flint, sensenova_loop, minicpm5_moe)")
         };
         let opt = |k: &str| g.meta.get(&format!("{arch}.{k}")).and_then(|v| v.as_u64()).unwrap_or(0) as usize;
         let req = |k: &str| -> anyhow::Result<usize> {
@@ -423,10 +428,15 @@ impl ModelConfig {
             n_expert,
             n_expert_used: opt("expert_used_count"),
             n_ff_exp: opt("expert_feed_forward_length"),
-            n_ff_shexp: opt("expert_shared_feed_forward_length"),
+            n_ff_shexp: match opt("expert_shared_feed_forward_length") {
+                0 => g.tensors.get(&format!("blk.{n_dense}.ffn_up_shexp.weight"))
+                    .map(|t| t.dims[1] as usize)
+                    .unwrap_or_else(|| opt("expert_shared_count") * opt("expert_feed_forward_length")),
+                v => v,
+            },
             n_dense,
             expert_weights_scale: f("expert_weights_scale").unwrap_or(0.0),
-            router_sigmoid: arch == "flint" && opt("expert_gating_func") == 2,
+            router_sigmoid: matches!(arch.as_str(), "flint" | "minicpm5_moe") && opt("expert_gating_func") == 2,
             hadamard: Hadamard::from_gguf(g)?,
             n_swa,
             swa,
@@ -448,6 +458,7 @@ impl ModelConfig {
             idx_top_k: opt("attention.indexer.top_k"),
             layers,
             q_gate: a.q_gate,
+            attn_gate_sep: a.attn_gate_sep,
             k_interleave: a.k_interleave,
             aliases: a.aliases,
             arch,

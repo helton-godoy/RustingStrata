@@ -39,6 +39,12 @@ const FLINT_RE: [&str; 3] = [
 /// llama.cpp `LLAMA_VOCAB_PRE_TYPE_RAON` (KRAFTON Raon-1 mini): CJK runs, space-joined words, 3-digit groups, NFC normalized.
 const RAON_RE: &str = " ?[\u{4e00}-\u{9fa5}\u{3040}-\u{309f}\u{30a0}-\u{30ff}]+| ?(?:(?:(?![\u{4e00}-\u{9fa5}\u{3040}-\u{309f}\u{30a0}-\u{30ff}])\\p{L})\\p{M}*)+(?: (?:(?:(?![\u{4e00}-\u{9fa5}\u{3040}-\u{309f}\u{30a0}-\u{30ff}])\\p{L})\\p{M}*)+)*|\\p{N}{1,3}(?=(?:\\p{N}{3})*(?!\\p{N}))| ?[^\\s\\p{L}\\p{N}]+[\\r\\n/]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+";
 
+/// llama.cpp `LLAMA_VOCAB_PRE_TYPE_MINICPM5`: 1-3 digit groups, then GPT-4/Qwen-style word splits.
+const MINICPM5_RE: [&str; 2] = [
+    r"\p{N}{1,3}",
+    r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}+| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+",
+];
+
 pub struct Tokenizer {
     inner: tokenizers::Tokenizer,
     eos: Vec<u32>,
@@ -74,11 +80,12 @@ impl Tokenizer {
         if model != "gpt2" { bail!("unsupported tokenizer model '{model}'"); }
         let pre = g.get("tokenizer.ggml.pre")?.as_str().unwrap_or("");
         let res: &[&str] = match pre {
-            "qwen35" => &[QWEN35_RE], "qwen2" => &[QWEN2_RE], "joyai-llm" | "hy_v4" => &JOYAI_RE,
+            "qwen35" | "qwen4" => &[QWEN35_RE], "qwen2" => &[QWEN2_RE], "joyai-llm" | "hy_v4" => &JOYAI_RE,
             "flint" => &FLINT_RE,
             "glm4" | "glm5" | "chatglm-bpe" => &[GLM4_RE],
             "inkling2" | "gigachat4" => &[GPT4O_RE],
             "raon" => &[RAON_RE],
+            "minicpm5" => &MINICPM5_RE,
             _ => bail!("unsupported pre-tokenizer '{pre}'"),
         };
         let strs = |k: &str| -> anyhow::Result<Vec<String>> {
@@ -231,5 +238,64 @@ mod tests {
         assert_eq!(super::gpt2_byte('\u{100}'), Some(0));
         assert_eq!(super::gpt2_byte('\u{143}'), Some(173));  // the last of the 68 remapped bytes
         assert_eq!(super::gpt2_byte('\u{144}'), None);
+    }
+
+    #[test]
+    fn qwen4_pretokenizer_loads_and_matches_qwen35() {
+        fn write_tok_gguf(path: &std::path::Path, pre: &str) {
+            let mut b = Vec::new();
+            let push_str = |b: &mut Vec<u8>, s: &str| {
+                b.extend_from_slice(&(s.len() as u64).to_le_bytes());
+                b.extend_from_slice(s.as_bytes());
+            };
+            let push_kv_str = |b: &mut Vec<u8>, k: &str, v: &str| {
+                push_str(b, k);
+                b.extend_from_slice(&8u32.to_le_bytes()); // GGUF_TYPE_STRING
+                push_str(b, v);
+            };
+            b.extend_from_slice(b"GGUF");
+            b.extend_from_slice(&3u32.to_le_bytes()); // version
+            b.extend_from_slice(&0u64.to_le_bytes()); // n_tensors
+            b.extend_from_slice(&5u64.to_le_bytes()); // n_kv
+            push_kv_str(&mut b, "tokenizer.ggml.model", "gpt2");
+            push_kv_str(&mut b, "tokenizer.ggml.pre", pre);
+            // tokens array: ASCII simples + espaço ByteLevel ('Ġ') + '<|im_end|>'
+            let toks = ["h", "i", "\u{120}", "1", "2", "3", "4", "<|im_end|>"];
+            push_str(&mut b, "tokenizer.ggml.tokens");
+            b.extend_from_slice(&9u32.to_le_bytes()); // ARRAY
+            b.extend_from_slice(&8u32.to_le_bytes()); // STRING
+            b.extend_from_slice(&(toks.len() as u64).to_le_bytes());
+            for t in toks { push_str(&mut b, t); }
+            // merges vazio
+            push_str(&mut b, "tokenizer.ggml.merges");
+            b.extend_from_slice(&9u32.to_le_bytes());
+            b.extend_from_slice(&8u32.to_le_bytes());
+            b.extend_from_slice(&0u64.to_le_bytes());
+            // token_type array (3 = control para <|im_end|>, 1 = normal para o resto)
+            push_str(&mut b, "tokenizer.ggml.token_type");
+            b.extend_from_slice(&9u32.to_le_bytes());
+            b.extend_from_slice(&4u32.to_le_bytes()); // UINT32
+            b.extend_from_slice(&(toks.len() as u64).to_le_bytes());
+            for i in 0..toks.len() {
+                let ty: u32 = if i + 1 == toks.len() { 3 } else { 1 };
+                b.extend_from_slice(&ty.to_le_bytes());
+            }
+            while b.len() % 32 != 0 { b.push(0); }
+            std::fs::write(path, b).unwrap();
+        }
+        let dir = std::env::temp_dir().join(format!("strata_tok_q4_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let p35 = dir.join("qwen35.gguf");
+        let p4 = dir.join("qwen4.gguf");
+        write_tok_gguf(&p35, "qwen35");
+        write_tok_gguf(&p4, "qwen4");
+        let g35 = crate::gguf::Gguf::open(&p35).unwrap();
+        let g4 = crate::gguf::Gguf::open(&p4).unwrap();
+        let t35 = super::Tokenizer::from_gguf(&g35).unwrap();
+        let t4 = super::Tokenizer::from_gguf(&g4).unwrap();
+        let sample = "hi 1234<|im_end|>";
+        assert_eq!(t4.encode(sample).unwrap(), t35.encode(sample).unwrap());
+        assert_eq!(t4.eos_ids(), t35.eos_ids());
+        std::fs::remove_dir_all(&dir).ok();
     }
 }

@@ -1,0 +1,29 @@
+{
+  "binary": "target/release/rustingstrata",
+  "prompt": "prompt_needle_16k.txt",
+  "flags": [
+    "--kv",
+    "turbo4",
+    "--ctx",
+    "32768",
+    "--chunk",
+    "512",
+    "--mtp",
+    "1",
+    "--spec-type",
+    "none",
+    "--vram-margin",
+    "96",
+    "--threads",
+    "4",
+    "-n",
+    "128"
+  ],
+  "env": {
+    "STRATA_CUDA_MTP_SHORTLIST": "1",
+    "STRATA_DIRECT_ROWS": "0",
+    "STRATA_PREFILL_PROTECT": "1"
+  },
+  "samples": 1,
+  "expected": "0x7F3A_91C4_E82B_4409"
+}

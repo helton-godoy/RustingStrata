@@ -9,8 +9,8 @@ use crate::expert_cache::MATS;
 use crate::model::Model;
 use crate::weights::Prefetch;
 
-/// Experts staged per group when a layer routes to experts outside the cache. Staging holds three groups.
-const STAGE: usize = 16;
+/// Default experts staged per group when VRAM is plentiful; adapted downward on tight-VRAM GPUs.
+const STAGE_MAX: usize = 16;
 
 /// Float offsets into the scratch slab (each region holds `chunk` rows). Mixer and FFN regions alias, and so do the
 /// hyper-connection read and PLE temporaries (`xn` .. `pv`), which run outside both.
@@ -19,6 +19,7 @@ struct Lay { h: usize, a: usize, b: usize, c: usize, d: usize, e: usize, rl: usi
 
 pub(super) struct Scratch {
     pub chunk: usize,
+    stage: usize,
     lay: Lay,
     slab: Buf,
     /// `[chunk, 3 * n_embd]` hidden states captured before EAGLE3 `extract_layers`.
@@ -85,14 +86,24 @@ impl Scratch {
             total = at;
         }
         let n_tiles = 3 * (chunk * k / GEMM_BM + 2 * c.n_expert);
+        // Adapt staging group size on tight-VRAM GPUs so large experts (e.g. 3.2 MiB Q8_0) leave more ExpertCache slots.
+        let stage = std::env::var("STRATA_STAGE").ok().and_then(|v| v.parse::<usize>().ok()).filter(|&v| v > 0).unwrap_or_else(|| {
+            if !c.is_moe() || stage_bytes == 0 { return STAGE_MAX; }
+            let free = gpu.mem_info().map_or(usize::MAX, |(f, _)| f);
+            if 3 * STAGE_MAX * stage_bytes > free / 24 {
+                (free / 24 / (3 * stage_bytes)).clamp(4, STAGE_MAX)
+            } else {
+                STAGE_MAX
+            }
+        });
         Ok(Scratch {
-            chunk, lay: Lay { h, a, b, c: c2, d, e, rl, wts, ge, ye, shg, shy, sg, hr, xn, lo, hg, pk, pq, pg, pn, pv, inj, mix, mo, emb },
+            chunk, stage, lay: Lay { h, a, b, c: c2, d, e, rl, wts, ge, ye, shg, shy, sg, hr, xn, lo, hg, pk, pq, pg, pn, pv, inj, mix, mo, emb },
             slab: gpu.zeros::<f32>(total)?,
             feat: if c.eagle3.is_some() { Some(gpu.zeros::<f32>(3 * ne * chunk)?) } else { None },
             dflash_feat: c.dflash.as_ref().map(|dc| gpu.zeros::<f32>(dc.target_layer_ids.len() * ne * chunk)).transpose()?,
             dflash_mean: if c.dflash.is_some() && c.hc_n > 0 { Some(gpu.zeros::<f32>(ne * chunk)?) } else { None },
             ints: gpu.zeros::<i32>(3 * chunk * k)?, tiles: gpu.zeros::<u64>(2 * n_tiles)?,
-            staging: gpu.zeros::<u8>(if c.is_moe() { 3 * STAGE * stage_bytes } else { 0 })?,
+            staging: gpu.zeros::<u8>(if c.is_moe() { 3 * stage * stage_bytes } else { 0 })?,
         })
     }
 
@@ -403,7 +414,7 @@ impl GpuModel<'_> {
             Some(v) => v,
             None => {
                 let hcn = self.m.cfg.hc_n.max(1);
-                let pe = if self.ple_ring.is_some() { toks.iter().flat_map(|&tk| self.m.ple_embed(&mut self.ple_prev, tk)).collect() } else { vec![] };
+                let pe = if self.ple_ring.is_some() { self.m.ple_embed_batch(&mut self.ple_prev, toks) } else { vec![] };
                 owned = (toks.iter().flat_map(|&tk| self.m.embed(tk).repeat(hcn)).collect(), pe);
                 (&owned.0, &owned.1)
             }
@@ -578,31 +589,48 @@ impl GpuModel<'_> {
                     let perm = self.bufs.get("hperm").map_or(0, |b| b.addr());
                     g.gemm_dense(out, t, rot(at(l.d), c.ssm_d_inner, perm, t)?, c.ssm_d_inner, mx, ne, mact | bf)?;
                 }
-                Mixer::Attn { q, k, v, qn, kn, o, sink, .. } if let Some((_, splits)) = rows => {
+                Mixer::Attn { q, gate, k, v, qn, kn, o, sink, .. } if let Some((_, splits)) = rows => {
                     // As `batch_rows` on a dense model: each row reads and extends its own slot's KV.
                     let (kraw, kk, vv) = (at(l.c), at(l.c + n * kv), at(l.c + 2 * n * kv));
                     let qs = if c.q_gate { 2 * hd } else { hd };
+                    let q_sep = gate.is_some();
+                    let (qw, kw) = (qn.as_ref().map_or(0, |t| t.ptr), kn.as_ref().map_or(0, |t| t.ptr));
                     let bt = self.bt.as_ref().unwrap();
                     let kvt = bt.kvt.addr() + (8 * (il - self.first) * 2 * bt.rows) as u64;
-                    g.gemm_dense(q, t, hm, ne, at(l.a), nh * qs, BATCHED)?;
+                    if let Some(ag) = gate {
+                        g.gemm_dense(q, t, hm, ne, at(l.b), nh * hd, BATCHED)?;
+                        g.gemm_dense(ag, t, hm, ne, at(l.a), nh * hd, SAME_X | BATCHED)?;
+                    } else {
+                        g.gemm_dense(q, t, hm, ne, at(l.a), nh * qs, BATCHED)?;
+                    }
                     g.gemm_dense(k, t, hm, ne, kraw, kv, SAME_X | BATCHED)?;
                     g.gemm_dense(v, t, hm, ne, vv, kv, SAME_X | BATCHED)?;
                     let win = c.swa.get(il).copied().unwrap_or(false).then_some(c.n_swa).unwrap_or(0);
-                    g.rms_norm_rope_qk_rows(at(l.a), qs, qn.ptr, at(l.b), nh, kraw, kn.ptr, kk, nkv, hd, eps, c.n_rot, step, c.rope_base, vv, kvt, t)?;
-                    g.attn_rows(at(l.b), if c.q_gate { at(l.a) } else { 0 }, at(l.d), bt.attp.addr(), step, nh, nkv, hd, 1.0 / (hd as f32).sqrt(), t,
-                                sink.as_ref().map_or(0, |s| s.ptr), win, kvt, splits)?;
+                    let q_in = if q_sep { at(l.b) } else { at(l.a) };
+                    g.rms_norm_rope_qk_rows(q_in, qs, qw, at(l.b), nh, kraw, kw, kk, nkv, hd, eps, c.n_rot, step, c.rope_base, vv, kvt, t)?;
+                    g.attn_rows_gate(at(l.b), if c.q_gate || q_sep { at(l.a) } else { 0 }, q_sep, at(l.d), bt.attp.addr(), step, nh, nkv, hd, 1.0 / (hd as f32).sqrt(), t,
+                                     sink.as_ref().map_or(0, |s| s.ptr), win, kvt, splits)?;
                     g.gemm_dense(o, t, rot(at(l.d), nh * hd, 0, t)?, nh * hd, mx, ne, mact | BATCHED)?;
                 }
-                Mixer::Attn { q, k, v, qn, kn, o, kc, vc, qsa, sink } => {
+                Mixer::Attn { q, gate, k, v, qn, kn, o, kc, vc, qsa, sink } => {
                     let (kraw, kk, vv) = (at(l.c), at(l.c + n * kv), at(l.c + 2 * n * kv));
                     let qs = if c.q_gate { 2 * hd } else { hd };
+                    let q_sep = gate.is_some();
                     let use_rope = c.rope_layer.get(il).copied().unwrap_or(true);
-                    g.gemm_dense(q, t, hm, ne, at(l.a), nh * qs, 0)?;
-                    g.rms_norm(at(l.a), qs, qn.ptr, at(l.b), hd, hd, t * nh, eps)?;
+                    if let Some(ag) = gate {
+                        // Separate gate: write Q directly into l.b (skips copy when qn is absent) and gate into l.a.
+                        g.gemm_dense(q, t, hm, ne, at(l.b), nh * hd, 0)?;
+                        g.gemm_dense(ag, t, hm, ne, at(l.a), nh * hd, SAME_X)?;
+                        if let Some(qn) = qn { g.rms_norm(at(l.b), hd, qn.ptr, at(l.b), hd, hd, t * nh, eps)?; }
+                    } else {
+                        g.gemm_dense(q, t, hm, ne, at(l.a), nh * qs, 0)?;
+                        if let Some(qn) = qn { g.rms_norm(at(l.a), qs, qn.ptr, at(l.b), hd, hd, t * nh, eps)?; }
+                        else { g.dtod(&pf.slab, 4 * l.a, &pf.slab, 4 * l.b, 4 * t * nh * hd)?; }
+                    }
                     if use_rope { self.rope_chunk(at(l.b), hd, t, nh, rope)?; }
-                    g.gemm_dense(k, t, hm, ne, kraw, kv, SAME_X)?;
+                    g.gemm_dense(k, t, hm, ne, if kn.is_some() { kraw } else { kk }, kv, SAME_X)?;
                     g.gemm_dense(v, t, hm, ne, vv, kv, SAME_X)?;
-                    g.rms_norm(kraw, hd, kn.ptr, kk, hd, hd, t * nkv, eps)?;
+                    if let Some(kn) = kn { g.rms_norm(kraw, hd, kn.ptr, kk, hd, hd, t * nkv, eps)?; }
                     if use_rope { self.rope_chunk(kk, hd, t, nkv, rope)?; }
                     g.kv_store(kk, vv, kc[self.cur].addr(), vc[self.cur].addr(), kv, t, step, hd)?;
                     // QSA: region c (free after kv_store) holds the raw indexer keys, raw queries and normed queries.
@@ -637,8 +665,8 @@ impl GpuModel<'_> {
                         }
                         _ => (kc[self.cur].addr(), vc[self.cur].addr()),
                     };
-                    g.attn_prefill_m(at(l.b), kca, vca, if c.q_gate { at(l.a) } else { 0 }, at(l.d), step, t, nh, nkv, hd, 1.0 / (hd as f32).sqrt(), qm, mw, sink_addr, win)?;
-                    probe(&mut tr, "q", &pf.slab, at(l.a), nh * qs, t)?;
+                    g.attn_prefill_m_gate(at(l.b), kca, vca, if c.q_gate || q_sep { at(l.a) } else { 0 }, q_sep, at(l.d), step, t, nh, nkv, hd, 1.0 / (hd as f32).sqrt(), qm, mw, sink_addr, win)?;
+                    probe(&mut tr, "q", &pf.slab, if q_sep { at(l.b) } else { at(l.a) }, nh * qs, t)?;
                     probe(&mut tr, "k", &pf.slab, kk, kv, t)?;
                     probe(&mut tr, "v", &pf.slab, vv, kv, t)?;
                     probe(&mut tr, "attn", &pf.slab, at(l.d), nh * hd, t)?;
@@ -688,7 +716,7 @@ impl GpuModel<'_> {
                         g.gemm_dense(down, t, at(l.ge), c.n_ff, x, ne, 2 | bf)?;
                     }
                 }
-                Ffn::Moe { router, shared } => {
+                Ffn::Moe { router, bias, shared } => {
                     let k = c.n_expert_used;
                     let ids_d = pf.ints.addr();
                     // The 1-row shared gate_inp GEMM runs beside the router GEMM (both float: one launch each).
@@ -697,7 +725,7 @@ impl GpuModel<'_> {
                         if let Some(s) = shared { if let Some(gi) = &s.gate_inp { g.gemm_dense(gi, t, h, ne, at(l.sg), 1, SAME_X)?; } }
                         Ok(())
                     })?;
-                    g.router_topk(at(l.rl), c.n_expert, k, c.expert_weights_scale, ids_d, at(l.wts), t, c.router_sigmoid)?;
+                    g.router_topk_bias(at(l.rl), bias.as_ref().map_or(0, |b| b.ptr), c.n_expert, k, c.expert_weights_scale, ids_d, at(l.wts), t, c.router_sigmoid)?;
                     let (sh, sg) = match shared {
                         Some(s) => {
                             g.gemm_dense(&s.gate, t, h, ne, at(l.shg), c.n_ff_shexp, SAME_X | bf)?;
@@ -734,19 +762,35 @@ impl GpuModel<'_> {
                     let (pool, stride) = cache.base(lx);
                     let used = |e: &usize| off[e + 1] > off[*e];
                     let mut missed: Vec<usize> = (0..c.n_expert).filter(used).filter(|&e| cache.slot(il, e) < 0).collect();
-                    // A batch step: the CPU runs a share of the missed experts (each read once for all rows, in RAM)
-                    // beside the resident GEMMs, and the rest are staged over PCIe as in a prompt. The share follows
-                    // whichever side finishes first (`cpu_frac`); STRATA_CPU_FRAC fixes it. Qwen3.6-35B-A3B UD-Q2_K_XL,
-                    // RTX 3060, 28 clients with --fixed-experts: all on the CPU 96-100 tok/s, the balanced share 167-168.
-                    let cpu = if rows.is_some() && c.hadamard.is_none() && !missed.is_empty() {
-                        let hv = g.get::<f32>(&pf.slab, l.h, t * ne)?;
-                        let frac: f64 = std::env::var("STRATA_CPU_FRAC").ok().and_then(|v| v.parse().ok()).unwrap_or(self.cpu_frac);
-                        let keep = missed.len() - (missed.len() as f64 * frac).round() as usize;
-                        Some((missed.split_off(keep), hv.chunks_exact(ne).map(<[f32]>::to_vec).collect::<Vec<_>>()))
+                    let stage = pf.stage;
+                    // Hybrid CPU+GPU MoE split: both batch-decode (`rows.is_some()`) and single-user prefill run a
+                    // share of the missed experts on the CPU (direct RAM bandwidth, avoiding PCIe transfer) while the
+                    // GPU runs resident experts and the remaining misses. Send lightest-token experts to the CPU and
+                    // heaviest-token experts to the GPU where GEMM compute amortizes PCIe staging; then re-sort both
+                    // halves by ascending expert id so contiguous `chunk_by` copies and `[lo..hi]` spans stay valid.
+                    let is_rows = rows.is_some();
+                    let env_frac = if is_rows {
+                        std::env::var("STRATA_CPU_FRAC").ok()
+                    } else {
+                        std::env::var("STRATA_PREFILL_CPU_FRAC").ok().or_else(|| std::env::var("STRATA_CPU_FRAC").ok())
+                    };
+                    let base_frac = if is_rows { self.cpu_frac } else { self.pf_cpu_frac };
+                    let frac: f64 = env_frac.and_then(|v| v.parse().ok()).unwrap_or(base_frac).clamp(0.0, 1.0);
+                    let cpu = if c.hadamard.is_none() && !missed.is_empty() && (is_rows || (frac > 0.0 && t >= 4)) {
+                        let n_cpu = (missed.len() as f64 * frac).round() as usize;
+                        if n_cpu > 0 {
+                            let hv = g.get::<f32>(&pf.slab, l.h, t * ne)?;
+                            missed.sort_unstable_by(|&a, &b| (off[b + 1] - off[b]).cmp(&(off[a + 1] - off[a])).then(a.cmp(&b)));
+                            let keep = missed.len() - n_cpu;
+                            let mut cm = missed.split_off(keep);
+                            missed.sort_unstable();
+                            cm.sort_unstable();
+                            Some((cm, hv.chunks_exact(ne).map(<[f32]>::to_vec).collect::<Vec<_>>()))
+                        } else { None }
                     } else { None };
-                    if let Some(pre) = &pre {
+                    if let Some(pre) = &pre && !crate::weights::preloaded() {
                         let w: Vec<_> = MATS.iter().map(|name| self.m.w.layer(il, name)).collect::<anyhow::Result<_>>()?;
-                        let mut rs: Vec<(usize, usize)> = missed.chunks(STAGE).flat_map(|grp| w.iter().zip(&lx.mats).flat_map(move |(w, mat)| grp.chunk_by(|a, b| *b == a + 1)
+                        let mut rs: Vec<(usize, usize)> = missed.chunks(stage).flat_map(|grp| w.iter().zip(&lx.mats).flat_map(move |(w, mat)| grp.chunk_by(|a, b| *b == a + 1)
                             .map(move |run| (w.data.as_ptr() as usize + run[0] * mat.bytes, run.len() * mat.bytes)))).collect();
                         // Overlap NVMe read-ahead for the next MoE layer's hottest cold experts behind this layer's GEMMs.
                         if let Some(next_il) = (il + 1..c.n_layer).find(|&j| cache.layer(j).is_some()) {
@@ -754,13 +798,13 @@ impl GpuModel<'_> {
                         }
                         pre.send(rs);
                     }
-                    // Staged groups of at most STAGE missed experts, group j in staging third j % 3. Staging holds
+                    // Staged groups of at most `stage` missed experts, group j in staging third j % 3. Staging holds
                     // each matrix in its own section (all gates, then ups, then downs), so experts with consecutive
                     // ids are contiguous there as in the weights and copy in one call.
                     let sp = pf.staging.addr();
                     let half = |j: usize| j % 3 * pf.staging.len() / 3;
-                    let staged: Vec<Vec<(usize, [u64; 3])>> = missed.chunks(STAGE).enumerate()
-                        .map(|(j, grp)| grp.iter().enumerate().map(|(i, &e)| (e, lx.mats.each_ref().map(|m| sp + (half(j) + STAGE * m.off + i * m.bytes) as u64))).collect())
+                    let staged: Vec<Vec<(usize, [u64; 3])>> = missed.chunks(stage).enumerate()
+                        .map(|(j, grp)| grp.iter().enumerate().map(|(i, &e)| (e, lx.mats.each_ref().map(|m| sp + (half(j) + stage * m.off + i * m.bytes) as u64))).collect())
                         .collect();
                     // The resident experts split into one chunk per staged group, of about equal positions, so the
                     // copies run beside them too: step s runs group s - 2 and chunk s beside the copy of group s
@@ -829,7 +873,7 @@ impl GpuModel<'_> {
                             for run in grp.chunk_by(|a, b| b.0 == a.0 + 1) {
                                 let e = run[0].0;
                                 let slice = &w.data[e * mat.bytes..(e + run.len()) * mat.bytes];
-                                g.htod(slice, &pf.staging, half(j) + STAGE * mat.off + i * mat.bytes)?;
+                                g.htod(slice, &pf.staging, half(j) + stage * mat.off + i * mat.bytes)?;
                                 // Release cold streamed prefill experts from OS page cache when the model exceeds RAM.
                                 crate::weights::cold(slice);
                                 i += run.len();
@@ -881,7 +925,11 @@ impl GpuModel<'_> {
                     // Balance the CPU against the host's staging loop plus the GPU's wait: move a little of the share
                     // toward the side that finished first.
                     if let Some((tc, tl)) = bal {
-                        self.cpu_frac = (self.cpu_frac + if tc > tl + tj { -0.02 } else { 0.02 }).clamp(0.0, 1.0);
+                        if is_rows {
+                            self.cpu_frac = (self.cpu_frac + if tc > tl + tj { -0.02 } else { 0.02 }).clamp(0.0, 1.0);
+                        } else {
+                            self.pf_cpu_frac = (self.pf_cpu_frac + if tc > tl + tj { -0.05 } else { 0.05 }).clamp(0.05, 0.85);
+                        }
                     }
                     // The shared down runs last, so the routed gate and up above reuse the int8 h of the shared up.
                     if let Some(s) = shared { g.gemm_dense(&s.down, t, at(l.shg), c.n_ff_shexp, at(l.shy), ne, bf)?; }
@@ -1065,19 +1113,26 @@ impl GpuModel<'_> {
             anyhow::ensure!(t * splits <= bt.cap * crate::backend::ATT_SPLITS, "step_batch: {t} rows at {splits} splits");
             let (kraw, kk, vv) = (at(l.c), at(l.c + n * kv), at(l.c + 2 * n * kv));
             for (i, ly) in self.layers.iter().enumerate() {
-                let (Mixer::Attn { q, k, v, qn, kn, o, sink, .. }, Ffn::Dense { gate, up, down }) = (&ly.mixer, &ly.ffn) else { unreachable!() };
+                let (Mixer::Attn { q, gate, k, v, qn, kn, o, sink, .. }, Ffn::Dense { gate: fg, up, down }) = (&ly.mixer, &ly.ffn) else { unreachable!() };
                 let kvt = bt.kvt.addr() + (8 * i * 2 * bt.rows) as u64;
+                let q_sep = gate.is_some();
+                let (qw, kw) = (qn.as_ref().map_or(0, |t| t.ptr), kn.as_ref().map_or(0, |t| t.ptr));
                 g.rms_norm(x, ne, ly.attn_norm.as_ref().unwrap().ptr, h, ne, ne, t, eps)?;
-                g.gemm_dense(q, t, h, ne, at(l.a), nh * qs, BATCHED)?;
+                if let Some(ag) = gate {
+                    g.gemm_dense(q, t, h, ne, at(l.b), nh * hd, BATCHED)?;
+                    g.gemm_dense(ag, t, h, ne, at(l.a), nh * hd, SAME_X | BATCHED)?;
+                } else {
+                    g.gemm_dense(q, t, h, ne, at(l.a), nh * qs, BATCHED)?;
+                }
                 g.gemm_dense(k, t, h, ne, kraw, kv, SAME_X | BATCHED)?;
                 g.gemm_dense(v, t, h, ne, vv, kv, SAME_X | BATCHED)?;
                 let win = c.swa.get(self.first + i).copied().unwrap_or(false).then_some(c.n_swa).unwrap_or(0);
-                g.rms_norm_rope_qk_rows(at(l.a), qs, qn.ptr, at(l.b), nh, kraw, kn.ptr, kk, nkv, hd, eps, c.n_rot, step, c.rope_base, vv, kvt, t)?;
-                g.attn_rows(at(l.b), if c.q_gate { at(l.a) } else { 0 }, at(l.d), bt.attp.addr(), step, nh, nkv, hd, 1.0 / (hd as f32).sqrt(), t,
-                            sink.as_ref().map_or(0, |s| s.ptr), win, kvt, splits)?;
+                g.rms_norm_rope_qk_rows(if q_sep { at(l.b) } else { at(l.a) }, qs, qw, at(l.b), nh, kraw, kw, kk, nkv, hd, eps, c.n_rot, step, c.rope_base, vv, kvt, t)?;
+                g.attn_rows_gate(at(l.b), if c.q_gate || q_sep { at(l.a) } else { 0 }, q_sep, at(l.d), bt.attp.addr(), step, nh, nkv, hd, 1.0 / (hd as f32).sqrt(), t,
+                                 sink.as_ref().map_or(0, |s| s.ptr), win, kvt, splits)?;
                 g.gemm_dense(o, t, at(l.d), nh * hd, x, ne, 2 | BATCHED)?;
                 g.rms_norm(x, ne, ly.post_norm.as_ref().unwrap().ptr, h, ne, ne, t, eps)?;
-                g.gemm_dense(gate, t, h, ne, at(l.ge), c.n_ff, BATCHED)?;
+                g.gemm_dense(fg, t, h, ne, at(l.ge), c.n_ff, BATCHED)?;
                 g.gemm_dense(up, t, h, ne, at(l.ge), c.n_ff, 1 | SAME_X | BATCHED)?;
                 g.gemm_dense(down, t, at(l.ge), c.n_ff, x, ne, 2 | BATCHED)?;
                 g.kick()?;

@@ -49,12 +49,118 @@ impl Model<'_> {
     pub fn ram_estimate(&self) -> usize {
         let lora: usize = self.loras.iter().flat_map(|l| l.entries.values()).map(|e| (e.a.len() * e.in_dim + e.b.len() * e.out_dim) * 4).sum();
         let dm = self.draft_model.as_ref().map_or(0, |d| d.ram_estimate());
-        self.w.built.values().map(|t| t.data.len()).sum::<usize>() + lora + dm
+        let ple_cache = self.ple.as_ref().and_then(|p| p.cache.as_ref()).map_or(0, PleCache::bytes);
+        self.w.built.values().map(|t| t.data.len()).sum::<usize>() + lora + dm + ple_cache
+    }
+
+    /// Estatisticas cumulativas do acesso PLE (hits de cache, misses lidos do disco, tempo total em ns).
+    pub fn ple_stats(&self) -> Option<(u64, u64, u64)> {
+        let p = self.ple.as_ref()?;
+        Some((
+            p.hits.load(std::sync::atomic::Ordering::Relaxed),
+            p.misses.load(std::sync::atomic::Ordering::Relaxed),
+            p.time_ns.load(std::sync::atomic::Ordering::Relaxed),
+        ))
+    }
+}
+
+const PLE_CACHE_SHARDS: usize = 16;
+
+struct PleCacheShard {
+    tags: Vec<u64>,
+    data: Vec<u8>,
+}
+
+/// Cache 2-way set-associative em RAM para linhas brutas da tabela PLE (`per_layer_token_embd.weight`).
+/// Armazenamento plano sem alocacao por insercao, particionado em 16 shards para baixa contencao em paralelo.
+struct PleCache {
+    shards: [std::sync::Mutex<PleCacheShard>; PLE_CACHE_SHARDS],
+    sets_mask: usize,
+    row_bytes: usize,
+}
+
+impl PleCache {
+    fn new(budget_bytes: usize, row_bytes: usize) -> Option<PleCache> {
+        if budget_bytes == 0 || row_bytes == 0 { return None; }
+        let set_bytes = 2 * (row_bytes + 8);
+        let raw_sets = budget_bytes / (PLE_CACHE_SHARDS * set_bytes);
+        if raw_sets == 0 { return None; }
+        let sets = 1usize << (usize::BITS - 1 - raw_sets.leading_zeros());
+        let shards = std::array::from_fn(|_| std::sync::Mutex::new(PleCacheShard {
+            tags: vec![u64::MAX; sets * 2],
+            data: vec![0u8; sets * 2 * row_bytes],
+        }));
+        Some(PleCache { shards, sets_mask: sets - 1, row_bytes })
+    }
+
+    #[inline]
+    fn hash(row: u64) -> usize {
+        let mut x = row.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        (x ^ (x >> 31)) as usize
+    }
+
+    fn capacity(&self) -> usize { PLE_CACHE_SHARDS * (self.sets_mask + 1) * 2 }
+
+    fn bytes(&self) -> usize { self.capacity() * (self.row_bytes + 8) }
+
+    fn get(&self, row: u64, dst: &mut [u8]) -> bool {
+        let h = Self::hash(row);
+        let shard = &self.shards[h & (PLE_CACHE_SHARDS - 1)];
+        let s0 = ((h >> 4) & self.sets_mask) * 2;
+        let s1 = s0 + 1;
+        let rb = self.row_bytes;
+        let mut g = shard.lock().unwrap();
+        if g.tags[s0] == row {
+            dst.copy_from_slice(&g.data[s0 * rb..(s0 + 1) * rb]);
+            return true;
+        }
+        if g.tags[s1] == row {
+            g.tags.swap(s0, s1);
+            let (left, right) = g.data.split_at_mut(s1 * rb);
+            left[s0 * rb..(s0 + 1) * rb].swap_with_slice(&mut right[..rb]);
+            dst.copy_from_slice(&g.data[s0 * rb..(s0 + 1) * rb]);
+            return true;
+        }
+        false
+    }
+
+    fn put(&self, row: u64, src: &[u8]) {
+        let h = Self::hash(row);
+        let shard = &self.shards[h & (PLE_CACHE_SHARDS - 1)];
+        let s0 = ((h >> 4) & self.sets_mask) * 2;
+        let s1 = s0 + 1;
+        let rb = self.row_bytes;
+        let mut g = shard.lock().unwrap();
+        if g.tags[s0] == row { return; }
+        if g.tags[s1] == row {
+            g.tags.swap(s0, s1);
+            let (left, right) = g.data.split_at_mut(s1 * rb);
+            left[s0 * rb..(s0 + 1) * rb].swap_with_slice(&mut right[..rb]);
+            return;
+        }
+        // Promove slot 0 antigo para slot 1 (LRU) e grava a nova linha no slot 0 (MRU).
+        g.tags[s1] = g.tags[s0];
+        g.data.copy_within(s0 * rb..(s0 + 1) * rb, s1 * rb);
+        g.tags[s0] = row;
+        g.data[s0 * rb..(s0 + 1) * rb].copy_from_slice(src);
     }
 }
 
 /// qwen4exp per-layer embedding (PLE): n-gram hash constants from the GGUF.
-struct Ple { mult: Vec<u64>, off: Vec<u64>, vocab: Vec<u64>, eos: i64, heads_per_ngram: usize, direct: Option<crate::weights::DirectRows> }
+struct Ple {
+    mult: Vec<u64>,
+    off: Vec<u64>,
+    vocab: Vec<u64>,
+    eos: i64,
+    heads_per_ngram: usize,
+    direct: Option<crate::weights::DirectRows>,
+    cache: Option<PleCache>,
+    hits: std::sync::atomic::AtomicU64,
+    misses: std::sync::atomic::AtomicU64,
+    time_ns: std::sync::atomic::AtomicU64,
+}
 
 // PLE geometry, checked against the GGUF at load: n-grams up to 3 tokens, `heads_per_ngram` hash heads per n-gram order,
 // a 4-tap causal conv dilated by the n-gram size, so it reads rows t-9, t-6, t-3, t.
@@ -200,9 +306,10 @@ impl<'a> Model<'a> {
             }
             LayerState::Attn { k, v, .. } => {
                 let qg = self.mm(&self.t(il, "attn_q.weight"), &hr, &qr);
+                let ag = if c.attn_gate_sep { Some(self.mm(&self.t(il, "attn_gate.weight"), &hr, &qr)) } else { None };
                 let kraw = self.mm(&self.t(il, "attn_k.weight"), &hr, &qr);
                 let vv = self.mm(&self.t(il, "attn_v.weight"), &hr, &qr);
-                let out: Vec<_> = (0..xs.len()).map(|t| self.attn_mix(il, &qg[t], &kraw[t], &vv[t], k, v, &self.cells(il, pos + t), pos + t, rope[t])).collect();
+                let out: Vec<_> = (0..xs.len()).map(|t| self.attn_mix(il, &qg[t], ag.as_ref().map(|g| g[t].as_slice()), &kraw[t], &vv[t], k, v, &self.cells(il, pos + t), pos + t, rope[t])).collect();
                 self.mm(&self.t(il, "attn_output.weight"), &rot(&out), &OnceCell::new())
             }
         };
@@ -415,7 +522,25 @@ impl<'a> Model<'a> {
                 let (f, at) = g.file_of(i);
                 crate::weights::DirectRows::open(f, at, t.row_bytes())
             });
-            let ple = Ple { mult: arr("layer_multipliers")?, off: arr("head_offsets")?, vocab: arr("head_vocab_sizes")?, eos: int("eos_token_id")? as i64, heads_per_ngram, direct };
+            let cache_mb = std::env::var("STRATA_PLE_CACHE_MB").ok()
+                .and_then(|v| v.parse::<usize>().ok())
+                .unwrap_or(if direct.is_some() { 256 } else { 0 });
+            let cache = PleCache::new(cache_mb << 20, t.row_bytes());
+            if let Some(ref c) = cache {
+                crate::say!("n-gram cache: {} MB ({} cached rows, STRATA_PLE_CACHE_MB=0 disables)", c.bytes() >> 20, c.capacity());
+            }
+            let ple = Ple {
+                mult: arr("layer_multipliers")?,
+                off: arr("head_offsets")?,
+                vocab: arr("head_vocab_sizes")?,
+                eos: int("eos_token_id")? as i64,
+                heads_per_ngram,
+                direct,
+                cache,
+                hits: std::sync::atomic::AtomicU64::new(0),
+                misses: std::sync::atomic::AtomicU64::new(0),
+                time_ns: std::sync::atomic::AtomicU64::new(0),
+            };
             let heads = (PLE_NGRAM - 1) * heads_per_ngram;
             anyhow::ensure!(ple.mult.len() == PLE_NGRAM && ple.off.len() == heads && ple.vocab.len() == heads
                 && ple.vocab.iter().all(|&v| v > 0) && heads * cfg.n_embd_ple == cfg.n_embd, "bad PLE metadata");
@@ -730,23 +855,159 @@ impl<'a> Model<'a> {
         rows
     }
 
+    /// Avanca o historico de tokens do PLE (`prev`) sem realizar nenhuma leitura da tabela (usado no rollback).
+    pub fn ple_advance(&self, prev: &mut [i64; 2], token: u32) {
+        if self.ple.is_some() {
+            *prev = [token as i64, prev[0]];
+        }
+    }
+
     /// The PLE input of `token`: its 16 table rows, head after head (empty for models without PLE).
     pub fn ple_embed(&self, prev: &mut [i64; 2], token: u32) -> Vec<f32> {
         let rows = self.ple_rows(prev, token);
         if rows.is_empty() { return Vec::new() }
         let (table, d) = (self.w.get("per_layer_token_embd.weight").unwrap(), self.cfg.n_embd_ple);
+        let p = self.ple.as_ref().unwrap();
         let mut emb = vec![0f32; self.cfg.n_embd];
-        let direct = self.ple.as_ref().and_then(|p| p.direct.as_ref());
-        // ponytail: no row cache; each token reads its 16 rows from the drive. Cache hot rows if a drive is too slow.
-        let mut buf = Vec::new();
-        for (r, e) in rows.into_iter().zip(emb.chunks_exact_mut(d)) {
-            match direct.map(|f| f.read(r as usize, &mut buf)) {
-                Some(Ok(b)) => table.row_of(b, e),
-                Some(Err(err)) => { crate::say!("PLE row {r}: {err}; read through the map"); table.row(r as usize, e) }
-                None => table.row(r as usize, e),
+        let Some(direct) = p.direct.as_ref() else {
+            for (r, e) in rows.into_iter().zip(emb.chunks_exact_mut(d)) {
+                table.row(r as usize, e);
+            }
+            return emb;
+        };
+        let t0 = std::time::Instant::now();
+        let rb = table.row_bytes();
+        let n_heads = rows.len();
+        let mut raw = vec![0u8; n_heads * rb];
+        let mut misses: Vec<(usize, u64)> = Vec::with_capacity(n_heads);
+        let mut hits = 0u64;
+        if let Some(cache) = p.cache.as_ref() {
+            for (i, &r) in rows.iter().enumerate() {
+                if cache.get(r, &mut raw[i * rb..(i + 1) * rb]) {
+                    hits += 1;
+                } else {
+                    misses.push((i, r));
+                }
+            }
+        } else {
+            for (i, &r) in rows.iter().enumerate() { misses.push((i, r)); }
+        }
+        let n_miss = misses.len() as u64;
+        if misses.len() == 1 {
+            let (i, r) = misses[0];
+            let mut buf = Vec::new();
+            match direct.read(r as usize, &mut buf) {
+                Ok(b) => {
+                    raw[i * rb..(i + 1) * rb].copy_from_slice(b);
+                    if let Some(cache) = p.cache.as_ref() { cache.put(r, b); }
+                }
+                Err(err) => {
+                    crate::say!("PLE row {r}: {err}; read through the map");
+                    raw[i * rb..(i + 1) * rb].copy_from_slice(&table.data[r as usize * rb..(r as usize + 1) * rb]);
+                }
+            }
+        } else if misses.len() > 1 {
+            // Leitura paralela via O_DIRECT para saturar a fila de comandos do NVMe em vez de 16 leituras seriais.
+            let mut miss_data = vec![0u8; misses.len() * rb];
+            miss_data.par_chunks_exact_mut(rb).zip(misses.par_iter()).for_each_init(Vec::new, |buf, (dst, &(_, r))| {
+                match direct.read(r as usize, buf) {
+                    Ok(b) => dst.copy_from_slice(b),
+                    Err(err) => {
+                        crate::say!("PLE row {r}: {err}; read through the map");
+                        dst.copy_from_slice(&table.data[r as usize * rb..(r as usize + 1) * rb]);
+                    }
+                }
+            });
+            for ((i, r), src) in misses.iter().zip(miss_data.chunks_exact(rb)) {
+                raw[i * rb..(i + 1) * rb].copy_from_slice(src);
+                if let Some(cache) = p.cache.as_ref() { cache.put(*r, src); }
             }
         }
+        for (src, e) in raw.chunks_exact(rb).zip(emb.chunks_exact_mut(d)) {
+            table.row_of(src, e);
+        }
+        p.hits.fetch_add(hits, std::sync::atomic::Ordering::Relaxed);
+        p.misses.fetch_add(n_miss, std::sync::atomic::Ordering::Relaxed);
+        p.time_ns.fetch_add(t0.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
         emb
+    }
+
+    /// Versao em lote de `ple_embed` para chunks de prefill e batches de verify:
+    /// deduplica e ordena as linhas ausentes do cache LRU antes de ler do NVMe em paralelo.
+    pub fn ple_embed_batch(&self, prev: &mut [i64; 2], tokens: &[u32]) -> Vec<f32> {
+        if tokens.is_empty() || self.ple.is_none() { return Vec::new(); }
+        if tokens.len() == 1 { return self.ple_embed(prev, tokens[0]); }
+        let p = self.ple.as_ref().unwrap();
+        let (table, d, ne) = (self.w.get("per_layer_token_embd.weight").unwrap(), self.cfg.n_embd_ple, self.cfg.n_embd);
+        let n_heads = p.vocab.len();
+        let mut all_rows = Vec::with_capacity(tokens.len() * n_heads);
+        for &tok in tokens {
+            all_rows.extend_from_slice(&self.ple_rows(prev, tok));
+        }
+        let mut out = vec![0f32; tokens.len() * ne];
+        let Some(direct) = p.direct.as_ref() else {
+            out.par_chunks_exact_mut(ne).zip(all_rows.par_chunks_exact(n_heads)).for_each(|(emb, rs)| {
+                for (&r, e) in rs.iter().zip(emb.chunks_exact_mut(d)) { table.row(r as usize, e); }
+            });
+            return out;
+        };
+        let t0 = std::time::Instant::now();
+        let rb = table.row_bytes();
+        let total = all_rows.len();
+        let mut raw_hits = vec![0u8; total * rb];
+        let mut is_hit = vec![false; total];
+        let mut unique_misses: Vec<u64> = Vec::new();
+        let mut hits = 0u64;
+        if let Some(cache) = p.cache.as_ref() {
+            for (idx, &r) in all_rows.iter().enumerate() {
+                if cache.get(r, &mut raw_hits[idx * rb..(idx + 1) * rb]) {
+                    is_hit[idx] = true;
+                    hits += 1;
+                } else {
+                    unique_misses.push(r);
+                }
+            }
+        } else {
+            unique_misses.extend_from_slice(&all_rows);
+        }
+        // Ordenar e deduplicar maximiza localidade de bloco e reduz IOPS no NVMe.
+        unique_misses.sort_unstable();
+        unique_misses.dedup();
+        let n_miss = unique_misses.len() as u64;
+        let mut miss_bytes = vec![0u8; unique_misses.len() * rb];
+        if !unique_misses.is_empty() {
+            miss_bytes.par_chunks_exact_mut(rb).zip(unique_misses.par_iter()).for_each_init(Vec::new, |buf, (dst, &r)| {
+                match direct.read(r as usize, buf) {
+                    Ok(b) => dst.copy_from_slice(b),
+                    Err(err) => {
+                        crate::say!("PLE row {r}: {err}; read through the map");
+                        dst.copy_from_slice(&table.data[r as usize * rb..(r as usize + 1) * rb]);
+                    }
+                }
+            });
+            if let Some(cache) = p.cache.as_ref() {
+                for (&r, src) in unique_misses.iter().zip(miss_bytes.chunks_exact(rb)) {
+                    cache.put(r, src);
+                }
+            }
+        }
+        out.par_chunks_exact_mut(ne).enumerate().for_each(|(ti, emb)| {
+            let base = ti * n_heads;
+            for (hi, e) in emb.chunks_exact_mut(d).enumerate() {
+                let idx = base + hi;
+                let src = if is_hit[idx] {
+                    &raw_hits[idx * rb..(idx + 1) * rb]
+                } else {
+                    let pos = unique_misses.binary_search(&all_rows[idx]).unwrap();
+                    &miss_bytes[pos * rb..(pos + 1) * rb]
+                };
+                table.row_of(src, e);
+            }
+        });
+        p.hits.fetch_add(hits, std::sync::atomic::Ordering::Relaxed);
+        p.misses.fetch_add(n_miss, std::sync::atomic::Ordering::Relaxed);
+        p.time_ns.fetch_add(t0.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+        out
     }
 
     /// The PLE block (`build_ple`) on the stack `r`: a per-stream gate from key·query scales the value, and the
@@ -985,9 +1246,10 @@ impl<'a> Model<'a> {
         let cells = self.qsa(il, h, ik, pos, rope_pos).unwrap_or_else(|| self.cells(il, pos));
         let h = &*self.dense_rot(h);
         let qg = self.mv(&self.t(il, "attn_q.weight"), h);
+        let ag = if self.cfg.attn_gate_sep { Some(self.mv(&self.t(il, "attn_gate.weight"), h)) } else { None };
         let kraw = self.mv(&self.t(il, "attn_k.weight"), h);
         let v = self.mv(&self.t(il, "attn_v.weight"), h);
-        let out = self.attn_mix(il, &qg, &kraw, &v, kc, vc, &cells, pos, rope_pos);
+        let out = self.attn_mix(il, &qg, ag.as_deref(), &kraw, &v, kc, vc, &cells, pos, rope_pos);
         self.mv(&self.t(il, "attn_output.weight"), &self.dense_rot(&out))
     }
 
@@ -999,23 +1261,26 @@ impl<'a> Model<'a> {
 
     /// The token's part of `attention` between its projections and `attn_output`: q/k norms and RoPE, the cache
     /// append, attention over `cells` and the output gate. Returns the input of `attn_output` before `dense_rot`.
-    fn attn_mix(&self, il: usize, qg: &[f32], kraw: &[f32], v: &[f32], kc: &mut Vec<f32>, vc: &mut Vec<f32>, cells: &[usize], pos: usize, rope_pos: [i32; 4]) -> Vec<f32> {
+    fn attn_mix(&self, il: usize, qg: &[f32], ag: Option<&[f32]>, kraw: &[f32], v: &[f32], kc: &mut Vec<f32>, vc: &mut Vec<f32>, cells: &[usize], pos: usize, rope_pos: [i32; 4]) -> Vec<f32> {
         let c = &self.cfg;
         let use_rope = c.rope_layer.get(il).copied().unwrap_or(true);
         let sinks = if c.attn_sinks { self.f(il, "attn_sinks.weight") } else { Default::default() };
         let (hd, nh, nkv) = (c.head_dim, c.n_head, c.n_head_kv);
         let qs = if c.q_gate { 2 * hd } else { hd };  // per-head row of attn_q: query, then the gate if any
-        let (qn, kn) = (self.f(il, "attn_q_norm.weight"), self.f(il, "attn_k_norm.weight"));
+        let qn = self.w.layer(il, "attn_q_norm.weight").ok().map(|t| t.to_f32());
+        let kn = self.w.layer(il, "attn_k_norm.weight").ok().map(|t| t.to_f32());
         let mut q = vec![0f32; nh * hd];
         for i in 0..nh {
             let qh = &mut q[i * hd..(i + 1) * hd];
-            ops::rms_norm(&qg[i * qs..i * qs + hd], &qn, c.eps, qh);
+            if let Some(w) = &qn { ops::rms_norm(&qg[i * qs..i * qs + hd], w, c.eps, qh); }
+            else { qh.copy_from_slice(&qg[i * qs..i * qs + hd]); }
             if use_rope { self.rope(qh, pos, rope_pos); }
         }
         let mut k = vec![0f32; nkv * hd];
         for i in 0..nkv {
             let kh = &mut k[i * hd..(i + 1) * hd];
-            ops::rms_norm(&kraw[i * hd..(i + 1) * hd], &kn, c.eps, kh);
+            if let Some(w) = &kn { ops::rms_norm(&kraw[i * hd..(i + 1) * hd], w, c.eps, kh); }
+            else { kh.copy_from_slice(&kraw[i * hd..(i + 1) * hd]); }
             if use_rope { self.rope(kh, pos, rope_pos); }
         }
         kc.extend_from_slice(&k);
@@ -1038,6 +1303,9 @@ impl<'a> Model<'a> {
             }
             if c.q_gate {
                 let gate = &qg[i * qs + hd..(i + 1) * qs];
+                for (o, gg) in oh.iter_mut().zip(gate) { *o *= ops::sigmoid(*gg); }
+            } else if let Some(ag) = ag {
+                let gate = &ag[i * hd..(i + 1) * hd];
                 for (o, gg) in oh.iter_mut().zip(gate) { *o *= ops::sigmoid(*gg); }
             }
         }
@@ -1087,8 +1355,16 @@ impl<'a> Model<'a> {
         } else {
             ops::softmax(&mut p);
         }
-        let top = ops::top_k(&p, c.n_expert_used);
-        let sum = top.iter().map(|&e| p[e]).sum::<f32>().max(6.103515625e-5);
+        let bias = self.w.layer(il, "exp_probs_b.bias").ok().map(|t| t.to_f32());
+        let top = match &bias {
+            Some(b) => {
+                let scores: Vec<f32> = p.iter().zip(b).map(|(&x, &bi)| x + bi).collect();
+                ops::top_k(&scores, c.n_expert_used)
+            }
+            None => ops::top_k(&p, c.n_expert_used),
+        };
+        let eps = if bias.is_some() { 1e-20 } else { 6.103515625e-5 };
+        let sum = top.iter().map(|&e| p[e]).sum::<f32>().max(eps);
         let mut scale = 1.0 / sum;
         if c.expert_weights_scale != 0.0 { scale *= c.expert_weights_scale; }
         top.into_iter().map(|e| (e, p[e] * scale)).collect()
@@ -2034,5 +2310,43 @@ mod tests {
             }
         }
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn ple_cache_lru_promotion_and_eviction() {
+        // 1 set por shard (16 shards * 2 ways = 32 linhas), row_bytes = 16.
+        let rb = 16usize;
+        let budget = PLE_CACHE_SHARDS * 2 * (rb + 8);
+        let cache = PleCache::new(budget, rb).expect("PleCache deve ser criado");
+        assert_eq!(cache.capacity(), PLE_CACHE_SHARDS * 2);
+        assert_eq!(cache.bytes(), budget);
+
+        // Encontra 3 row_ids distintos que mapeiam para o mesmo shard (e mesmo único set 0).
+        let mut same = Vec::new();
+        for r in 0u64..1024 {
+            if (PleCache::hash(r) & (PLE_CACHE_SHARDS - 1)) == 0 {
+                same.push(r);
+                if same.len() == 3 { break; }
+            }
+        }
+        assert_eq!(same.len(), 3);
+        let (r0, r1, r2) = (same[0], same[1], same[2]);
+        let v0 = [0x11u8; 16];
+        let v1 = [0x22u8; 16];
+        let v2 = [0x33u8; 16];
+        let mut out = [0u8; 16];
+
+        cache.put(r0, &v0);
+        cache.put(r1, &v1);
+        // Agora r1 está no slot MRU (s0) e r0 no slot LRU (s1).
+        // Ler r0 promove r0 para MRU e move r1 para LRU.
+        assert!(cache.get(r0, &mut out));
+        assert_eq!(out, v0);
+
+        // Inserir r2 deve despejar r1 (LRU) e preservar r0 (MRU).
+        cache.put(r2, &v2);
+        assert!(cache.get(r2, &mut out) && out == v2);
+        assert!(cache.get(r0, &mut out) && out == v0);
+        assert!(!cache.get(r1, &mut out), "r1 deveria ter sido despejado pelo 2-way LRU");
     }
 }

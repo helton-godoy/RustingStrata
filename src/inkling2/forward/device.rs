@@ -44,14 +44,18 @@ struct DSlot { k: Buf, v: Buf, hist: Buf, cap: usize }
 /// prompt chunk on, a prefill scratch. The activations come over the host once per layer run (about 10 KB per token).
 struct Remote { part: usize, scr: Buf, s: Scratch, pf: Option<PrefillScratch> }
 
-/// Tokens of one prompt chunk on the device: `STRATA_DS_PF_TOKENS` (default 2048 on one card, 512 on two or more;
-/// at most 2048). On one card each chunk copies the pool's missing experts into the
-/// staging slots again, so a longer chunk spreads that copy over more tokens; the scratch costs about 0.55 GB of VRAM
-/// per 1024 rows, and `prefill_rows` halves the chunk when VRAM has no room for it.
-pub(super) fn pf_tokens() -> usize {
+/// True for cards with < 6 GiB total VRAM (e.g. 4 GiB GTX 1650 Mobile), where reserving a 2048-token prefill
+/// scratch (~1.25 GiB) + 512 MiB floor starves the expert pool.
+pub(super) fn small_vram_be(be: &dyn Backend) -> bool {
+    be.mem_info().is_ok_and(|(_, total)| total > 0 && total < (6 << 30))
+}
+
+/// Tokens of one prompt chunk on the device: `STRATA_DS_PF_TOKENS` (default 2048 on one >=6 GiB card, 256 on a
+/// <6 GiB card, 512 on two or more; at most 2048).
+pub(super) fn pf_tokens_for(small: bool) -> usize {
     let multi = std::env::var("STRATA_DS_DEVICES")
         .map_or(false, |v| v.split(',').filter(|d| !d.trim().is_empty()).count() > 1);
-    let default = if multi { 512 } else { 2048 };
+    let default = if multi { 512 } else if small { 256 } else { 2048 };
     std::env::var("STRATA_DS_PF_TOKENS").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(default).clamp(1, 2048)
 }
 
@@ -196,6 +200,24 @@ impl PrefillScratch {
     }
 }
 
+/// Sync-wrapper for raw pointers to disjoint slices written in parallel Rayon strips.
+#[derive(Clone, Copy)]
+struct SyncMutPtr<T>(*mut T);
+unsafe impl<T> Send for SyncMutPtr<T> {}
+unsafe impl<T> Sync for SyncMutPtr<T> {}
+impl<T> SyncMutPtr<T> {
+    #[inline(always)]
+    unsafe fn add(&self, count: usize) -> *mut T { unsafe { self.0.add(count) } }
+}
+
+#[derive(Default)]
+struct CpuMissScratch {
+    xq_hn: Vec<Vec<crate::cpu_moe::Q8K>>,
+    act: Vec<f32>,
+    xq_act: Vec<Vec<crate::cpu_moe::Q8K>>,
+    cpu_acc: Vec<f32>,
+}
+
 pub(super) struct Device {
     layers: Vec<DLayer>,
     loops: Vec<DLoop>,
@@ -222,6 +244,12 @@ pub(super) struct Device {
     /// Positions whose rows both sides hold, and whether the device has run tokens after them.
     synced: usize,
     ahead: bool,
+    /// True when GPU 0 has < 6 GiB total VRAM.
+    small_vram: bool,
+    /// Optional vocabulary shortlist `(gpu_ids, host_ids)` for fast DSpark `lm_head_argmax`.
+    shortlist: Option<(Buf, Vec<u32>)>,
+    /// Reusable scratch for `eval_cpu_misses_team` in `prefill_ffn_pool` (zero per-layer allocs).
+    cpu_scr: std::cell::RefCell<CpuMissScratch>,
 }
 
 fn up<T: crate::backend::Plain>(be: &dyn Backend, v: &[T]) -> Result<Buf> {
@@ -245,18 +273,43 @@ fn room(d: &mut dev::Dev, need: usize) {
     if free < need { d.release(0, need - free); }
 }
 
-/// Bytes GPU 0 still needs free after the expert pool: the K/V rows of the layers that grow, to `rows` (the configured
-/// context), plus as many again for the rows they hold during a growth (`prepare` allocates the new buffer before it
-/// frees the old, and after earlier prompts the old one can be up to `rows` long, not the rows of the load), the
-/// score buffer for them, the prefill scratch of `pf_tokens()` rows (allocated before the K/V growth) and the reserve
-/// `prepare` keeps. The pool leaves this much (or `--vram-margin`, whichever is larger) free, so the K/V growth of a 16k
-/// prompt finds the room it needs instead of dropping the pool, and the prompt scratch is allocated once instead of
-/// being halved to 256 rows (`prefill_rows`).
-fn state_bytes(be: &dyn Backend, c: &Inkling2Config, kw: usize, rows: usize, nt: usize, vocab_rows: usize, rank: usize) -> usize {
+/// Bytes GPU 0 still needs free after the expert pool: the K/V growth beyond `already_rows` up to `rows`,
+/// the score buffer for them, the prefill scratch of `nt` rows, and the CUDA graph / driver cushion.
+fn state_bytes(
+    be: &dyn Backend,
+    c: &Inkling2Config,
+    kw: usize,
+    rows: usize,
+    already_rows: usize,
+    nt: usize,
+    vocab_rows: usize,
+    rank: usize,
+    small: bool,
+) -> usize {
     let n_att = (0..c.n_slot()).filter(|&il| !c.swa[layer_of(c, il)]).count();
     let kv = |r: usize| 2 * n_att * r * be.kv_row_words(kw);
-    2 * kv(rows) + sc_bytes(c, rows) + PrefillScratch::bytes(be, c, rank, vocab_rows, nt, false)
-        + Scratch::at(0, c, rank, vocab_rows).end as usize + (512 << 20)
+    let kv_need = if small {
+        if rows > already_rows {
+            // `prepare` grows K/V buffers one buffer at a time: peak extra is new total - old total + 1 largest buffer.
+            kv(rows).saturating_sub(kv(already_rows)) + kv(rows) / n_att.max(1)
+        } else {
+            0
+        }
+    } else {
+        2 * kv(rows)
+    };
+    let margin = crate::deepseek::mat::dev_margin();
+    let default_cushion = if small && margin > 0 && margin < (512 << 20) {
+        margin.max(64 << 20)
+    } else {
+        512 << 20
+    };
+    let cushion = std::env::var("STRATA_INK_STATE_RESERVE")
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok())
+        .map_or(default_cushion, |mb| mb << 20);
+    let pf_b = if nt == 0 { 0 } else { PrefillScratch::bytes(be, c, rank, vocab_rows, nt, false) };
+    kv_need + sc_bytes(c, rows) + pf_b + cushion
 }
 
 /// Bytes of the attention partials for `rows` full-attention rows.
@@ -334,6 +387,16 @@ fn runs(from: usize, to: usize, ring: usize) -> impl Iterator<Item = (usize, usi
 impl Device {
     pub(super) fn slab_layers(&self) -> usize { self.layers.iter().filter(|l| l.full_exps.is_some()).count() }
 
+    pub(super) fn pf_tokens(&self) -> usize { pf_tokens_for(self.small_vram) }
+
+    pub(super) fn pool_summary(&self) -> Option<(usize, usize, usize, f64)> {
+        self.pool.as_ref().map(|p| {
+            let [h, m, s] = p.total_stats;
+            let ms = p.worker.busy().as_secs_f64() * 1e3 / p.tokens.max(1) as f64;
+            (h, m, s, ms)
+        })
+    }
+
     /// None when a token cannot run on the device: no GPU or more than one, a dense matrix that is not in VRAM, a
     /// shape the kernels do not take, a tensor trace, no room, or `STRATA_DS_DEVICE=0`.
     pub(super) fn new(m: &Inkling2Model) -> Option<Self> {
@@ -398,12 +461,16 @@ impl Device {
             // With the expert pool (`pool`), every layer keeps its most used experts in VRAM instead: no slabs.
             // STRATA_INK_SLABS=1 keeps the slabs and pools only the layers they leave out. One GPU only: a split
             // keeps upstream's slabs on both cards.
-            let one_gpu = dev::get().unwrap().lock().unwrap().parts.len() == 1;
+            let (one_gpu, small_vram) = {
+                let d = dev::get().unwrap().lock().unwrap();
+                (d.parts.len() == 1, small_vram_be(&*d.parts[0].be))
+            };
+            let pf_cap = pf_tokens_for(small_vram);
             let pooled = one_gpu && cpu_share <= 0.0 && std::env::var_os("STRATA_FIXED_EXPERTS").is_none()
                 && std::env::var_os("STRATA_INK_SLABS").is_none() && dev::get().unwrap().lock().unwrap().parts[0].be.ink_pool();
             if cpu_share <= 0.0 && c.n_expert <= 512 && c.n_used <= 32 && !pooled {
                 let (b_res, f_res) = (64 << 20, 384 << 20);
-                let (n_parts, pf_cap, vocab) = (dev::get().unwrap().lock().unwrap().parts.len().min(2), pf_tokens(), m.output.rows);
+                let (n_parts, vocab) = (dev::get().unwrap().lock().unwrap().parts.len().min(2), m.output.rows);
                 let (res0, res1) = {
                     let d = dev::get().unwrap().lock().unwrap();
                     let be0 = &*d.parts[0].be;
@@ -417,8 +484,8 @@ impl Device {
                     let pf1 = if n_parts > 1 { PrefillScratch::bytes(&*d.parts[1].be, c, rank, vocab, pf_cap, true) } else { 0 };
                     // One card keeps the floor the pool keeps (`pool_floor` of `state_bytes`): with 384 MB the decode
                     // graph ran out of memory under --fixed-experts on 12 GB. The KV/prefill reserve is for the two-card plan.
-                    let state = state_bytes(be0, c, kw, m.max_ctx.min(full.max(KV_RESERVE)), pf_cap, vocab, rank);
-                    let res0 = if n_parts > 1 { f_res + pf0 + kv } else { super::pool::pool_floor(f_res, crate::deepseek::mat::dev_margin(), state) };
+                    let state = state_bytes(be0, c, kw, m.max_ctx.min(full.max(KV_RESERVE)), full, pf_cap, vocab, rank, small_vram);
+                    let res0 = if n_parts > 1 { f_res + pf0 + kv } else { super::pool::pool_floor_for(f_res, crate::deepseek::mat::dev_margin(), state, small_vram) };
                     (res0, (192 << 20) + pf1 + Scratch::at(0, c, rank, 0).end as usize)
                 };
                 let key = |s: &[u8]| Some((s.as_ptr() as usize, s.len()));
@@ -491,16 +558,16 @@ impl Device {
                     // The K/V rows to `KV_RESERVE` (or the rows it holds at load, `full`) and the full prefill chunk:
                     // a 16k prompt's growth finds its room. Past that `prepare` rebuilds the pool smaller, so a large
                     // `--ctx` does not take its whole K/V from the experts up front (#173).
-                    state_bytes(&*d.parts[0].be, c, kw, m.max_ctx.min(full.max(KV_RESERVE)), pf_tokens(), m.output.rows, rank)
+                    state_bytes(&*d.parts[0].be, c, kw, m.max_ctx.min(full.max(KV_RESERVE)), full, pf_cap, m.output.rows, rank, small_vram)
                 };
-                super::pool::Pool::new(m, &mut dev::get().unwrap().lock().unwrap(), &need, runs, state)
+                super::pool::Pool::new(m, &mut dev::get().unwrap().lock().unwrap(), &need, runs, state, small_vram)
             }).flatten();
             // The expert cache takes what is left of the budget as experts miss: on one card it must leave the same
             // floor, or after a few tokens the next CUDA graph (or the K/V growth) finds no room.
             if one_gpu {
-                let state = state_bytes(&*dev::get().unwrap().lock().unwrap().parts[0].be, c, kw, m.max_ctx.min(full.max(KV_RESERVE)), pf_tokens(), m.output.rows, rank);
+                let state = state_bytes(&*dev::get().unwrap().lock().unwrap().parts[0].be, c, kw, m.max_ctx.min(full.max(KV_RESERVE)), full, pf_cap, m.output.rows, rank, small_vram);
                 let mut d = dev::get().unwrap().lock().unwrap();
-                let room = d.parts[0].be.mem_info().map_or(0, |m| m.0).saturating_sub(super::pool::pool_floor(384 << 20, crate::deepseek::mat::dev_margin(), state));
+                let room = d.parts[0].be.mem_info().map_or(0, |m| m.0).saturating_sub(super::pool::pool_floor_for(384 << 20, crate::deepseek::mat::dev_margin(), state, small_vram));
                 let over = d.budget_left().saturating_sub(room);
                 d.parts[0].budget = d.parts[0].budget.saturating_sub(over);
             }
@@ -510,7 +577,25 @@ impl Device {
                 && layers.iter().all(|l| l.full_exps.is_some())
                 && (c.loop_start..c.loop_end).all(|ip| layers[ip].full_exps.as_ref().is_some_and(|fe| fe.part == 0))
                 && (c.loop_count * core) % 2 == 0;
-            Ok(Device { layers, loops, slots, out_query, out_norm, scr, sc_buf, pf: None, s, rank, all_full, rem, seg_graph, loop_nb: 0, pool, graph_keys: [0; 3], synced: 0, ahead: false })
+            let shortlist = if !m.shortlist_ids.is_empty() {
+                let d = dev::get().unwrap().lock().unwrap();
+                let be = &*d.parts[0].be;
+                let out_w = d.tensor(m.output.gpu.unwrap());
+                if be.supports_gemv_rows() && !out_w.ty.float_x() {
+                    let gpu_ids: Vec<i32> = m.shortlist_ids.iter().map(|&id| id as i32).collect();
+                    up(be, &gpu_ids).ok().map(|buf| {
+                        if std::env::var_os("STRATA_DS_PROF").is_some() {
+                            eprintln!("inkling2: DSpark LM-head shortlist enabled ({}/{} tokens)", m.shortlist_ids.len(), c.n_vocab);
+                        }
+                        (buf, m.shortlist_ids.clone())
+                    })
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            Ok(Device { layers, loops, slots, out_query, out_norm, scr, sc_buf, pf: None, s, rank, all_full, rem, seg_graph, loop_nb: 0, pool, graph_keys: [0; 3], synced: 0, ahead: false, small_vram, shortlist, cpu_scr: std::cell::RefCell::new(CpuMissScratch::default()) })
         })();
         made.inspect_err(|e| crate::say!("inkling2: no room in VRAM for the decode state ({e:#}); the tokens run as prompt chunks do")).ok()
     }
@@ -578,7 +663,21 @@ impl Device {
             let new_cap = grown(need, m.max_ctx);
             let n = (0..c.n_slot()).filter(|&il| !c.swa[layer_of(c, il)]).count();
             // The margin is the one of `new`: the prompt scratch and the graphs of the reply come after this.
-            let bytes = 2 * n * new_cap * (kwk + kwv) + sc_bytes(c, new_cap) + (512 << 20);
+            let margin = crate::deepseek::mat::dev_margin();
+            let extra_pf = if self.pf.is_some() { 0 } else {
+                PrefillScratch::bytes(&*d.parts[0].be, c, self.rank, m.output.rows, self.pf_tokens(), false)
+            };
+            let extra_kv = 2 * n * (new_cap - cap) * (kwk + kwv) + 2 * new_cap * kwk.max(kwv);
+            let extra_sc = sc_bytes(c, new_cap).saturating_sub(self.sc_buf.len());
+            let bytes = if self.small_vram && margin > 0 && margin < (512 << 20) {
+                let cushion = std::env::var("STRATA_INK_STATE_RESERVE")
+                    .ok()
+                    .and_then(|v| v.parse::<usize>().ok())
+                    .map_or(margin.max(64 << 20), |mb| mb << 20);
+                extra_kv + extra_sc + extra_pf + cushion
+            } else {
+                2 * n * new_cap * (kwk + kwv) + sc_bytes(c, new_cap) + (512 << 20)
+            };
             room(&mut d, bytes);
             // The expert cache was not enough: whole layers of experts go, the last loaded first. Their experts
             // then run through the expert cache or on the CPU, which costs less than a model without its device state.
@@ -589,16 +688,13 @@ impl Device {
                 // Counted here: the driver may report the freed bytes late.
                 let mut short = bytes - free(&d);
                 // The expert pool goes first: its layers then run like the other layers without a slab. The budget
-                // falls by what the K/V rows need, so the expert cache can use the rest of the pool's room.
-                // `unpin_all` runs here, while the device is held: the pool's `Drop` cannot take the lock and would
-                // leave the slots pinned to VRAM that is freed a moment later. The bytes are counted from the pool's
-                // own slots, not from `mem_info` after the drop: the driver may report freed VRAM late (as the count
-                // above notes), and a late report made the layer loop below take expert layers it did not need to.
+                // falls by only the actual KV/score growth (not cushion/pf already accounted for), so the rebuilt
+                // pool still fills all remaining VRAM cleanly.
                 if let Some(mut p) = self.pool.take() {
                     let got = p.unpin_all(&mut d);
-                    let freed = got.min(short);
-                    d.parts[0].budget = d.parts[0].budget.saturating_sub(freed);
-                    short -= freed;
+                    let kv_take = if self.small_vram { (extra_kv + extra_sc).min(got) } else { got.min(short) };
+                    d.parts[0].budget = d.parts[0].budget.saturating_sub(kv_take);
+                    short = short.saturating_sub(got);
                     drop(p);
                     // The pooled layers have no experts on the device now: `step_fast` would skip their FFN.
                     self.all_full = false;
@@ -639,9 +735,10 @@ impl Device {
             // ponytail: a rebuild re-uploads the pool (a second or two); a pool that gives back part of its slots
             // would skip that.
             let cap = grown(need_pos + 1, m.max_ctx);
-            let state = state_bytes(&*d.parts[0].be, c, kw, 0, pf_tokens(), m.output.rows, self.rank);
+            let pf_need = if self.pf.is_some() { 0 } else { self.pf_tokens() };
+            let state = state_bytes(&*d.parts[0].be, c, kw, 0, 0, pf_need, m.output.rows, self.rank, self.small_vram);
             let runs = run_order(c).into_iter().filter(|r| need.contains(&r.1)).collect();
-            self.pool = super::pool::Pool::new(m, &mut d, &need, runs, state);
+            self.pool = super::pool::Pool::new(m, &mut d, &need, runs, state, self.small_vram);
             self.all_full = self.rem.is_none() && (0..c.n_layer).all(|ip| self.layers[ip].full_exps.is_some()
                 || self.pool.as_ref().is_some_and(|p| p.layer(ip).is_some()));
             crate::say!("inkling2: the expert pool was rebuilt for {cap} K/V rows ({})", if self.pool.is_some() { "ok" } else { "no room" });
@@ -1015,7 +1112,7 @@ impl Device {
             be.sync()?;
             self.pf = None;
         }
-        let target = need_nt.max(pf_tokens());
+        let target = need_nt.max(self.pf_tokens());
         let mut tries = vec![target];
         // A smaller scratch when VRAM is short: halve down to 256 rows, then the old small sizes.
         let mut cap = target / 2;
@@ -1034,11 +1131,12 @@ impl Device {
     /// GPU 1's prefill scratch for `need_nt` rows, when some layer's experts live there.
     fn ensure_pf_remote(&mut self, d: &dev::Dev, c: &Inkling2Config, vocab_rows: usize, need_nt: usize) -> Result<()> {
         let rank = self.rank;
+        let pf_cap = self.pf_tokens();
         let Some(r) = &mut self.rem else { return Ok(()) };
         if r.pf.as_ref().is_some_and(|pf| pf.max_nt >= need_nt) { return Ok(()); }
         let be1 = &*d.parts[r.part].be;
         if r.pf.is_some() { be1.sync()?; r.pf = None; }
-        r.pf = Some(PrefillScratch::alloc(be1, c, rank, vocab_rows, need_nt.max(pf_tokens()), true)?);
+        r.pf = Some(PrefillScratch::alloc(be1, c, rank, vocab_rows, need_nt.max(pf_cap), true)?);
         Ok(())
     }
 
@@ -1051,8 +1149,15 @@ impl Device {
         let (s, o) = (self.s, self.scr.addr());
         let d = dev::get().unwrap().lock().unwrap();
         let be = &*d.parts[0].be;
+        let out_w = d.tensor(m.output.gpu.unwrap());
         be.put(h_corr, &self.scr, ((s.hn - o) / 4) as usize)?;
-        be.gemvq(d.tensor(m.output.gpu.unwrap()), s.hn, c.n_embd, 0, s.logits, c.n_vocab, 1)?;
+        if let Some((sl_buf, sl_ids)) = &self.shortlist {
+            be.gemv_rows(out_w, s.hn, sl_buf.addr(), sl_ids.len(), s.logits)?;
+            be.argmax_rows(s.logits, sl_ids.len(), 1, s.amax)?;
+            let idx = be.get::<i32>(&self.scr, ((s.amax - o) / 4) as usize, 1)?[0] as usize;
+            return Ok(sl_ids[idx]);
+        }
+        be.gemvq(out_w, s.hn, c.n_embd, 0, s.logits, c.n_vocab, 1)?;
         be.argmax_rows(s.logits, c.n_vocab, 1, s.amax)?;
         let id = be.get::<i32>(&self.scr, ((s.amax - o) / 4) as usize, 1)?[0] as u32;
         Ok(id)
@@ -1239,6 +1344,30 @@ impl Device {
         toks: &[u32],
         capture_dspark: bool,
     ) -> Result<(Vec<Vec<f32>>, Option<Vec<f32>>)> {
+        let (logits, _, dspark) = self.verify_forward_impl(m, toks, capture_dspark, false)?;
+        Ok((logits.unwrap(), dspark))
+    }
+
+    /// Greedy variant of `verify_forward`: computes argmax token IDs directly on GPU (`16` bytes D2H
+    /// instead of `nt * n_vocab * 4` bytes, skipping monotonic `softcap`). Still evaluates the full
+    /// `c.n_vocab` rows, so greedy verification stays 100% lossless.
+    pub(super) fn verify_forward_argmax(
+        &mut self,
+        m: &Inkling2Model,
+        toks: &[u32],
+        capture_dspark: bool,
+    ) -> Result<(Vec<u32>, Option<Vec<f32>>)> {
+        let (_, amax, dspark) = self.verify_forward_impl(m, toks, capture_dspark, true)?;
+        Ok((amax.unwrap(), dspark))
+    }
+
+    fn verify_forward_impl(
+        &mut self,
+        m: &Inkling2Model,
+        toks: &[u32],
+        capture_dspark: bool,
+        argmax_only: bool,
+    ) -> Result<(Option<Vec<Vec<f32>>>, Option<Vec<u32>>, Option<Vec<f32>>)> {
         let (c, pos0, nt) = (&m.cfg, m.toks.len(), toks.len());
         ensure!(nt > 0 && nt <= VERIFY_MAX && pos0 + nt <= m.max_ctx, "verify_forward: invalid range {pos0} + {nt}");
         let (n, core) = (c.n_embd, c.loop_end - c.loop_start);
@@ -1312,7 +1441,7 @@ impl Device {
             visit += 1;
             self.prefill_layer(m, il, il, false, pos0, nt, true, &mut nb, &mut cur_a, &mut x_a)?;
         }
-        let (logits_all, dspark_feats) = {
+        let (logits_all, amax_all, dspark_feats) = {
             let t = std::time::Instant::now();
             let d = dev::get().unwrap().lock().unwrap();
             let be = &*d.parts[0].be;
@@ -1328,8 +1457,17 @@ impl Device {
                 be.rms_norm(pf.p.h, n, self.out_norm.addr(), pf.p.hn, n, n, nt, c.eps)?;
                 be.gemm_dense(out_w, nt, pf.p.hn, n, pf.logits_buf.addr(), vrows, 0)?;
             }
-            if c.softcap != 0.0 {
+            if !argmax_only && c.softcap != 0.0 {
                 be.softcap(pf.logits_buf.addr(), nt * vrows, c.softcap)?;
+            }
+            if argmax_only {
+                if vrows == c.n_vocab {
+                    be.argmax_rows(pf.logits_buf.addr(), c.n_vocab, nt, self.s.amax)?;
+                } else {
+                    for i in 0..nt {
+                        be.argmax_rows(pf.logits_buf.addr() + (i * vrows * 4) as u64, c.n_vocab, 1, self.s.amax + (i * 4) as u64)?;
+                    }
+                }
             }
             let dspark = if capture_dspark {
                 be.dtod(&pf.buf, (pf.p.hn - o) as usize, &pf.dspark_buf, 3 * 4 * nt * n, 4 * nt * n)?;
@@ -1337,13 +1475,19 @@ impl Device {
             } else {
                 None
             };
-            let raw: Vec<f32> = be.get(&pf.logits_buf, 0, nt * vrows)?;
-            let logits: Vec<Vec<f32>> = (0..nt).map(|i| raw[i * vrows..i * vrows + c.n_vocab].to_vec()).collect();
+            let (logits, amax) = if argmax_only {
+                let ids: Vec<i32> = be.get(&self.scr, ((self.s.amax - self.scr.addr()) / 4) as usize, nt)?;
+                (None, Some(ids.into_iter().map(|id| id as u32).collect()))
+            } else {
+                let raw: Vec<f32> = be.get(&pf.logits_buf, 0, nt * vrows)?;
+                let logits: Vec<Vec<f32>> = (0..nt).map(|i| raw[i * vrows..i * vrows + c.n_vocab].to_vec()).collect();
+                (Some(logits), None)
+            };
             m.lap(7, t);
-            (logits, dspark)
+            (logits, amax, dspark)
         };
         m.report(pos0, nt, t0);
-        Ok((logits_all, dspark_feats))
+        Ok((logits_all, amax_all, dspark_feats))
     }
 
     /// Commit the first `keep` (`1 <= keep <= nt`) tokens of a `verify_forward` pass on the GPU in place.
@@ -1578,7 +1722,7 @@ impl Device {
                 be.add(*x_a, p.acc2, nt * n)?;
                 m.lap(5, t_gpu);
                 true
-            } else if self.pool.as_ref().is_some_and(|q| q.has_room(ip)) {
+            } else if self.pool.as_ref().is_some_and(|q| q.layer(ip).is_some()) {
                 m.lap(0, t_prep);
                 let t_gpu = std::time::Instant::now();
                 let on = self.prefill_ffn_pool(be, m, ip, nt, small, h)?;
@@ -1709,23 +1853,402 @@ impl Device {
         Ok(())
     }
 
-    /// The routed experts of a prompt chunk in a pool layer: the pool's slots, and the chunk's other experts copied
-    /// into the staging slots in rounds of `pool::STAGE`, with a wait before each refill. The experts run in the
-    /// order of their rounds, so a round's rows are one block. False: a small batch with more misses than staging
-    /// slots, left to the host path (`p.hn` holds the normed input).
+    /// Evaluate all CPU-missed routed experts for a batch of `nt` tokens using Rayon work-stealing,
+    /// accumulating their weighted outputs directly into `scr.cpu_acc[..nt * n]`:
+    /// - Zero per-expert heap allocations (reuses `scr` across all 48 layer visits and steps).
+    /// - 32-row contiguous sequential bursts for `gate`, `up`, and `down` (with 4-row VNNI-256 on `cnt == 1`).
+    /// - Direct fused scatter Pass 2 (no transpose buffers or serial accumulation loop).
+    fn eval_cpu_misses(
+        scr: &mut CpuMissScratch,
+        ml: &Layer,
+        c: &Inkling2Config,
+        cpu_miss: &[usize],
+        by_e: &[Vec<(usize, usize)>],
+        hn: &[f32],
+        wts: &[f32],
+        nt: usize,
+    ) {
+        let (ne, n, nf, k) = (c.n_expert, c.n_embd, c.n_ff_exp, c.n_used);
+        let (beta, lb) = (c.situ_beta, c.situ_linear_beta);
+        scr.cpu_acc.resize(nt * n, 0.0);
+        if cpu_miss.is_empty() {
+            scr.cpu_acc[..nt * n].fill(0.0);
+            return;
+        }
+        let first_gu = ml.gate_up.expert_host(cpu_miss[0], ne);
+        let first_dn = ml.down.expert_host(cpu_miss[0], ne);
+        let fast = nf % 32 == 0
+            && n % first_gu.ty.block_elems() == 0
+            && nf % first_dn.ty.block_elems() == 0
+            && std::env::var_os("STRATA_CPU_REF").is_none();
+        let (Some(gu_dot), Some(dn_dot)) = (
+            if fast { crate::cpu_moe::int_dot(first_gu.ty) } else { None },
+            if fast { crate::cpu_moe::int_dot(first_dn.ty) } else { None },
+        ) else {
+            scr.cpu_acc[..nt * n].fill(0.0);
+            for &e in cpu_miss {
+                let pairs = &by_e[e];
+                let gu = ml.gate_up.expert_host(e, ne);
+                let dn = ml.down.expert_host(e, ne);
+                let gs = ml.gu_scale[e];
+                let xs: Vec<&[f32]> = pairs.iter().map(|&(t, _)| &hn[t * n..(t + 1) * n]).collect();
+                let y = crate::deepseek::mat::matvec_rows(&gu, &xs);
+                let act: Vec<f32> = y.chunks_exact(2 * nf).flat_map(|r| situ(r, gs, c)).collect();
+                let acts: Vec<&[f32]> = act.chunks_exact(nf).collect();
+                let dy = crate::deepseek::mat::matvec_rows(&dn, &acts);
+                for (&(t, j), row) in pairs.iter().zip(dy.chunks_exact(n)) {
+                    let wt = wts[t * k + j];
+                    let dst = &mut scr.cpu_acc[t * n..(t + 1) * n];
+                    for (a, &b) in dst.iter_mut().zip(row) { *a += wt * b; }
+                }
+            }
+            return;
+        };
+
+        let (gu_ty, dn_ty) = (first_gu.ty, first_dn.ty);
+        let gu_rb = gu_ty.row_bytes(n as u64);
+        let dn_rb = dn_ty.row_bytes(nf as u64);
+        let (gu_d2, gu_d3, gu_d4) = (
+            crate::cpu_moe::int_dot2(gu_ty),
+            crate::cpu_moe::int_dot3(gu_ty),
+            crate::cpu_moe::int_dot4(gu_ty),
+        );
+        let (dn_d2, dn_d3, dn_d4) = (
+            crate::cpu_moe::int_dot2(dn_ty),
+            crate::cpu_moe::int_dot3(dn_ty),
+            crate::cpu_moe::int_dot4(dn_ty),
+        );
+        let use_x8_gu = matches!(gu_ty, GgmlType::NVFP4 | GgmlType::Q8_0 | GgmlType::Q4K | GgmlType::Q6K | GgmlType::Q3K | GgmlType::Q2K);
+        let use_x8_dn = matches!(dn_ty, GgmlType::NVFP4 | GgmlType::Q8_0 | GgmlType::Q4K | GgmlType::Q6K | GgmlType::Q3K | GgmlType::Q2K);
+
+        // Step 1: quantize `hn` ([nt][n]) into reusable `scr.xq_hn`.
+        if scr.xq_hn.len() < nt {
+            scr.xq_hn.resize_with(nt, || Vec::with_capacity(n.div_ceil(256)));
+        }
+        if nt >= 8 {
+            scr.xq_hn[..nt].par_iter_mut().enumerate().for_each(|(t, dst)| {
+                crate::cpu_moe::quantize_q8k_into(&hn[t * n..(t + 1) * n], dst);
+            });
+        } else {
+            for t in 0..nt {
+                crate::cpu_moe::quantize_q8k_into(&hn[t * n..(t + 1) * n], &mut scr.xq_hn[t]);
+            }
+        }
+        let xq_hn = &scr.xq_hn[..nt];
+
+        // Build per-expert slices and contiguous activation offsets.
+        let n_miss = cpu_miss.len();
+        let mut meta: Vec<(usize, usize, usize)> = Vec::with_capacity(n_miss);
+        let mut gu_info: Vec<(&[u8], f32)> = Vec::with_capacity(n_miss);
+        let mut dn_info: Vec<(&[u8], f32)> = Vec::with_capacity(n_miss);
+        let mut total_pairs = 0usize;
+        for &e in cpu_miss {
+            let cnt = by_e[e].len();
+            meta.push((e, total_pairs, cnt));
+            total_pairs += cnt;
+            let gu = ml.gate_up.expert_host(e, ne);
+            let dn = ml.down.expert_host(e, ne);
+            gu_info.push((gu.data, gu.scale * ml.gu_scale[e]));
+            dn_info.push((dn.data, dn.scale));
+        }
+        if scr.act.len() < total_pairs * nf {
+            scr.act.resize(total_pairs * nf, 0.0);
+        }
+        if scr.xq_act.len() < total_pairs {
+            scr.xq_act.resize_with(total_pairs, || Vec::with_capacity(nf.div_ceil(256)));
+        }
+
+        // Step 2 (Pass 1): fused gate_up + situ in 32-row contiguous bursts via Rayon work-stealing.
+        let strips_per_exp = nf / 32;
+        let total_p1 = n_miss * strips_per_exp;
+        {
+            let act_ptr = SyncMutPtr(scr.act.as_mut_ptr());
+            (0..total_p1).into_par_iter().for_each_init(
+                || (Vec::<f32>::new(), Vec::<f32>::new(), Vec::<&[crate::cpu_moe::Q8K]>::new()),
+                |(g_buf, u_buf, xq_refs), s| {
+                    let ei = s / strips_per_exp;
+                    let r0 = (s % strips_per_exp) * 32;
+                    let (e, pbase, cnt) = meta[ei];
+                    let pairs = &by_e[e];
+                    let (gu_data, gu_sc) = gu_info[ei];
+                    if cnt <= 4 {
+                        let mut x4: [&[crate::cpu_moe::Q8K]; 4] = [&xq_hn[pairs[0].0]; 4];
+                        for u in 1..cnt { x4[u] = &xq_hn[pairs[u].0]; }
+                        let mut g_tmp = [[0f32; 4]; 32];
+                        let mut u_tmp = [[0f32; 4]; 32];
+                        match cnt {
+                            1 => {
+                                let x0 = x4[0];
+                                for j in 0..32 {
+                                    let row = r0 + j;
+                                    g_tmp[j][0] = gu_dot(&gu_data[row * gu_rb..(row + 1) * gu_rb], x0);
+                                }
+                                for j in 0..32 {
+                                    let row = nf + r0 + j;
+                                    u_tmp[j][0] = gu_dot(&gu_data[row * gu_rb..(row + 1) * gu_rb], x0);
+                                }
+                            }
+                            2 if gu_d2.is_some() => {
+                                let f2 = gu_d2.unwrap();
+                                let a2 = [x4[0], x4[1]];
+                                for j in 0..32 {
+                                    let row = r0 + j;
+                                    let v = f2(&gu_data[row * gu_rb..(row + 1) * gu_rb], a2);
+                                    g_tmp[j][0] = v[0]; g_tmp[j][1] = v[1];
+                                }
+                                for j in 0..32 {
+                                    let row = nf + r0 + j;
+                                    let v = f2(&gu_data[row * gu_rb..(row + 1) * gu_rb], a2);
+                                    u_tmp[j][0] = v[0]; u_tmp[j][1] = v[1];
+                                }
+                            }
+                            3 if gu_d3.is_some() => {
+                                let f3 = gu_d3.unwrap();
+                                let a3 = [x4[0], x4[1], x4[2]];
+                                for j in 0..32 {
+                                    let row = r0 + j;
+                                    let v = f3(&gu_data[row * gu_rb..(row + 1) * gu_rb], a3);
+                                    g_tmp[j][0] = v[0]; g_tmp[j][1] = v[1]; g_tmp[j][2] = v[2];
+                                }
+                                for j in 0..32 {
+                                    let row = nf + r0 + j;
+                                    let v = f3(&gu_data[row * gu_rb..(row + 1) * gu_rb], a3);
+                                    u_tmp[j][0] = v[0]; u_tmp[j][1] = v[1]; u_tmp[j][2] = v[2];
+                                }
+                            }
+                            4 if gu_d4.is_some() => {
+                                let f4 = gu_d4.unwrap();
+                                for j in 0..32 {
+                                    let row = r0 + j;
+                                    g_tmp[j] = f4(&gu_data[row * gu_rb..(row + 1) * gu_rb], x4);
+                                }
+                                for j in 0..32 {
+                                    let row = nf + r0 + j;
+                                    u_tmp[j] = f4(&gu_data[row * gu_rb..(row + 1) * gu_rb], x4);
+                                }
+                            }
+                            _ => {
+                                for j in 0..32 {
+                                    let w = &gu_data[(r0 + j) * gu_rb..(r0 + j + 1) * gu_rb];
+                                    for u in 0..cnt { g_tmp[j][u] = gu_dot(w, x4[u]); }
+                                }
+                                for j in 0..32 {
+                                    let w = &gu_data[(nf + r0 + j) * gu_rb..(nf + r0 + j + 1) * gu_rb];
+                                    for u in 0..cnt { u_tmp[j][u] = gu_dot(w, x4[u]); }
+                                }
+                            }
+                        }
+                        for u in 0..cnt {
+                            let dst_base = (pbase + u) * nf + r0;
+                            for j in 0..32 {
+                                let g = g_tmp[j][u] * gu_sc;
+                                let uv = u_tmp[j][u] * gu_sc;
+                                let up = if lb > 0.0 { lb * tanh(uv / lb) } else { uv };
+                                unsafe { *act_ptr.add(dst_base + j) = beta * tanh(g / beta) * sigmoid(g) * up; }
+                            }
+                        }
+                    } else {
+                        xq_refs.clear();
+                        xq_refs.extend(pairs.iter().map(|&(t, _)| xq_hn[t].as_slice()));
+                        g_buf.resize(32 * cnt, 0.0);
+                        u_buf.resize(32 * cnt, 0.0);
+                        let eval_strip = |base_r: usize, dst: &mut [f32]| {
+                            let slice = &gu_data[base_r * gu_rb..(base_r + 32) * gu_rb];
+                            if use_x8_gu && crate::cpu_moe::rows_x8_refs(gu_ty, slice, gu_rb, xq_refs, gu_sc, dst) {
+                                return;
+                            }
+                            for (j, slot) in dst.chunks_exact_mut(cnt).enumerate() {
+                                let w = &slice[j * gu_rb..(j + 1) * gu_rb];
+                                let mut t = 0;
+                                if let Some(f4) = gu_d4 {
+                                    while t + 4 <= cnt {
+                                        let v = f4(w, [xq_refs[t], xq_refs[t + 1], xq_refs[t + 2], xq_refs[t + 3]]);
+                                        for q in 0..4 { slot[t + q] = v[q] * gu_sc; }
+                                        t += 4;
+                                    }
+                                }
+                                if t + 3 == cnt && let Some(f3) = gu_d3 {
+                                    let v = f3(w, [xq_refs[t], xq_refs[t + 1], xq_refs[t + 2]]);
+                                    for q in 0..3 { slot[t + q] = v[q] * gu_sc; }
+                                    t += 3;
+                                } else if t + 2 == cnt && let Some(f2) = gu_d2 {
+                                    let v = f2(w, [xq_refs[t], xq_refs[t + 1]]);
+                                    for q in 0..2 { slot[t + q] = v[q] * gu_sc; }
+                                    t += 2;
+                                }
+                                for t in t..cnt { slot[t] = gu_dot(w, xq_refs[t]) * gu_sc; }
+                            }
+                        };
+                        eval_strip(r0, g_buf);
+                        eval_strip(nf + r0, u_buf);
+                        for u in 0..cnt {
+                            let dst_base = (pbase + u) * nf + r0;
+                            for j in 0..32 {
+                                let g = g_buf[j * cnt + u];
+                                let uv = u_buf[j * cnt + u];
+                                let up = if lb > 0.0 { lb * tanh(uv / lb) } else { uv };
+                                unsafe { *act_ptr.add(dst_base + j) = beta * tanh(g / beta) * sigmoid(g) * up; }
+                            }
+                        }
+                    }
+                },
+            );
+        }
+
+        // Step 3 (Pass 1.5): quantize all `total_pairs` hidden activations (serial when small to save rayon barrier).
+        let act_slice = &scr.act[..total_pairs * nf];
+        if total_pairs >= 16 {
+            scr.xq_act[..total_pairs].par_iter_mut().enumerate().for_each(|(p, dst)| {
+                crate::cpu_moe::quantize_q8k_into(&act_slice[p * nf..(p + 1) * nf], dst);
+            });
+        } else {
+            for p in 0..total_pairs {
+                crate::cpu_moe::quantize_q8k_into(&act_slice[p * nf..(p + 1) * nf], &mut scr.xq_act[p]);
+            }
+        }
+        let xq_act = &scr.xq_act[..total_pairs];
+
+        // Step 4 (Pass 2): fused down projection + weighted scatter-accumulate directly into `scr.cpu_acc`.
+        let dn_strips = n.div_ceil(32);
+        {
+            let acc_ptr = SyncMutPtr(scr.cpu_acc.as_mut_ptr());
+            (0..dn_strips).into_par_iter().for_each_init(
+                || (vec![0f32; nt * 32], Vec::<f32>::new(), Vec::<&[crate::cpu_moe::Q8K]>::new()),
+                |(acc, d_buf, xqa_refs), s| {
+                    let r0 = s * 32;
+                    let len = (n - r0).min(32);
+                    acc.fill(0.0);
+                    for ei in 0..n_miss {
+                        let (e, pbase, cnt) = meta[ei];
+                        let pairs = &by_e[e];
+                        let (dn_data, dn_sc) = dn_info[ei];
+                        if cnt <= 4 {
+                            let mut x4: [&[crate::cpu_moe::Q8K]; 4] = [&xq_act[pbase]; 4];
+                            let mut t_off = [0usize; 4];
+                            let mut w_sc = [0f32; 4];
+                            for u in 0..cnt {
+                                x4[u] = &xq_act[pbase + u];
+                                let (t, slot_j) = pairs[u];
+                                t_off[u] = t * 32;
+                                w_sc[u] = wts[t * k + slot_j] * dn_sc;
+                            }
+                            match cnt {
+                                1 => {
+                                    let (x0, to0, ws0) = (x4[0], t_off[0], w_sc[0]);
+                                    for j in 0..len {
+                                        let w = &dn_data[(r0 + j) * dn_rb..(r0 + j + 1) * dn_rb];
+                                        acc[to0 + j] += ws0 * dn_dot(w, x0);
+                                    }
+                                }
+                                2 if dn_d2.is_some() => {
+                                    let f2 = dn_d2.unwrap();
+                                    let a2 = [x4[0], x4[1]];
+                                    for j in 0..len {
+                                        let w = &dn_data[(r0 + j) * dn_rb..(r0 + j + 1) * dn_rb];
+                                        let v = f2(w, a2);
+                                        acc[t_off[0] + j] += w_sc[0] * v[0];
+                                        acc[t_off[1] + j] += w_sc[1] * v[1];
+                                    }
+                                }
+                                3 if dn_d3.is_some() => {
+                                    let f3 = dn_d3.unwrap();
+                                    let a3 = [x4[0], x4[1], x4[2]];
+                                    for j in 0..len {
+                                        let w = &dn_data[(r0 + j) * dn_rb..(r0 + j + 1) * dn_rb];
+                                        let v = f3(w, a3);
+                                        acc[t_off[0] + j] += w_sc[0] * v[0];
+                                        acc[t_off[1] + j] += w_sc[1] * v[1];
+                                        acc[t_off[2] + j] += w_sc[2] * v[2];
+                                    }
+                                }
+                                4 if dn_d4.is_some() => {
+                                    let f4 = dn_d4.unwrap();
+                                    for j in 0..len {
+                                        let w = &dn_data[(r0 + j) * dn_rb..(r0 + j + 1) * dn_rb];
+                                        let v = f4(w, x4);
+                                        acc[t_off[0] + j] += w_sc[0] * v[0];
+                                        acc[t_off[1] + j] += w_sc[1] * v[1];
+                                        acc[t_off[2] + j] += w_sc[2] * v[2];
+                                        acc[t_off[3] + j] += w_sc[3] * v[3];
+                                    }
+                                }
+                                _ => {
+                                    for j in 0..len {
+                                        let w = &dn_data[(r0 + j) * dn_rb..(r0 + j + 1) * dn_rb];
+                                        for u in 0..cnt {
+                                            acc[t_off[u] + j] += w_sc[u] * dn_dot(w, x4[u]);
+                                        }
+                                    }
+                                }
+                            }
+                        } else {
+                            xqa_refs.clear();
+                            xqa_refs.extend((0..cnt).map(|u| xq_act[pbase + u].as_slice()));
+                            d_buf.resize(len * cnt, 0.0);
+                            let slice = &dn_data[r0 * dn_rb..(r0 + len) * dn_rb];
+                            if !(use_x8_dn && len % 8 == 0 && crate::cpu_moe::rows_x8_refs(dn_ty, slice, dn_rb, xqa_refs, dn_sc, d_buf)) {
+                                for (j, slot) in d_buf.chunks_exact_mut(cnt).enumerate() {
+                                    let w = &slice[j * dn_rb..(j + 1) * dn_rb];
+                                    let mut t = 0;
+                                    if let Some(f4) = dn_d4 {
+                                        while t + 4 <= cnt {
+                                            let v = f4(w, [xqa_refs[t], xqa_refs[t + 1], xqa_refs[t + 2], xqa_refs[t + 3]]);
+                                            for q in 0..4 { slot[t + q] = v[q] * dn_sc; }
+                                            t += 4;
+                                        }
+                                    }
+                                    if t + 3 == cnt && let Some(f3) = dn_d3 {
+                                        let v = f3(w, [xqa_refs[t], xqa_refs[t + 1], xqa_refs[t + 2]]);
+                                        for q in 0..3 { slot[t + q] = v[q] * dn_sc; }
+                                        t += 3;
+                                    } else if t + 2 == cnt && let Some(f2) = dn_d2 {
+                                        let v = f2(w, [xqa_refs[t], xqa_refs[t + 1]]);
+                                        for q in 0..2 { slot[t + q] = v[q] * dn_sc; }
+                                        t += 2;
+                                    }
+                                    for t in t..cnt { slot[t] = dn_dot(w, xqa_refs[t]) * dn_sc; }
+                                }
+                            }
+                            for u in 0..cnt {
+                                let (t, slot_j) = pairs[u];
+                                let wt = wts[t * k + slot_j];
+                                let to = t * 32;
+                                for j in 0..len {
+                                    acc[to + j] += wt * d_buf[j * cnt + u];
+                                }
+                            }
+                        }
+                    }
+                    for t in 0..nt {
+                        unsafe {
+                            std::ptr::copy_nonoverlapping(acc.as_ptr().add(t * 32), acc_ptr.add(t * n + r0), len);
+                        }
+                    }
+                },
+            );
+        }
+    }
+
+    /// The routed experts of a prompt chunk or speculative verify batch in a pool layer:
+    /// - Resident VRAM experts run on GPU (zero PCIe weight copy).
+    /// - High-multiplicity misses (`cnt >= stage_thresh`) stage into pool staging slots on GPU.
+    /// - Low-multiplicity misses (and ALL misses during `verify_forward` or 0-slot layouts on <6 GiB cards)
+    ///   run in parallel on CPU (`dot1/2/3/4` / `rows_x8_refs` VNNI-256) while GPU computes residents,
+    ///   then add the small `nt × n` CPU partial sum into `pf.acc_buf`.
     fn prefill_ffn_pool(&self, be: &dyn Backend, m: &Inkling2Model, ip: usize, nt: usize, small: bool, h: u64) -> Result<bool> {
-        use super::pool::STAGE;
         let (c, ml, l) = (&m.cfg, &m.layers[ip], &self.layers[ip]);
         let pool = self.pool.as_ref().unwrap();
         let pl = pool.layer(ip).unwrap();
+        let has_room = pool.has_room(ip);
+        let stage_n = pool.stage_count(pl);
         let pf = self.pf.as_ref().unwrap();
         let (p, buf_o) = (pf.p, pf.buf.addr());
         let (n, nf, k) = (c.n_embd, c.n_ff_exp, c.n_used);
         let ((gt, gr, gc), (dt, dr, dc)) = (pl.gu, pl.dn);
         let (base, stride) = pool.base(pl);
         let (dn_base, st0) = (base + pl.dn_off as u64, pool.stage(pl));
-        let use_gemm = !small && gc % 64 == 0 && dc % 64 == 0;
-        if use_gemm || gt.float_x() {
+        let use_gemm = has_room && !small && gc % 64 == 0 && dc % 64 == 0;
+        if !has_room || use_gemm || gt.float_x() {
             be.rms_norm(h, n, l.ffn_norm.addr(), p.hn, n, n, nt, c.eps)?;
         } else {
             be.rms_norm_q(h, n, l.ffn_norm.addr(), p.hn, n, n, nt, c.eps, p.xh, 0)?;
@@ -1742,12 +2265,24 @@ impl Device {
         let mut slot = vec![-1i32; c.n_expert];
         let (mut resident, mut missing) = (vec![], vec![]);
         for e in (0..c.n_expert).filter(|&e| !by_e[e].is_empty()) {
-            slot[e] = pool.slot(ip, e);
+            slot[e] = if has_room { pool.slot(ip, e) } else { -1 };
             if slot[e] >= 0 { resident.push(e) } else { missing.push(e) }
         }
-        // Staging copies go on the copy queue (`Backend::htod_side`) into `st0 + first..`, and return its mark. The
-        // copy queue first waits for the kernels queued so far, which may still read those slots (an earlier round or
-        // layer run).
+        // Threshold (tokens hitting a missing expert) above which staging over PCIe beats CPU `rows_x8`.
+        // On <6 GiB cards (often PCIe Gen3 x4), verify batches (`small`) NEVER stage, and prefill only stages
+        // high-multiplicity experts (>= 32 tokens) while CPU evaluates the rest in parallel with GPU residents.
+        let stage_thresh = match std::env::var("STRATA_INK_STAGE_THRESH").ok().and_then(|v| v.parse::<usize>().ok()) {
+            Some(v) => v,
+            None if self.small_vram => if small { usize::MAX } else { 32 },
+            None => 0,
+        };
+        let (gpu_stage, cpu_miss): (Vec<usize>, Vec<usize>) = if !has_room || stage_n == 0 {
+            (Vec::new(), missing)
+        } else if stage_thresh == 0 {
+            (missing, Vec::new())
+        } else {
+            missing.into_iter().partition(|&e| by_e[e].len() >= stage_thresh)
+        };
         let stage = |round: &[usize], first: usize, slot: &mut [i32]| -> Result<usize> {
             be.side_waits(be.main_mark()?)?;
             for (j, &e) in round.iter().enumerate() {
@@ -1756,8 +2291,121 @@ impl Device {
             }
             be.side_mark()
         };
+        // Fast hybrid path: queue GPU residents (+ any high-multiplicity gpu_stage) asynchronously, then run
+        // cpu_miss on the CPU cores in parallel, and finally merge the small `nt * n` CPU partial sum on GPU.
+        if !cpu_miss.is_empty() {
+            let mut cpu_miss = cpu_miss;
+            let hn: Vec<f32> = be.get(&pf.buf, ((p.hn - buf_o) / 4) as usize, nt * n)?;
+            let wts: Vec<f32> = be.get(&pf.buf, ((p.wts - buf_o) / 4) as usize, nt * k)?;
+            let mut gpu_wrote_acc = false;
+            if has_room && (!resident.is_empty() || !gpu_stage.is_empty()) {
+                if !use_gemm {
+                    // Small / verify path: stage only if gpu_stage fits in staging slots (empty under default small_vram).
+                    if !gpu_stage.is_empty() && gpu_stage.len() <= stage_n {
+                        let mark = stage(&gpu_stage, 0, &mut slot)?;
+                        be.main_waits(mark)?;
+                    } else if !gpu_stage.is_empty() {
+                        cpu_miss.extend(gpu_stage);
+                    }
+                    let sids: Vec<i32> = ids.iter().map(|&e| slot[e as usize]).collect();
+                    let wts_gpu: Vec<f32> = wts.iter().zip(&sids).map(|(&w, &s)| if s >= 0 { w } else { 0.0 }).collect();
+                    be.put(&sids, &pf.buf, ((p.ids - buf_o) / 4) as usize)?;
+                    be.put(&wts_gpu, &pf.buf, ((p.wts - buf_o) / 4) as usize)?;
+                    let xh_tok_floats = (n + n.div_ceil(32) * 4).div_ceil(16) * 4;
+                    for tok0 in (0..nt).step_by(16) {
+                        let (bt, ids_a) = ((nt - tok0).min(16), p.ids + (4 * tok0 * k) as u64);
+                        let np = bt * k;
+                        let gsc_a = if gu_sc != 0 { p.gsc + f(tok0 * k) } else { 0 };
+                        let (hn_a, xh_a, acc_a) = (p.hn + f(tok0 * n), p.xh + f(tok0 * xh_tok_floats), pf.acc_buf.addr() + f(tok0 * n));
+                        be.moe_gemv(gt, gr, gc, base, stride, ids_a, np, hn_a, n, k, p.y, None, xh_a)?;
+                        if dt.float_x() || nf % 32 != 0 {
+                            be.situ(p.y, nf, np, gsc_a, c.situ_beta, c.situ_linear_beta)?;
+                            be.moe_gemv(dt, dr, dc, dn_base, stride, ids_a, np, p.y, 2 * nf, 1, p.d, None, 0)?;
+                        } else {
+                            be.situ_q(p.y, nf, np, gsc_a, c.situ_beta, c.situ_linear_beta, p.xq)?;
+                            be.moe_gemv(dt, dr, dc, dn_base, stride, ids_a, np, p.y, 2 * nf, 1, p.d, None, p.xq)?;
+                        }
+                        be.ink_ffn_sum_n(acc_a, p.d, p.wts + f(tok0 * k), k, n, bt, 0)?;
+                    }
+                    gpu_wrote_acc = true;
+                } else {
+                    use crate::backend::GEMM_BM;
+                    let half = (stage_n / 2).max(1);
+                    let mut groups: Vec<Vec<usize>> = vec![resident];
+                    groups.extend(gpu_stage.chunks(half).map(|r| r.to_vec()));
+                    let rounds = groups.len() - 1;
+                    let mut ready = vec![0usize; rounds];
+                    let np_gpu: usize = groups.iter().flatten().map(|&e| by_e[e].len()).sum();
+                    if np_gpu > 0 {
+                        let mut xrow = Vec::with_capacity(np_gpu);
+                        let mut inv = vec![0i32; nt * k];
+                        let mut wts_gpu = vec![0f32; nt * k];
+                        let mut gsc_rows = Vec::with_capacity(np_gpu);
+                        let mut rows = vec![(0usize, 0usize); c.n_expert];
+                        for &e in groups.iter().flatten() {
+                            rows[e] = (xrow.len(), by_e[e].len());
+                            for &(t, j) in &by_e[e] {
+                                inv[t * k + j] = xrow.len() as i32;
+                                wts_gpu[t * k + j] = wts[t * k + j];
+                                xrow.push(t as i32);
+                                if !ml.gu_scale.is_empty() { gsc_rows.push(ml.gu_scale[e]); }
+                            }
+                        }
+                        let max_tiles = groups.iter().flatten().map(|&e| by_e[e].len().div_ceil(GEMM_BM)).sum::<usize>();
+                        let dn_off = 16 * max_tiles;
+                        let xr_off = 2 * dn_off;
+                        let inv_off = xr_off + 4 * np_gpu;
+                        ensure!(inv_off + 4 * nt * k <= pf.meta.len(), "prefill meta overflow");
+                        be.put(&xrow, &pf.meta, xr_off / 4)?;
+                        be.put(&inv, &pf.meta, inv_off / 4)?;
+                        be.put(&wts_gpu, &pf.buf, ((p.wts - buf_o) / 4) as usize)?;
+                        let gsc_a = if !gsc_rows.is_empty() { be.put(&gsc_rows, &pf.buf, ((p.gsc - buf_o) / 4) as usize)?; p.gsc } else { 0 };
+                        let ma = pf.meta.addr();
+                        for (gi, g) in groups.iter().enumerate() {
+                            if gi == 1 { for i in 0..rounds.min(2) { ready[i] = stage(&groups[1 + i], (i % 2) * half, &mut slot)?; } }
+                            if gi > 0 { be.main_waits(ready[gi - 1])?; }
+                            let (mut tg, mut td) = (vec![], vec![]);
+                            for &e in g {
+                                let (m0, cnt) = rows[e];
+                                let at = slot[e] as u64 * stride as u64;
+                                for a in (0..cnt).step_by(GEMM_BM) {
+                                    let tag = (m0 + a) as u64 | ((GEMM_BM.min(cnt - a) as u64) << 32);
+                                    tg.extend([base + at, tag]);
+                                    td.extend([dn_base + at, tag]);
+                                }
+                            }
+                            if tg.is_empty() { continue; }
+                            be.put(&tg, &pf.meta, 0)?;
+                            be.put(&td, &pf.meta, dn_off / 8)?;
+                            let (r0, r1) = (rows[g[0]].0, g.iter().map(|&e| rows[e].0 + rows[e].1).max().unwrap());
+                            be.gemm(gt, gr, gc, ma, tg.len() / 2, p.hn, n, nt, ma + xr_off as u64, p.y, 2 * nf, 0)?;
+                            be.situ(p.y + f(r0 * 2 * nf), nf, r1 - r0, if gsc_a != 0 { gsc_a + f(r0) } else { 0 }, c.situ_beta, c.situ_linear_beta)?;
+                            be.gemm(dt, dr, dc, ma + dn_off as u64, td.len() / 2, p.y, 2 * nf, np_gpu, 0, p.d, n, 0)?;
+                            if gi > 0 && gi + 1 < rounds { ready[gi + 1] = stage(&groups[gi + 2], ((gi - 1) % 2) * half, &mut slot)?; }
+                        }
+                        be.memset(&pf.acc_buf)?;
+                        be.moe_combine_seq(pf.acc_buf.addr(), p.d, p.wts, ma + inv_off as u64, k, 0, 0, n, nt)?;
+                        gpu_wrote_acc = true;
+                    }
+                }
+            }
+            // CPU evaluates `cpu_miss` on Rayon while GPU runs residents above.
+            let t_cpu = std::time::Instant::now();
+            let mut scr = self.cpu_scr.borrow_mut();
+            Self::eval_cpu_misses(&mut scr, ml, c, &cpu_miss, &by_e, &hn, &wts, nt);
+            m.lap(6, t_cpu);
+            let cpu_acc = &scr.cpu_acc[..nt * n];
+            if gpu_wrote_acc {
+                be.put(cpu_acc, &pf.buf, ((p.acc2 - buf_o) / 4) as usize)?;
+                be.add(pf.acc_buf.addr(), p.acc2, nt * n)?;
+            } else {
+                be.put(cpu_acc, &pf.acc_buf, 0)?;
+            }
+            return Ok(true);
+        }
+        let missing = gpu_stage;
         if !use_gemm {
-            if missing.len() > STAGE { return Ok(false); }
+            if missing.len() > stage_n { return Ok(false); }
             if !missing.is_empty() { let m = stage(&missing, 0, &mut slot)?; be.main_waits(m)?; }
             let sids: Vec<i32> = ids.iter().map(|&e| slot[e as usize]).collect();
             be.put(&sids, &pf.buf, ((p.ids - buf_o) / 4) as usize)?;
@@ -1783,9 +2431,9 @@ impl Device {
         // Groups: the residents, then one per round of misses. The rounds alternate between the two halves of the
         // staging slots: while the kernels run on one half, the copy queue fills the other, and the residents run
         // while the first two rounds copy in.
-        const HALF: usize = STAGE / 2;
+        let half = (stage_n / 2).max(1);
         let mut groups: Vec<Vec<usize>> = vec![resident];
-        groups.extend(missing.chunks(HALF).map(|r| r.to_vec()));
+        groups.extend(missing.chunks(half).map(|r| r.to_vec()));
         let rounds = groups.len() - 1;
         let mut ready = vec![0usize; rounds];
         let np = nt * k;
@@ -1811,7 +2459,7 @@ impl Device {
         for (gi, g) in groups.iter().enumerate() {
             // The first two rounds are staged once the residents' kernels are queued: the host's part of a copy (into
             // the pinned ring) then runs while the card works.
-            if gi == 1 { for i in 0..rounds.min(2) { ready[i] = stage(&groups[1 + i], (i % 2) * HALF, &mut slot)?; } }
+            if gi == 1 { for i in 0..rounds.min(2) { ready[i] = stage(&groups[1 + i], (i % 2) * half, &mut slot)?; } }
             if gi > 0 { be.main_waits(ready[gi - 1])?; }
             let (mut tg, mut td) = (vec![], vec![]);
             for &e in g {
@@ -1831,7 +2479,7 @@ impl Device {
             be.situ(p.y + f(r0 * 2 * nf), nf, r1 - r0, if gsc_a != 0 { gsc_a + f(r0) } else { 0 }, c.situ_beta, c.situ_linear_beta)?;
             be.gemm(dt, dr, dc, ma + dn_off as u64, td.len() / 2, p.y, 2 * nf, np, 0, p.d, n, 0)?;
             // Round r + 2 takes this round's half once the kernels above are done with it (`stage` waits for them).
-            if gi > 0 && gi + 1 < rounds { ready[gi + 1] = stage(&groups[gi + 2], ((gi - 1) % 2) * HALF, &mut slot)?; }
+            if gi > 0 && gi + 1 < rounds { ready[gi + 1] = stage(&groups[gi + 2], ((gi - 1) % 2) * half, &mut slot)?; }
         }
         be.memset(&pf.acc_buf)?;
         be.moe_combine_seq(pf.acc_buf.addr(), p.d, p.wts, ma + inv_off as u64, k, 0, 0, n, nt)?;
@@ -2006,14 +2654,16 @@ impl Device {
         let gsc_a = if gu_sc != 0 { s.ids + f(2 * k) } else { 0 };
         be.ink_route(s.rlogits, pl.bias.addr(), s.ids, s.wc, gu_sc, dn_sc, gsc_a, c.n_expert, k, c.exp_scale, 1)?;
         be.ink_slots(s.ids, s.wc, pl.table_dev.addr(), slots, s.wh, s.hn, mb, n, pool.worker.layout.h, s.step, k)?;
-        let ((gt, gr, gc), (dt, dr, dc)) = (pl.gu, pl.dn);
-        be.moe_gemv(gt, gr, gc, base, stride, slots, k, s.hn, n, k, s.y, None, s.xh)?;
-        if dt.float_x() {
-            be.situ(s.y, nf, k, gsc_a, c.situ_beta, c.situ_linear_beta)?;
-            be.moe_gemv(dt, dr, dc, base + pl.dn_off as u64, stride, slots, k, s.y, 2 * nf, 1, s.d, None, 0)?;
-        } else {
-            be.situ_q(s.y, nf, k, gsc_a, c.situ_beta, c.situ_linear_beta, s.xq)?;
-            be.moe_gemv(dt, dr, dc, base + pl.dn_off as u64, stride, slots, k, s.y, 2 * nf, 1, s.d, None, s.xq)?;
+        if base != 0 {
+            let ((gt, gr, gc), (dt, dr, dc)) = (pl.gu, pl.dn);
+            be.moe_gemv(gt, gr, gc, base, stride, slots, k, s.hn, n, k, s.y, None, s.xh)?;
+            if dt.float_x() {
+                be.situ(s.y, nf, k, gsc_a, c.situ_beta, c.situ_linear_beta)?;
+                be.moe_gemv(dt, dr, dc, base + pl.dn_off as u64, stride, slots, k, s.y, 2 * nf, 1, s.d, None, 0)?;
+            } else {
+                be.situ_q(s.y, nf, k, gsc_a, c.situ_beta, c.situ_linear_beta, s.xq)?;
+                be.moe_gemv(dt, dr, dc, base + pl.dn_off as u64, stride, slots, k, s.y, 2 * nf, 1, s.d, None, s.xq)?;
+            }
         }
         be.ink_ffn_sum_mb(s.acc, s.d, s.wh, k, n, mb, pool.worker.layout.y, s.step, slots)?;
         be.ink_conv(s.acc, self.layers[ip].convs[3].addr(), 0, hist3, s.acc, n, nc, hd)?;

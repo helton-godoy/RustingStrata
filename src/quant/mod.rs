@@ -677,8 +677,25 @@ static UE4M3_LUT: [f32; 256] = {
     t
 };
 
+/// 16-byte aligned 4-lane broadcast LUT of `UE4M3_LUT` (4 KiB, L1-resident) so SIMD kernels load `[d, d, d, d]`
+/// directly on load ports with zero `vshufps` and zero `vgatherdps`.
+#[derive(Clone, Copy)]
+#[repr(C, align(16))]
+pub struct Ue4m3x4(pub [f32; 4]);
+
+pub static UE4M3_X4: [Ue4m3x4; 256] = {
+    let mut t = [Ue4m3x4([0.0; 4]); 256];
+    let mut i = 0usize;
+    while i < 256 {
+        let v = UE4M3_LUT[i];
+        t[i] = Ue4m3x4([v, v, v, v]);
+        i += 1;
+    }
+    t
+};
+
 /// An unsigned E4M3 scale byte, halved (llama.cpp `ggml_ue4m3_to_fp32`); 0x7F (NaN) reads as 0.
-#[inline]
+#[inline(always)]
 pub fn ue4m3(x: u8) -> f32 { UE4M3_LUT[x as usize] }
 
 pub(crate) fn unpack_mxfp4(b: &[u8], mut emit: impl FnMut(usize, i16, f32, f32)) {

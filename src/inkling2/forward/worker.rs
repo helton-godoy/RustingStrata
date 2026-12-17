@@ -4,7 +4,7 @@
 //! `ink_ffn_sum_mb` waits for the done flag only after a miss.
 use super::*;
 use crate::backend::{Backend, Buf};
-use crate::cpu_worker::{DONE, IDS, Mailbox, REQ, SKIP, read_wc};
+use crate::cpu_worker::{DONE, IDS, Mailbox, REQ, SKIP, read_wc, wait_req_hot};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering, fence};
 use std::sync::{Arc, mpsc};
 use std::thread::JoinHandle;
@@ -43,34 +43,126 @@ impl InkWorker {
             .thread_name(|i| format!("inkling-experts-{i}")).build()?;
         let thread = std::thread::Builder::new().name("inkling-cpu-experts".into()).spawn(move || pool.install(move || {
             let w = |i: usize| (host + 4 * i) as *mut u32;
-            let ne = cfg.n_expert;
+            let (ne, nf, n, k_max) = (cfg.n_expert, cfg.n_ff_exp, lay.n, lay.k);
+            let (beta, lb) = (cfg.situ_beta, cfg.situ_linear_beta);
+            // Pre-allocated scratch reused across every layer run and token (zero heap allocations on hot path).
+            let mut v_buf = vec![0u32; (3 * k_max).next_multiple_of(4)];
+            let mut h_u32 = vec![0u32; n.next_multiple_of(4)];
+            let mut h_f32 = vec![0f32; n];
+            let mut xq_h: Vec<crate::cpu_moe::Q8K> = Vec::with_capacity(n.div_ceil(256));
+            let mut act = vec![0f32; k_max * nf];
+            let mut xq_act: Vec<Vec<crate::cpu_moe::Q8K>> = (0..k_max).map(|_| Vec::with_capacity(nf.div_ceil(256))).collect();
+            let mut mix = vec![0f32; n];
+            let mut list: Vec<(Mat<'static>, Mat<'static>, f32, f32)> = Vec::with_capacity(k_max);
+            let cpu_ref = std::env::var_os("STRATA_CPU_REF").is_some();
+            // Default ON (A/B proved -3.4 ms/tok on InkWorker without hurting TDP); STRATA_INK_WAIT_HOT=0 disables.
+            let wait_hot = std::env::var("STRATA_INK_WAIT_HOT").map_or(true, |v| v != "0");
+            // Strictly opt-in cold-miss cap (0 = off / 100% lossless default).
+            let max_cpu_miss: usize = std::env::var("STRATA_INK_MAX_CPU_MISS").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
             while let Ok(seq) = rx.recv() {
                 for &(il, ip) in &runs {
                     let at = |o: usize| w(il * lay.stride + o);
-                    // A newer seq anywhere: the GPU moved on without waiting for this one.
-                    let ahead = |v: u32| v != 0 && (v.wrapping_sub(seq) as i32) >= 0;
-                    let mut r;
-                    while { r = unsafe { at(REQ).read_volatile() }; r != seq } {
-                        if st.load(Ordering::Relaxed) { return; }
-                        if ahead(r) || ahead(unsafe { at(SKIP).read_volatile() }) { break; }
-                        std::hint::spin_loop();
-                    }
+                    let r = if wait_hot {
+                        let base = il * lay.stride;
+                        match wait_req_hot(
+                            seq,
+                            || unsafe { ((host + 4 * (base + REQ)) as *const u32).read_volatile() },
+                            || unsafe { ((host + 4 * (base + SKIP)) as *const u32).read_volatile() },
+                            &st,
+                        ) {
+                            Some(v) => v,
+                            None => return,
+                        }
+                    } else {
+                        let ahead = |v: u32| v != 0 && (v.wrapping_sub(seq) as i32) >= 0;
+                        let mut r;
+                        while { r = unsafe { at(REQ).read_volatile() }; r != seq } {
+                            if st.load(Ordering::Relaxed) { return; }
+                            if ahead(r) || ahead(unsafe { at(SKIP).read_volatile() }) { break; }
+                            std::hint::spin_loop();
+                        }
+                        r
+                    };
                     if r != seq { continue; }
                     fence(Ordering::SeqCst);
                     let t0 = std::time::Instant::now();
-                    let k = lay.k;
-                    let mut v = vec![0u32; (3 * k).next_multiple_of(4)];
-                    unsafe { read_wc(at(IDS), &mut v) };
-                    let mut h = vec![0u32; lay.n.next_multiple_of(4)];
-                    unsafe { read_wc(at(lay.h), &mut h) };
-                    let h: Vec<f32> = h[..lay.n].iter().map(|&b| f32::from_bits(b)).collect();
+                    unsafe { read_wc(at(IDS), &mut v_buf) };
+                    unsafe { read_wc(at(lay.h), &mut h_u32) };
+                    for (dst, &bits) in h_f32.iter_mut().zip(&h_u32[..n]) { *dst = f32::from_bits(bits); }
                     let ex = experts[ip].as_ref().expect("a mailbox run of a layer without host experts");
-                    let list: Vec<_> = (0..k).filter(|&j| (v[2 * k + j] as i32) < 0).map(|j| {
-                        let e = v[j] as usize;
-                        (ex.gate_up.expert_host(e, ne), ex.down.expert_host(e, ne), f32::from_bits(v[k + j]), ex.gu_scale[e])
-                    }).collect();
-                    let y = run_experts(&list, &h, &cfg);
-                    unsafe { std::ptr::copy_nonoverlapping(y.as_ptr(), at(lay.y) as *mut f32, lay.n) };
+                    list.clear();
+                    for j in 0..k_max {
+                        if (v_buf[2 * k_max + j] as i32) < 0 {
+                            let e = v_buf[j] as usize;
+                            list.push((ex.gate_up.expert_host(e, ne), ex.down.expert_host(e, ne), f32::from_bits(v_buf[k_max + j]), ex.gu_scale[e]));
+                        }
+                    }
+                    if max_cpu_miss > 0 && list.len() > max_cpu_miss {
+                        list.sort_by(|a, b| b.2.abs().total_cmp(&a.2.abs()));
+                        list.truncate(max_cpu_miss);
+                    }
+                    let m_cnt = list.len();
+                    let fast = !cpu_ref && m_cnt > 0 && nf % 32 == 0
+                        && list[0].0.gpu.is_none() && list[0].1.gpu.is_none()
+                        && n % list[0].0.ty.block_elems() == 0 && nf % list[0].1.ty.block_elems() == 0;
+                    if fast
+                        && let (Some(gu_dot), Some(dn_dot)) = (crate::cpu_moe::int_dot(list[0].0.ty), crate::cpu_moe::int_dot(list[0].1.ty))
+                    {
+                        let gu_rb = list[0].0.ty.row_bytes(n as u64);
+                        let dn_rb = list[0].1.ty.row_bytes(nf as u64);
+                        // Quantize activation h ONCE for all missed experts.
+                        crate::cpu_moe::quantize_q8k_into(&h_f32, &mut xq_h);
+                        let xq_ref = &xq_h[..];
+                        let list_ref = &list[..m_cnt];
+                        // Pass 1: fused gate_up + situ in 32-row contiguous sequential bursts (optimal L2 stream prefetch).
+                        act[..m_cnt * nf].par_chunks_mut(32).enumerate().for_each(|(c, out)| {
+                            let base_idx = c * 32;
+                            let ei = base_idx / nf;
+                            let r0 = base_idx % nf;
+                            let len = out.len();
+                            let (gu, _, _, gs) = list_ref[ei];
+                            let sc = gu.scale * gs;
+                            let mut g_tmp = [0f32; 32];
+                            let mut u_tmp = [0f32; 32];
+                            for j in 0..len {
+                                let row = r0 + j;
+                                g_tmp[j] = gu_dot(&gu.data[row * gu_rb..(row + 1) * gu_rb], xq_ref) * sc;
+                            }
+                            for j in 0..len {
+                                let row = nf + r0 + j;
+                                u_tmp[j] = gu_dot(&gu.data[row * gu_rb..(row + 1) * gu_rb], xq_ref) * sc;
+                            }
+                            for j in 0..len {
+                                let (g, u) = (g_tmp[j], u_tmp[j]);
+                                let up = if lb > 0.0 { lb * tanh(u / lb) } else { u };
+                                out[j] = beta * tanh(g / beta) * sigmoid(g) * up;
+                            }
+                        });
+                        // Quantize m_cnt small (1152-elem) hidden activations directly (~3 us total, avoiding 48 extra rayon barriers).
+                        for ei in 0..m_cnt {
+                            crate::cpu_moe::quantize_q8k_into(&act[ei * nf..(ei + 1) * nf], &mut xq_act[ei]);
+                        }
+                        let xq_acts = &xq_act[..m_cnt];
+                        // Pass 2: fused down + weighted accumulation directly into `mix` (zero intermediate buffer).
+                        mix.par_chunks_mut(32).enumerate().for_each(|(c, out)| {
+                            let r0 = c * 32;
+                            let len = out.len();
+                            let mut acc = [0f32; 32];
+                            for (ei, &(_, dn, wt, _)) in list_ref.iter().enumerate() {
+                                let xqa = &xq_acts[ei][..];
+                                let wsc = wt * dn.scale;
+                                for j in 0..len {
+                                    let row = r0 + j;
+                                    acc[j] += wsc * dn_dot(&dn.data[row * dn_rb..(row + 1) * dn_rb], xqa);
+                                }
+                            }
+                            out.copy_from_slice(&acc[..len]);
+                        });
+                        unsafe { std::ptr::copy_nonoverlapping(mix.as_ptr(), at(lay.y) as *mut f32, n) };
+                    } else {
+                        let y = run_experts(&list, &h_f32, &cfg);
+                        unsafe { std::ptr::copy_nonoverlapping(y.as_ptr(), at(lay.y) as *mut f32, n) };
+                    }
                     fence(Ordering::SeqCst);
                     unsafe { at(DONE).write_volatile(seq) };
                     fence(Ordering::SeqCst);

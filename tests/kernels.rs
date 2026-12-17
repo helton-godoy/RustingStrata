@@ -2789,3 +2789,95 @@ fn ink_prefill_and_batch_match_decode() {
         assert!(rel_l2(&down::<f32>(gpu, &dacc0), &want_sum_null) < 1e-6, "{bk} ink_ffn_sum_n null");
     }
 }
+
+/// Valida `gemv_rows` e `gemv_rows_n` (com e sem `xq` pré-quantizado, 1 e 2 tokens) contra `gemv` completo
+/// em todos os backends disponíveis (CUDA e Vulkan), sem depender de GGUF externo.
+#[test]
+fn gemv_rows_matches_gemv() {
+    let (rows, cols) = (512usize, 512usize);
+    let ids: Vec<i32> = vec![0, 3, 17, 63, 64, 127, 255, 300, 511];
+    let x1 = xs(cols);
+    let x2 = xs(cols + 19)[19..].to_vec();
+    let x12 = [x1.clone(), x2.clone()].concat();
+
+    // Constrói pesos sintéticos Q8_0 (34 B / 32 elem) e Q4_K (144 B / 256 elem) bem condicionados.
+    let mut state = 0x9e37_79b9_7f4a_7c15u64;
+    let mut next_u8 = || -> u8 {
+        state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        (state >> 56) as u8
+    };
+    let make_q8_0 = |next_u8: &mut dyn FnMut() -> u8| -> Vec<u8> {
+        let rb = GgmlType::Q8_0.row_bytes(cols as u64);
+        let mut raw = vec![0u8; rows * rb];
+        for r in 0..rows {
+            for b in 0..(cols / 32) {
+                let off = r * rb + b * 34;
+                let d = half::f16::from_f32(0.01 + (next_u8() as f32) * 0.0005);
+                raw[off..off + 2].copy_from_slice(&d.to_le_bytes());
+                for j in 0..32 { raw[off + 2 + j] = ((next_u8() as i16) - 128) as i8 as u8; }
+            }
+        }
+        raw
+    };
+    let make_q4_k = |next_u8: &mut dyn FnMut() -> u8| -> Vec<u8> {
+        let rb = GgmlType::Q4K.row_bytes(cols as u64);
+        let mut raw = vec![0u8; rows * rb];
+        for r in 0..rows {
+            for sb in 0..(cols / 256) {
+                let off = r * rb + sb * 144;
+                let d = half::f16::from_f32(0.02 + (next_u8() as f32) * 0.0003);
+                let dm = half::f16::from_f32(0.005 + (next_u8() as f32) * 0.0001);
+                raw[off..off + 2].copy_from_slice(&d.to_le_bytes());
+                raw[off + 2..off + 4].copy_from_slice(&dm.to_le_bytes());
+                for j in 4..144 { raw[off + j] = next_u8(); }
+            }
+        }
+        raw
+    };
+    let cases = [
+        (GgmlType::Q8_0, make_q8_0(&mut next_u8)),
+        (GgmlType::Q4K, make_q4_k(&mut next_u8)),
+    ];
+
+    for (bk, gpu) in common::backends() {
+        let gpu = &*gpu;
+        let d_ids = up(gpu, &ids);
+        let d_x1 = up(gpu, &x1);
+        let d_x2 = up(gpu, &x2);
+        let d_x12 = up(gpu, &x12);
+        let d_xq1 = gpu.zeros::<u8>(cols * 9 / 8).unwrap();
+        gpu.quant_xq(d_x1.addr(), cols, cols, 1, d_xq1.addr()).unwrap();
+
+        for (ty, raw) in &cases {
+            let t = Tensor { ty: *ty, rows, cols, data: raw, scale: 1.0 };
+            let gw = gpu.upload(&t).unwrap();
+            let d_full1 = gpu.zeros::<f32>(rows).unwrap();
+            let d_full2 = gpu.zeros::<f32>(rows).unwrap();
+            gpu.gemv(&gw, d_x1.addr(), d_full1.addr()).unwrap();
+            gpu.gemv(&gw, d_x2.addr(), d_full2.addr()).unwrap();
+            let full1 = down::<f32>(gpu, &d_full1);
+            let full2 = down::<f32>(gpu, &d_full2);
+            let want1: Vec<f32> = ids.iter().map(|&i| full1[i as usize]).collect();
+            let want2: Vec<f32> = ids.iter().map(|&i| full2[i as usize]).collect();
+
+            // 1. gemv_rows (xq = 0, nt = 1)
+            let d_sub = gpu.zeros::<f32>(ids.len()).unwrap();
+            gpu.gemv_rows(&gw, d_x1.addr(), d_ids.addr(), ids.len(), d_sub.addr()).unwrap();
+            let got1 = down::<f32>(gpu, &d_sub);
+            assert!(rel_l2(&got1, &want1) < 1e-6, "{bk} {} gemv_rows mismatch: got={got1:?} want={want1:?}", ty.name());
+
+            // 2. gemv_rows_n com xq pré-quantizado (caminho Qwen 4 hc_head + shortlist)
+            let d_sub_q = gpu.zeros::<f32>(ids.len()).unwrap();
+            gpu.gemv_rows_n(&gw, d_x1.addr(), cols, d_xq1.addr(), d_ids.addr(), ids.len(), d_sub_q.addr(), 1).unwrap();
+            let got1q = down::<f32>(gpu, &d_sub_q);
+            assert!(rel_l2(&got1q, &want1) < 1e-6, "{bk} {} gemv_rows_n(xq) mismatch", ty.name());
+
+            // 3. gemv_rows_n multi-token (nt = 2, caminho DFlash)
+            let d_sub2 = gpu.zeros::<f32>(2 * ids.len()).unwrap();
+            gpu.gemv_rows_n(&gw, d_x12.addr(), cols, 0, d_ids.addr(), ids.len(), d_sub2.addr(), 2).unwrap();
+            let got12 = down::<f32>(gpu, &d_sub2);
+            assert!(rel_l2(&got12[..ids.len()], &want1) < 1e-6, "{bk} {} gemv_rows_n(nt=2,t=0)", ty.name());
+            assert!(rel_l2(&got12[ids.len()..], &want2) < 1e-6, "{bk} {} gemv_rows_n(nt=2,t=1)", ty.name());
+        }
+    }
+}

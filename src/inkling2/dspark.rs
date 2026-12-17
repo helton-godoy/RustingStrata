@@ -163,7 +163,9 @@ impl DsparkDrafter {
         let mask_embd = f32s(g_ref, "mask_embd.weight")?;
         ensure!(mask_embd.len() >= n_embd && mask_embd.len() % n_embd == 0, "dspark: mask_embd.weight len {} is not rows of {n_embd}", mask_embd.len());
         let output_norm = f32s(g_ref, "output_norm.weight")?;
-        let joint_proj = host_mat(g_ref, "joint_proj.weight")?;
+        let cpu_only = std::env::var("STRATA_DSPARK_CPU").is_ok_and(|v| v != "0");
+        let load_mat = |name: &str| if cpu_only { host_mat(g_ref, name) } else { Mat::load(g_ref, name) };
+        let joint_proj = load_mat("joint_proj.weight")?;
         let joint_proj_b = f32s(g_ref, "joint_proj.bias")?;
         let markov_head = if g_ref.tensors.contains_key("markov_w2.weight") {
             let (w2, bias) = (host_mat(g_ref, "markov_w2.weight")?, f32s(g_ref, "markov_w2.bias")?);
@@ -172,7 +174,7 @@ impl DsparkDrafter {
             MarkovHead::Logits { w2, bias, gpu: std::sync::OnceLock::new() }
         } else {
             MarkovHead::HiddenOut {
-                weight: host_mat(g_ref, "dspark_hidden_out.weight")?,
+                weight: load_mat("dspark_hidden_out.weight")?,
                 bias: f32s(g_ref, "dspark_hidden_out.bias")?,
             }
         };
@@ -180,7 +182,7 @@ impl DsparkDrafter {
         let mut layers = Vec::with_capacity(n_layer);
         for il in 0..n_layer {
             let p = |s: &str| format!("blk.{il}.{s}");
-            let m = |s: &str| Mat::load(g_ref, &p(s));
+            let m = |s: &str| if cpu_only { host_mat(g_ref, &p(s)) } else { Mat::load(g_ref, &p(s)) };
             let v = |s: &str| f32s(g_ref, &p(s));
             let dflare_norm = if g_ref.tensors.contains_key(&p("dflare_norm.weight")) {
                 v("dflare_norm.weight")?

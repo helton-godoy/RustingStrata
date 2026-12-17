@@ -23,7 +23,7 @@ pub struct LayerExperts {
     pub table_dev: Buf,
 }
 
-struct Pool { buf: Buf, slot_bytes: usize, owner: Vec<(usize, usize)> }
+struct Pool { buf: Buf, slot_bytes: usize, cap: usize, owner: Vec<(usize, usize)> }
 
 pub struct ExpertCache {
     pools: Vec<Pool>,
@@ -70,9 +70,12 @@ impl ExpertCache {
         let n_layers = range.end;
         let c = &m.cfg;
         let n = c.n_expert;
-        const MAX_POOL_FULL_BYTES: usize = 2048 << 20;
+        let max_pool = gpu.max_expert_pool_bytes();
         let mut layers: Vec<Option<(usize, [Mat; 3])>> = Vec::new();
-        let mut pool_specs: Vec<(usize, usize)> = Vec::new(); // (slot_bytes, experts in pool)
+        // (slot_bytes, experts no pool, cpu_only): quando `STRATA_MTP_CPU_EXPERTS=1`, a camada MTP
+        // (`il == c.n_layer`) fica em um pool próprio com 0 slots de VRAM, liberando 100% do orçamento para o trunk.
+        let mtp_cpu_only = std::env::var("STRATA_MTP_CPU_EXPERTS").is_ok_and(|v| v != "0");
+        let mut pool_specs: Vec<(usize, usize, bool)> = Vec::new();
         for il in 0..n_layers {
             if !c.is_moe_layer(il) || !range.contains(&il) { layers.push(None); continue; }
             let mut off = 0;
@@ -82,17 +85,27 @@ impl ExpertCache {
                 mats[i] = Mat { ty: t.ty, rows: t.rows, cols: t.cols, off, bytes: t.data.len() };
                 off = (off + t.data.len()).next_multiple_of(16);  // GEMV kernels read 8-byte words
             }
+            let cpu_only = mtp_cpu_only && il == c.n_layer;
+            if cpu_only {
+                let pid = pool_specs.len();
+                pool_specs.push((off, n, true));
+                layers.push(Some((pid, mats)));
+                crate::say!("MTP experts: CPU-only (STRATA_MTP_CPU_EXPERTS=1, 0 VRAM slots reserved)");
+                continue;
+            }
+            // Keep all layers with the same slot layout in one global pool whenever the allocated budget fits
+            // in a single buffer, so hot layers can claim slots from cooler layers across the entire model.
             let pid = pool_specs
                 .iter()
-                .position(|&(sb, cnt)| sb == off && (cnt + n) * off <= MAX_POOL_FULL_BYTES)
+                .position(|&(sb, cnt, co)| !co && sb == off && (budget <= max_pool || (cnt + n) * off <= max_pool))
                 .unwrap_or_else(|| {
-                    pool_specs.push((off, 0));
+                    pool_specs.push((off, 0, false));
                     pool_specs.len() - 1
                 });
             pool_specs[pid].1 += n;
             layers.push(Some((pid, mats)));
         }
-        let total: usize = pool_specs.iter().map(|(b, k)| b * k).sum();
+        let total: usize = pool_specs.iter().filter(|p| !p.2).map(|(b, k, _)| b * k).sum();
         let mut frac = (budget as f64 / total.max(1) as f64).min(1.0);
         let profile = std::env::var_os("STRATA_FIXED_EXPERTS").is_none().then(|| profile_path(m));
         let counts = profile.as_ref().and_then(|p| std::fs::read(p).ok())
@@ -112,9 +125,9 @@ impl ExpertCache {
         // The budget comes from the driver's free-memory estimate, which can be more than it will allocate (AMD's
         // Windows driver): on a failed allocation, free the pools and try a tenth less.
         let pools = loop {
-            let r = pool_specs.iter().map(|&(slot_bytes, k)| {
-                let slots = (frac * k as f64) as usize;
-                Ok(Pool { buf: gpu.zeros::<u8>(slots * slot_bytes)?, slot_bytes, owner: Vec::with_capacity(slots) })
+            let r = pool_specs.iter().map(|&(slot_bytes, k, cpu_only)| {
+                let slots = if cpu_only { 0 } else { (frac * k as f64) as usize };
+                Ok(Pool { buf: gpu.zeros::<u8>(slots * slot_bytes)?, slot_bytes, cap: slots, owner: Vec::with_capacity(slots) })
             }).collect::<anyhow::Result<Vec<_>>>();
             match r {
                 Ok(p) => break p,
@@ -141,7 +154,7 @@ impl ExpertCache {
         let mut order: Vec<usize> = (0..n_layers * n).filter(|&i| cache.layers[i / n].is_some()).collect();
         order.sort_by(|&a, &b| cache.counts[b].total_cmp(&cache.counts[a]).then(a.cmp(&b)));
         // The experts that fit, read ahead in upload order.
-        let mut room: Vec<usize> = cache.pools.iter().map(|p| p.buf.len() / p.slot_bytes).collect();
+        let mut room: Vec<usize> = cache.pools.iter().map(|p| p.cap).collect();
         let order: Vec<usize> = order.into_iter().filter(|&i| { let r = &mut room[cache.layers[i / n].as_ref().unwrap().pool]; *r > 0 && { *r -= 1; true } }).collect();
         let pre = crate::weights::Prefetch::start();
         let mut rs = Vec::new();
@@ -195,7 +208,7 @@ impl ExpertCache {
     pub fn slot(&self, il: usize, e: usize) -> i32 { self.layers[il].as_ref().map_or(-1, |l| l.table[e]) }
     pub fn resident(&self, il: usize, e: usize) -> bool { self.layers[il].as_ref().is_some_and(|l| l.table[e] >= 0) }
     pub fn resident_count(&self) -> usize { self.pools.iter().map(|p| p.owner.len()).sum() }
-    pub fn slot_bytes_total(&self) -> usize { self.pools.iter().map(|p| p.buf.len()).sum() }
+    pub fn slot_bytes_total(&self) -> usize { self.pools.iter().map(|p| if p.cap > 0 { p.buf.len() } else { 0 }).sum() }
     pub fn total_experts(&self) -> usize { self.layers.iter().flatten().count() * self.n_expert }
 
     /// Every expert of every layer of this cache is in VRAM: no routing can miss, so the CPU worker, the mailbox and
@@ -308,6 +321,7 @@ impl ExpertCache {
     fn swap(&mut self, m: &Model, gpu: &dyn Backend, max_swaps: usize) -> anyhow::Result<()> {
         let n = self.n_expert;
         for p in 0..self.pools.len() {
+            if self.pools[p].owner.is_empty() { continue; }
             let mut hot: Vec<usize> = (0..self.counts.len())
                 .filter(|&i| self.layers[i / n].as_ref().is_some_and(|l| l.pool == p && l.table[i % n] < 0)).collect();
             smallest(&mut hot, max_swaps, |&a, &b| self.counts[b].total_cmp(&self.counts[a]));
@@ -376,7 +390,7 @@ mod tests {
     /// `resident` experts of every layer are placed. No model and no device: the placement flags are the whole state
     /// the fast path and `save_profile` read.
     fn fake(layers: usize, n: usize, resident: usize, profile: Option<PathBuf>) -> ExpertCache {
-        let pool = Pool { buf: Buf::new(0, layers * n * 128, ()), slot_bytes: 128, owner: Vec::new() };
+        let pool = Pool { buf: Buf::new(0, layers * n * 128, ()), slot_bytes: 128, cap: layers * n, owner: Vec::new() };
         let ls = (0..layers).map(|_| Some(LayerExperts {
             pool: 0,
             mats: [Mat { ty: GgmlType::F32, rows: 0, cols: 0, off: 0, bytes: 128 }; 3],
@@ -461,5 +475,35 @@ mod tests {
         c.blend_prompt(true);
         let s: f32 = c.counts.iter().sum();
         assert!((s - 80.0).abs() < 1e-3 && c.counts[0] > 8.0 * c.counts[2] && c.counts[2] > 0.0, "{:?}", c.counts);
+    }
+
+    #[test]
+    fn mtp_cpu_only_pool_keeps_zero_slots_and_disables_full_residency() {
+        // Simula 1 camada trunk residente (pool 0) + 1 camada MTP CPU-only (pool 1 com cap = 0).
+        let trunk_pool = Pool { buf: Buf::new(0, 4 * 128, ()), slot_bytes: 128, cap: 4, owner: vec![(0, 0), (0, 1), (0, 2), (0, 3)] };
+        let mtp_pool = Pool { buf: Buf::new(0, 1, ()), slot_bytes: 128, cap: 0, owner: Vec::new() };
+        let mat = [Mat { ty: GgmlType::F32, rows: 0, cols: 0, off: 0, bytes: 128 }; 3];
+        let layers = vec![
+            Some(LayerExperts { pool: 0, mats: mat, table: vec![0, 1, 2, 3], table_dev: Buf::new(0, 16, ()) }),
+            Some(LayerExperts { pool: 1, mats: mat, table: vec![-1; 4], table_dev: Buf::new(0, 16, ()) }),
+        ];
+        let c = ExpertCache {
+            pools: vec![trunk_pool, mtp_pool],
+            layers,
+            n_expert: 4,
+            counts: vec![0.0; 8],
+            long: vec![0.0; 8],
+            prompt: vec![0.0; 8],
+            steady: 1.0,
+            profile: None,
+            recorded: false,
+            swaps: 0,
+        };
+        assert_eq!(c.slot_bytes_total(), 4 * 128);
+        assert_eq!(c.resident_count(), 4);
+        assert_eq!(c.total_experts(), 8);
+        assert!(!c.fully_resident(), "camada MTP CPU-only precisa manter o mailbox ativo");
+        assert!(c.layer(1).is_some());
+        assert_eq!(c.slot(1, 0), -1);
     }
 }

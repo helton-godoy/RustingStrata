@@ -167,7 +167,17 @@ details.think div { white-space: pre-wrap; }
 .tcall { margin: 6px 0; border: 1px solid var(--line); border-radius: 2px; font-size: 12px; }
 .tcall summary { padding: 4px 8px; cursor: pointer; color: var(--muted); }
 .tcall.bad summary { color: var(--bad); }
+.tcall.masked { border-style: dashed; opacity: .82; }
 .tcall pre { margin: 0; padding: 8px; max-height: 240px; overflow: auto; white-space: pre-wrap; }
+.compacted { margin: 0 0 8px; border: 1px dashed var(--accent); border-radius: 2px; background: var(--surface); font-size: 12px; }
+.compacted > summary { padding: 6px 10px; cursor: pointer; color: var(--accent); display: flex; justify-content: space-between; align-items: center; gap: 8px; }
+.compacted .csum { padding: 8px 10px; border-top: 1px solid var(--line); white-space: pre-wrap; color: var(--ink); }
+.compacted .cfoot { padding: 4px 10px 8px; display: flex; justify-content: flex-end; gap: 8px; }
+.paused-calls { margin-top: 8px; padding: 8px 10px; border: 1px solid var(--accent); border-radius: 2px; background: var(--surface); display: flex; flex-wrap: wrap; align-items: center; gap: 8px; font-size: 12px; }
+.paused-calls span { flex: 1; min-width: 200px; color: var(--muted); }
+.paused-calls code { font-size: 11px; }
+#sbar .warn { color: var(--num); }
+#sbar .hot { color: var(--bad); font-weight: 700; }
 #mcplist .srv { margin: 6px 0; }
 #mcplist .srv label { display: flex; gap: 6px; align-items: baseline; }
 #mcplist .srv .t { margin-left: 22px; color: var(--muted); }
@@ -280,6 +290,7 @@ progress { width: 100%; height: 6px; accent-color: var(--accent); margin-top: 10
     <button id="menu" class="ghost" type="button" aria-label="Chats"><svg class="icon" viewBox="0 0 24 24"><path d="M4 6h16M4 12h16M4 18h16"/></svg></button>
     <select id="model" aria-label="Model"></select>
     <button id="csys" class="act" type="button" title="Instructions for this chat" data-ic="prompt">system</button>
+    <button id="compact" class="act" type="button" title="Compactar histórico e mascarar saídas antigas de tools para liberar contexto sem perder continuidade">compactar</button>
     <div id="status" role="status">connecting…</div>
   </div>
   <div id="chat"><div id="msgs"></div></div>
@@ -371,7 +382,7 @@ progress { width: 100%; height: 6px; accent-color: var(--accent); margin-top: 10
       <div><label for="emtp">MTP drafts <output id="emtp-o"></output></label><input id="emtp" type="range" min="0" max="8" step="1" value="0"></div>
     </div>
     <div class="row">
-      <div><label for="ekv">KV cache format</label><select id="ekv"><option value="f16">f16 (default)</option><option value="q8">q8 (half the memory)</option><option value="q4">q4 (quarter the memory)</option><option value="q2">q2 (5.3x smaller, 512k-1M ctx)</option></select></div>
+      <div><label for="ekv">KV cache format</label><select id="ekv"><option value="f16">f16 (default)</option><option value="q8">q8 (half the memory)</option><option value="turbo4">turbo4 (4-bit TurboQuant, alta fidelidade)</option><option value="q4">q4 (quarter the memory)</option><option value="q2">q2 (5.3x smaller, 512k-1M ctx)</option></select></div>
       <div><label for="ecache">chat cache in RAM, MB</label><input id="ecache" type="number" min="0" step="256"></div>
     </div>
     <div class="row">
@@ -402,7 +413,7 @@ progress { width: 100%; height: 6px; accent-color: var(--accent); margin-top: 10
       <div><label for="topk">top_k <output id="topk-o"></output></label><input id="topk" type="range" min="0" max="200" step="1" value="0"></div>
     </div>
     <div class="row">
-      <div><label for="maxtok">max tokens</label><input id="maxtok" type="number" min="1" step="1" value="4096"></div>
+      <div><label for="maxtok">max tokens</label><input id="maxtok" type="number" min="1" step="1" value="8192"></div>
       <div><label for="seed">seed</label><input id="seed" type="number" min="0" step="1" placeholder="random"></div>
     </div>
     <label for="stop">stop strings, one per line (at most 16)</label>
@@ -410,16 +421,35 @@ progress { width: 100%; height: 6px; accent-color: var(--accent); margin-top: 10
     <p class="note">top_p and top_k at the left end, and an empty seed, are not sent: the server's own flags apply.</p>
   </div>
   <div class="tab" id="tab-tools" hidden>
+    <div id="devbox" hidden style="margin-bottom:10px;padding:8px 10px;border:1px solid var(--accent);border-radius:2px;background:var(--bg)">
+      <div style="font-weight:700;color:var(--accent);margin-bottom:4px">Ambiente nativo de desenvolvimento (dev)</div>
+      <p class="note" id="devinfo" style="margin:0 0 8px"></p>
+      <div class="row">
+        <button id="devauto" type="button" class="primary">ativar modo autônomo (dev)</button>
+        <button id="devprompt" type="button">aplicar só o prompt</button>
+      </div>
+    </div>
     <label>MCP servers</label>
     <div id="mcplist"></div>
     <p class="note" id="mcpnote"></p>
     <div class="row"><button id="mcpreload" type="button" data-ic="regen">read the file again and restart servers</button></div>
     <label>Options</label>
-    <div class="row" style="gap:20px">
+    <div class="row" style="gap:16px">
       <label style="display:flex;align-items:center;gap:6px"><input id="mcpauto" type="checkbox" style="width:auto;flex:none">run tools without asking</label>
-      <div><label for="mcprounds">tool rounds per reply</label><input id="mcprounds" type="number" min="1" max="50" step="1" value="8"></div>
-      <div><label for="mcpmax">longest tool result, characters</label><input id="mcpmax" type="number" min="1000" step="1000" value="16000"></div>
+      <label style="display:flex;align-items:center;gap:6px"><input id="autoresume" type="checkbox" checked style="width:auto;flex:none">auto-continuar interrupções</label>
     </div>
+    <div class="row" style="gap:20px;margin-top:6px">
+      <div><label for="mcprounds">tool rounds per reply</label><input id="mcprounds" type="number" min="1" max="200" step="1" value="40"></div>
+      <div><label for="mcpmax">longest tool result, characters</label><input id="mcpmax" type="number" min="1000" step="1000" value="8000"></div>
+    </div>
+    <p class="note">Com "auto-continuar interrupções", a página retoma automaticamente se o modelo cortar por limite de tokens ou anunciar uma ação sem emitir a chamada de ferramenta (até 3 vezes por turno), e preserva chamadas pendentes ao atingir o limite de rodadas.</p>
+    <label>Gestão de contexto (compactação inteligente)</label>
+    <div class="row" style="gap:16px;align-items:end">
+      <label style="display:flex;align-items:center;gap:6px;margin:0"><input id="autocompact" type="checkbox" checked style="width:auto;flex:none">auto-compactar contexto</label>
+      <div><label for="compactpct">limiar (% de ctx)</label><input id="compactpct" type="number" min="40" max="95" step="5" value="75"></div>
+      <div><label for="compactkeep">manter últimos turnos</label><input id="compactkeep" type="number" min="1" max="6" step="1" value="2"></div>
+    </div>
+    <p class="note">Quando o contexto atinge o limiar, saídas antigas de tools são mascaradas em lote (0 s, mantendo o KV prefix cache estável entre compactações) e, se necessário, turnos antigos são resumidos automaticamente.</p>
     <p class="note">A tool can read and change things outside this page. Without "run tools without asking", every call waits for your answer.</p>
   </div>
   <div class="tab" id="tab-conn" hidden>
@@ -538,7 +568,17 @@ function mcpShow() {
   const n = toolset().defs.length, any = mcp.servers.some(s => (s.tools || []).length);
   $('toolsl').hidden = !any;
   $('toolsn').textContent = n ? `tools ${n}` : 'tools';
-  $('mcpnote').textContent = mcp.error ? mcp.error : mcp.servers.length ? `Servers come from ${mcp.path}.`
+  if (mcp.dev) {
+    $('devbox').hidden = false;
+    const ecos = (mcp.dev.ecosystems || []).map(e => e.summary).join(' · ');
+    const webTag = mcp.dev.web_enabled ? 'ativa' : 'desativada (use --dev-web)';
+    const tp = mcp.dev.task_progress;
+    const prog = tp && tp.total ? ` | Plano: ${tp.done}/${tp.total}` : '';
+    $('devinfo').textContent = `Workspace: ${mcp.dev.workspace} | Política: ${mcp.dev.policy} | Web: ${webTag}${prog} | Stack: ${ecos}`;
+  } else {
+    $('devbox').hidden = true;
+  }
+  $('mcpnote').textContent = mcp.error ? mcp.error : mcp.servers.length ? (mcp.dev ? `Servidor nativo "dev" ativo (${mcp.dev.workspace}). Servidores externos vêm de ${mcp.path}.` : `Servers come from ${mcp.path}.`)
     : `No servers. Put a file at ${mcp.path || 'the --mcp path'} like {"mcpServers": {"files": {"command": "npx", "args": ["-y", "@modelcontextprotocol/server-filesystem", "/some/folder"]}}} and press the button below.`;
   $('mcplist').replaceChildren(...mcp.servers.map(s => {
     const d = el('div', 'srv'), row = (key, text, title) => {
@@ -557,8 +597,29 @@ async function mcpLoad(reload) {
   mcpShow();
 }
 $('mcpreload').onclick = () => { $('mcpnote').textContent = 'starting servers…'; mcpLoad(true); };
+$('devprompt').onclick = () => {
+  if (!mcp.dev?.system_prompt) return;
+  $('system').value = mcp.dev.system_prompt;
+  store.set('system', $('system').value);
+  $('tools').checked = true;
+  store.set('tools', '1');
+  status('Prompt de engenharia aplicado e tools ativadas.', false);
+};
+$('devauto').onclick = () => {
+  if (!mcp.dev?.system_prompt) return;
+  $('system').value = mcp.dev.system_prompt;
+  store.set('system', $('system').value);
+  for (const id of ['tools', 'mcpauto', 'autoresume', 'autocompact']) {
+    $(id).checked = true;
+    store.set(id, '1');
+  }
+  if ((+$('mcprounds').value || 0) < 40) { $('mcprounds').value = '40'; store.set('mcprounds', '40'); }
+  if ((+$('maxtok').value || 0) < 8192) { setv('maxtok', '8192'); store.set('maxtok', '8192'); }
+  status('Modo autônomo ativado: prompt, tools automáticas, 40+ rodadas, auto-continuação e auto-compactação.', false);
+};
 for (const id of ['mcpauto', 'tools']) { $(id).checked = store.get(id, '') === '1'; $(id).onchange = () => store.set(id, $(id).checked ? '1' : ''); }
-for (const id of ['mcprounds', 'mcpmax']) { $(id).value = store.get(id, $(id).value); $(id).oninput = () => store.set(id, $(id).value); }
+for (const id of ['autocompact', 'autoresume']) { $(id).checked = store.get(id, '1') === '1'; $(id).onchange = () => store.set(id, $(id).checked ? '1' : '0'); }
+for (const id of ['mcprounds', 'mcpmax', 'compactpct', 'compactkeep']) { $(id).value = store.get(id, $(id).value); $(id).oninput = () => store.set(id, $(id).value); }
 
 // Panels and dialog.
 $('sbar').onclick = () => document.body.classList.toggle('showpanel');
@@ -584,7 +645,7 @@ const save = () => { if (!store.set('chats', JSON.stringify(chats))) status('Bro
 
 // Request fields from the settings; empty ones are left to the server's flags.
 function sampler() {
-  const o = { temperature: Number($('temp').value) || 0, max_tokens: Number($('maxtok').value) || 4096 }, v = id => $(id).value.trim();
+  const o = { temperature: Number($('temp').value) || 0, max_tokens: Number($('maxtok').value) || 8192 }, v = id => $(id).value.trim();
   if (+v('topp')) o.top_p = Number(v('topp'));
   if (+v('topk')) o.top_k = Number(v('topk'));
   if (v('seed')) o.seed = Number(v('seed'));
@@ -844,7 +905,12 @@ function edit(i, node) {
   if (busy) return;
   const m = cur.msgs[i], ta = el('textarea'); ta.value = m.content; ta.rows = Math.min(12, m.content.split('\n').length + 1); ta.setAttribute('aria-label', 'Edit message');
   const ok = act('send', 'send'), no = act('x', 'cancel');
-  ok.onclick = () => { const t = ta.value.trim(); if (!t || busy) return; m.content = t; cur.msgs.length = i + 1; cur.at = Date.now(); save(); reply(); };
+  ok.onclick = () => {
+    const t = ta.value.trim(); if (!t || busy) return;
+    m.content = t; cur.msgs.length = i + 1;
+    if ((cur.compactAt || 0) > i) { cur.compactAt = 0; delete cur.summary; }
+    cur.at = Date.now(); save(); reply();
+  };
   no.onclick = show;
   node.replaceChildren(ta, ok, no); ta.focus();
 }
@@ -855,12 +921,28 @@ function delMsg(i) {
   if (cur.msgs[i].role !== 'user') while (i > 0 && cur.msgs[i - 1].role !== 'user') { i--; n++; }
   while (cur.msgs[i + n] && cur.msgs[i + n].role !== 'user') n++;
   cur.msgs.splice(i, n);
+  if ((cur.compactAt || 0) > i || (cur.compactAt || 0) >= cur.msgs.length) { cur.compactAt = 0; delete cur.summary; }
   save(); show();
 }
 const suggestions = ['Explain in simple words how a graphics card runs a language model', 'Write a Python script that renames photos by the date they were taken', 'Plan three days in Lisbon on a small budget'];
+function updateCompactBtn() {
+  const b = $('compact');
+  if (!b) return;
+  const hasMsgs = !!(cur && cur.msgs.length);
+  b.disabled = !hasMsgs || !!busy;
+  if (!hasMsgs) { b.textContent = 'compactar'; return; }
+  const sys = cur.system?.trim() || $('system').value.trim();
+  const ts = $('tools').checked ? toolset() : { defs: [] };
+  const est = estimateTokens(sys, wireChat(cur), ts.defs);
+  const ctx = lastStats?.ctx || 0;
+  const pct = ctx ? Math.round(100 * est / ctx) : 0;
+  b.textContent = ctx ? `compactar (~${pct}%)` : 'compactar';
+  b.title = `Uso estimado no contexto ativo: ~${num(est)} tokens${ctx ? ` de ${num(ctx)} (${pct}%)` : ''}. Clique para mascarar saídas antigas de tools e resumir turnos antigos.`;
+}
 function show() {
   list();
   $('csystem').value = cur ? cur.system || '' : nextSystem; sysMark();
+  updateCompactBtn();
   const box = $('msgs');
   box.replaceChildren();
   if (!cur || !cur.msgs.length) {
@@ -872,9 +954,31 @@ function show() {
     else { const b = el('button', 'primary'); b.type = 'button'; b.textContent = 'Download a model'; b.onclick = () => openSettings('models'); chips.append(b); }
     h.append(chips);
     box.append(h);
+    sbar();
     return;
   }
+  const startAt = Math.min(cur.compactAt || 0, cur.msgs.length);
+  if (startAt > 0 && cur.summary) {
+    const det = el('details', 'compacted');
+    const sum = el('summary');
+    sum.textContent = `Histórico compactado (${startAt} mensagens anteriores resumidas no contexto)`;
+    const bodyDiv = el('div', 'csum');
+    bodyDiv.textContent = cur.summary;
+    const foot = el('div', 'cfoot');
+    const restore = el('button', 'act', 'restaurar histórico completo');
+    restore.type = 'button';
+    restore.onclick = () => {
+      if (busy) return;
+      cur.compactAt = 0; delete cur.summary;
+      for (const x of cur.msgs) { delete x.masked; delete x.maskSummary; }
+      save(); show(); status('Histórico completo restaurado.', false);
+    };
+    foot.append(restore);
+    det.append(sum, bodyDiv, foot);
+    box.append(det);
+  }
   cur.msgs.forEach((m, i) => {
+    if (i < startAt) return;
     if (m.role === 'user') {
       const w = el('div', 'umsg'), d = el('div', 'u'); d.textContent = m.content;
       for (const url of m.images || []) { const img = el('img'); img.src = url; img.alt = 'Attached image'; d.append(img); }
@@ -882,52 +986,441 @@ function show() {
       box.append(w); return;
     }
     if (m.role === 'tool') {
-      const d = el('details', 'tcall' + (m.error ? ' bad' : '')), s = el('summary'), p = el('pre');
+      const d = el('details', 'tcall' + (m.error ? ' bad' : '') + (m.masked ? ' masked' : '')), s = el('summary'), p = el('pre');
       const call = cur.msgs.slice(0, i).reverse().flatMap(x => x.calls || []).find(c => c.id === m.id);
-      s.textContent = `${m.error ? 'tool failed' : 'tool'}: ${m.name}`;
+      s.textContent = `${m.error ? 'tool failed' : 'tool'}: ${m.name}${m.masked ? ' (compactado no contexto)' : ''}`;
       p.textContent = (call ? call.args + '\n\n' : '') + m.content;
       d.append(s, p); box.append(d); return;
     }
-    // A reply that only called tools has no text of its own: its tool blocks follow.
-    if (m.calls?.length && !m.content && !m.think) return;
+    // A reply that only called tools has no text of its own: its tool blocks follow (unless paused with pendingCalls).
+    if (m.calls?.length && !m.pendingCalls?.length && !m.content && !m.think) return;
     const a = el('div', 'a' + (m.error ? ' error' : '')), b = el('div', 'body');
     if (m.error) b.textContent = m.content; else body(b, m, false);
-    a.append(b, metaLine(m, i, i === cur.msgs.length - 1));
+    a.append(b);
+    if (m.pendingCalls?.length) {
+      const boxP = el('div', 'paused-calls');
+      const names = m.pendingCalls.map(c => c.name).join(', ');
+      const maxR = +$('mcprounds').value || 40;
+      const msgSpan = el('span');
+      msgSpan.innerHTML = `Pausado no limite de rodadas com ${m.pendingCalls.length} chamada(s) pendente(s): <code>${esc(names)}</code>`;
+      const goBtn = el('button', 'primary', ic('cont') + `Continuar (+${maxR} rodadas)`);
+      goBtn.type = 'button';
+      goBtn.onclick = () => resumePendingCalls(i);
+      const dropBtn = el('button', 'act', 'descartar');
+      dropBtn.type = 'button';
+      dropBtn.onclick = () => { if (busy) return; delete m.pendingCalls; save(); show(); };
+      boxP.append(msgSpan, goBtn, dropBtn);
+      a.append(boxP);
+    }
+    a.append(metaLine(m, i, i === cur.msgs.length - 1));
     box.append(a);
   });
   $('chat').scrollTop = $('chat').scrollHeight;
+  sbar();
 }
 $('new').onclick = () => { if (busy) busy.abort(); cur = null; pendingImages = []; renderPreview(); save(); show(); $('input').focus(); document.body.classList.remove('showside'); };
+
+// Resumo determinístico compacto para observation masking de saídas antigas de tools (preserva tool_call_id).
+function toolMaskSummary(m) {
+  const first = (m.content || '').split('\n').map(l => l.trim()).find(Boolean) || '';
+  const head = first.length > 110 ? first.slice(0, 110) + '…' : first;
+  const tag = `[saída antiga omitida: ${m.name || 'tool'}${head ? ' — ' + head : ''} | ${(m.content || '').length} chars; releia se precisar]`;
+  return m.error ? `Error: ${tag}` : tag;
+}
+
+// Marca em lote saídas antigas de `tool` para economizar contexto sem quebrar o KV prefix cache entre turnos.
+// Com `aggressive = false`, preserva todos os últimos `keepUserTurns` turnos de usuário intactos;
+// com `aggressive = true`, mascara também tools antigas do turno atual mantendo as últimas `keepRecentTools`.
+function maskOldTools(chat, keepUserTurns = 2, keepRecentTools = 2, minChars = 320, aggressive = false) {
+  const start = Math.min(chat.compactAt || 0, chat.msgs.length);
+  const userIdx = [];
+  const toolIdx = [];
+  for (let i = start; i < chat.msgs.length; i++) {
+    if (chat.msgs[i].role === 'user') userIdx.push(i);
+    if (chat.msgs[i].role === 'tool') toolIdx.push(i);
+  }
+  const keepFromUser = userIdx.length > keepUserTurns ? userIdx[userIdx.length - keepUserTurns] : start;
+  const protectedTools = new Set(toolIdx.slice(-keepRecentTools));
+  let count = 0, savedChars = 0;
+  for (let i = start; i < chat.msgs.length; i++) {
+    const m = chat.msgs[i];
+    if (m.role !== 'tool' || m.masked) continue;
+    if ((m.content || '').length < minChars) continue;
+    if (protectedTools.has(i)) continue;
+    if (!aggressive && i >= keepFromUser) continue;
+    m.maskSummary = toolMaskSummary(m);
+    m.masked = true;
+    count++;
+    savedChars += Math.max(0, m.content.length - m.maskSummary.length);
+  }
+  return { count, savedChars };
+}
+
+// Ponto de corte seguro para compactação semântica: prioriza fronteiras de mensagens `user`,
+// mas em loops autônomos longos dentro de um único turno também corta em fronteiras seguras
+// de rodadas `assistant` sem nunca dividir pares `assistant(tool_calls)` -> `tool`.
+function findCompactCut(msgs, startIdx = 0, keepUserTurns = 2, forceOne = false) {
+  const from = Math.max(0, startIdx);
+  const userIdx = [];
+  for (let i = from; i < msgs.length; i++) {
+    if (msgs[i].role === 'user') userIdx.push(i);
+  }
+  const keep = forceOne ? 1 : Math.max(1, keepUserTurns);
+  if (userIdx.length > keep) {
+    const cut = userIdx[userIdx.length - keep];
+    return cut > startIdx ? cut : -1;
+  }
+  // Fallback para turno único longo (ex.: 15-80 rodadas de tools em uma única tarefa autônoma):
+  // encontra o início de um turno `assistant` recente preservando as últimas rodadas completas.
+  const base = userIdx.length ? userIdx[userIdx.length - 1] : from;
+  const asstIdx = [];
+  for (let i = Math.max(from, base + 1); i < msgs.length; i++) {
+    if (msgs[i].role === 'assistant') asstIdx.push(i);
+  }
+  const keepRounds = forceOne ? 2 : 4;
+  if (asstIdx.length >= keepRounds + 2) {
+    const cut = asstIdx[asstIdx.length - keepRounds];
+    return cut > startIdx ? cut : -1;
+  }
+  return -1;
+}
+
+// Estimativa conservadora de tokens (código + JSON + pt-BR ≈ 3,4 chars/token) para controle local de orçamento.
+function estimateTokens(sys, history, toolDefs = []) {
+  let chars = (sys || '').length + 64;
+  for (const m of history || []) {
+    chars += 24;
+    if (typeof m.content === 'string') chars += m.content.length;
+    else if (Array.isArray(m.content)) for (const p of m.content) chars += p.type === 'text' ? (p.text || '').length : 600;
+    if (m.reasoning_content) chars += m.reasoning_content.length;
+    if (m.tool_calls) chars += JSON.stringify(m.tool_calls).length;
+  }
+  if (toolDefs?.length) chars += JSON.stringify(toolDefs).length;
+  return Math.ceil(chars / 3.4);
+}
 
 // Asks for a reply to the chat. `cont` continues the last reply instead: the server takes an assistant message at the
 // end of the request as the start of its answer and returns only the new text.
 // The chat as the API takes it. `open` is the reply being continued (its thinking goes along).
-function wire(msgs, open) {
+// `ctxInfo` opcional: `{ summary, compactAt }` injeta o resumo compactado como primeiro turno (preservando o stash de system+tools).
+function wire(msgs, open, ctxInfo) {
+  const start = ctxInfo?.compactAt && ctxInfo?.summary ? Math.min(ctxInfo.compactAt, msgs.length) : 0;
+  const out = [];
+  if (start > 0 && ctxInfo?.summary) {
+    out.push({ role: 'user', content: `[Resumo do histórico anterior]\n${ctxInfo.summary}` });
+    // Se a primeira mensagem mantida já for `assistant` (corte no meio de loop autônomo longo),
+    // evita dois turnos `assistant` consecutivos preservando a alternância `user -> assistant`.
+    if (msgs[start]?.role !== 'assistant') {
+      out.push({ role: 'assistant', content: 'Contexto anterior registrado. Continuando a partir dos turnos recentes.' });
+    }
+  }
   // `error` means two different things. On an assistant message the turn never happened, so there is nothing to send.
   // On a tool message it means the tool failed, and that failure is the answer the model is waiting for: dropping it
   // leaves the call unanswered, and a model with an unanswered call repeats the same call instead of noticing.
-  return msgs.filter(x => !x.error || x.role === 'tool').map(x => {
+  for (let i = start; i < msgs.length; i++) {
+    const x = msgs[i];
+    if (x.error && x.role !== 'tool') continue;
     const imgs = x.images || [];
-    if (imgs.length) return { role: x.role, content: [{ type: 'text', text: x.content }, ...imgs.map(url => ({ type: 'image_url', image_url: { url } }))] };
-    // Say it is an error in the text too: a failed result otherwise looks like a payload that happens to be prose.
-    if (x.role === 'tool') return { role: 'tool', tool_call_id: x.id, content: x.error && !/^(Error: |The tool failed: )/.test(x.content) ? `Error: ${x.content}` : x.content };
-    if (x.calls?.length) return { role: 'assistant', content: x.content, tool_calls: x.calls.map(c => ({ id: c.id, type: 'function', function: { name: c.name, arguments: c.args || '{}' } })) };
-    return x === open && x.think ? { role: x.role, content: x.content, reasoning_content: x.think } : { role: x.role, content: x.content };
-  });
+    if (imgs.length) {
+      out.push({ role: x.role, content: [{ type: 'text', text: x.content }, ...imgs.map(url => ({ type: 'image_url', image_url: { url } }))] });
+      continue;
+    }
+    if (x.role === 'tool') {
+      const bodyTxt = x.masked && x.maskSummary ? x.maskSummary
+        : (x.error && !/^(Error: |The tool failed: )/.test(x.content) ? `Error: ${x.content}` : x.content);
+      out.push({ role: 'tool', tool_call_id: x.id, content: bodyTxt });
+      continue;
+    }
+    if (x.calls?.length) {
+      const a = { role: 'assistant', content: x.content, tool_calls: x.calls.map(c => ({ id: c.id, type: 'function', function: { name: c.name, arguments: c.args || '{}' } })) };
+      if (x.think) a.reasoning_content = x.think;
+      out.push(a);
+      continue;
+    }
+    out.push(x.role === 'assistant' && x.think ? { role: x.role, content: x.content, reasoning_content: x.think } : { role: x.role, content: x.content });
+  }
+  return out;
 }
-// `round` counts the tool rounds of this reply: after the model's tool calls ran, `reply` asks again with the results.
-async function reply(cont, round = 0) {
+const wireChat = (chat, open) => wire(chat.msgs, open, { summary: chat.summary, compactAt: chat.compactAt });
+
+// Fallback extrativo local caso o resumo via LLM não esteja disponível durante recuperação de emergência.
+function extractiveFallbackSummary(prevSummary, slice) {
+  const lines = [];
+  if (prevSummary) lines.push(prevSummary.slice(0, 900));
+  const users = slice.filter(m => m.role === 'user' && m.content).map(m => '- Pedido: ' + m.content.replace(/\s+/g, ' ').trim().slice(0, 180));
+  const tools = [...new Set(slice.filter(m => m.role === 'tool').map(m => `${m.name || 'tool'}${m.error ? ' (erro)' : ''}`))];
+  const lastA = [...slice].reverse().find(m => m.role === 'assistant' && !m.error && m.content);
+  if (users.length) lines.push('Pedidos anteriores:\n' + users.slice(-4).join('\n'));
+  if (tools.length) lines.push('Ferramentas executadas: ' + tools.slice(0, 12).join(', '));
+  if (lastA) lines.push('Última conclusão anterior: ' + lastA.content.replace(/\s+/g, ' ').trim().slice(0, 360));
+  return lines.join('\n\n').trim() || 'Histórico anterior compactado.';
+}
+
+// Nível 2: resume os turnos antigos via LLM (sem tools e sem <think>) preservando os últimos turnos ativos.
+async function compactWithSummary(chat, { keepUserTurns = 2, forceOne = false, allowFallback = false, signal } = {}) {
+  const start = Math.min(chat.compactAt || 0, chat.msgs.length);
+  maskOldTools(chat, keepUserTurns, 2, 220, false);
+  const cut = findCompactCut(chat.msgs, start, keepUserTurns, forceOne);
+  if (cut <= start) return { compacted: 0, fallback: false };
+
+  const slice = chat.msgs.slice(start, cut);
+  const ctx = lastStats?.ctx || 16384;
+  // Limita o transcrito enviado ao resumidor a ~55% de `ctx` para que a própria compactação nunca estoure o limite.
+  const maxChars = Math.max(4000, Math.floor(ctx * 3.0 * 0.55));
+  const parts = [];
+  if (chat.summary) parts.push(`[Resumo anterior]\n${chat.summary}`);
+  for (const m of slice) {
+    if (m.error && m.role !== 'tool') continue;
+    const raw = m.role === 'tool' ? (m.masked && m.maskSummary ? m.maskSummary : m.content) : (m.content || '');
+    const clipped = raw.length > 1600 ? raw.slice(0, 1200) + '\n…[omitido]…\n' + raw.slice(-300) : raw;
+    if (!clipped && !m.calls?.length) continue;
+    const label = m.role === 'tool' ? `TOOL(${m.name})` : m.role.toUpperCase();
+    const calls = m.calls?.length ? ' [calls: ' + m.calls.map(c => c.name).join(', ') + ']' : '';
+    parts.push(`${label}${calls}:\n${clipped}`);
+  }
+  let transcript = parts.join('\n\n');
+  if (transcript.length > maxChars) transcript = transcript.slice(0, Math.floor(maxChars * 0.6)) + '\n…[trecho intermediário omitido]…\n' + transcript.slice(-Math.floor(maxChars * 0.35));
+
+  const prompt = 'Resuma o histórico técnico acima de forma objetiva e densa (máximo 350 palavras) para continuar o desenvolvimento de software sem perder contexto. Use exatamente estas seções:\n'
+    + '1. Objetivo atual e requisitos\n2. Arquivos relevantes e alterações já feitas (caminhos exatos)\n3. Decisões técnicas e restrições descobertas\n4. Erros em aberto e próximo passo imediato\n'
+    + 'Não invente informações ausentes no histórico.';
+
+  let summaryText = '';
+  let usedFallback = false;
+  try {
+    const r = await fetch('/v1/chat/completions', {
+      method: 'POST', headers: headers(), signal,
+      body: JSON.stringify({
+        messages: [
+          { role: 'system', content: 'Você produz resumos técnicos curtos e fiéis de sessões de programação em português do Brasil.' },
+          { role: 'user', content: transcript + '\n\n---\n' + prompt },
+        ],
+        stream: false, temperature: 0.1, max_tokens: 768,
+        chat_template_kwargs: { enable_thinking: false },
+      }),
+    });
+    if (!r.ok) { const j = await r.json().catch(() => ({})); throw new Error(j.error?.message || r.statusText); }
+    const j = await r.json();
+    summaryText = (j.choices?.[0]?.message?.content || '').trim();
+  } catch (e) {
+    if (!allowFallback) throw e;
+    summaryText = extractiveFallbackSummary(chat.summary, slice);
+    usedFallback = true;
+  }
+  if (!summaryText) {
+    summaryText = extractiveFallbackSummary(chat.summary, slice);
+    usedFallback = true;
+  }
+  chat.summary = summaryText;
+  chat.compactAt = cut;
+  return { compacted: cut - start, fallback: usedFallback };
+}
+
+// Poda de emergência quando um único turno ativo acumulou saídas de tools maiores que o limite de contexto.
+function emergencyTrimActiveTools(chat, ctx) {
+  const start = Math.min(chat.compactAt || 0, chat.msgs.length);
+  const tools = [];
+  for (let i = start; i < chat.msgs.length; i++) if (chat.msgs[i].role === 'tool') tools.push(chat.msgs[i]);
+  let trimmed = 0;
+  for (let k = 0; k < tools.length; k++) {
+    const m = tools[k];
+    const isLast = k === tools.length - 1;
+    const cap = isLast ? Math.max(1200, Math.floor((ctx || 16384) * 0.4)) : 280;
+    if (!m.masked && (m.content || '').length > cap) {
+      m.maskSummary = isLast
+        ? m.content.slice(0, Math.floor(cap * 0.65)) + '\n...[truncado por limite de contexto]...\n' + m.content.slice(-Math.floor(cap * 0.25))
+        : toolMaskSummary(m);
+      m.masked = true;
+      trimmed++;
+    }
+  }
+  return trimmed;
+}
+
+// Garante que o payload caiba no orçamento de contexto antes de enviar (em lote, preservando KV prefix cache entre disparos).
+async function ensureContextBudget(chat, sys, toolDefs, open, { force = false, signal } = {}) {
+  const ctx = lastStats?.ctx || 0;
+  const autoOn = $('autocompact')?.checked;
+  const thresh = Math.min(95, Math.max(40, +$('compactpct')?.value || 75)) / 100;
+  const keep = Math.min(6, Math.max(1, +$('compactkeep')?.value || 2));
+  const estNow = () => estimateTokens(sys, wireChat(chat, open), toolDefs);
+
+  const before = estNow();
+  if (!force && (!autoOn || !ctx || before < ctx * thresh)) return { changed: false, before, after: before, note: '' };
+
+  const notes = [];
+  // Nível 1: observation masking em lote nas tools de turnos antigos (0 ms).
+  const m1 = maskOldTools(chat, keep, 2, 320, false);
+  if (m1.count) notes.push(`${m1.count} saída(s) antiga(s) de tool mascarada(s)`);
+  let curEst = estNow();
+  if (!force && ctx && curEst < ctx * (thresh - 0.07)) {
+    save();
+    return { changed: true, before, after: curEst, note: notes.join('; ') };
+  }
+
+  // Nível 1 agressivo: mascara tools anteriores dentro do próprio turno se ainda estiver alto.
+  const m2 = maskOldTools(chat, keep, 2, 160, true);
+  if (m2.count) notes.push(`+${m2.count} tool(s) intermediária(s) mascarada(s)`);
+  curEst = estNow();
+  if (!force && ctx && curEst < ctx * (thresh - 0.05)) {
+    save();
+    return { changed: true, before, after: curEst, note: notes.join('; ') };
+  }
+
+  // Nível 2: resumo semântico estruturado dos turnos antigos (com fallback local garantido em emergência).
+  if (force || (ctx && curEst >= ctx * thresh)) {
+    status('Compactando histórico antigo para liberar contexto…');
+    const sum = await compactWithSummary(chat, { keepUserTurns: keep, forceOne: force, allowFallback: true, signal });
+    if (sum.compacted > 0) notes.push(`${sum.compacted} mensagem(ns) resumida(s)${sum.fallback ? ' (resumo local)' : ''}`);
+    curEst = estNow();
+  }
+
+  // Guarda final em recuperação de `prompt is too long`: poda tools gigantes no turno atual.
+  if (force && (!ctx || curEst >= ctx * 0.9 || curEst >= before)) {
+    const t = emergencyTrimActiveTools(chat, ctx);
+    if (t) notes.push(`${t} saída(s) de tool truncada(s)`);
+    curEst = estNow();
+  }
+
+  const changed = notes.length > 0;
+  if (changed) save();
+  return { changed, before, after: curEst, note: notes.join('; ') };
+}
+
+$('compact').onclick = async () => {
+  if (busy || !cur || !cur.msgs.length) return;
   const chat = cur, sys = chat.system?.trim() || $('system').value.trim();
+  const ts = $('tools').checked ? toolset() : { defs: [] };
+  const keep = Math.min(6, Math.max(1, +$('compactkeep')?.value || 2));
+  const before = estimateTokens(sys, wireChat(chat), ts.defs);
+  const start = Math.min(chat.compactAt || 0, chat.msgs.length);
+
+  // Primeiro tenta observation masking rápido; se houver turnos antigos suficientes, oferece/executa resumo completo.
+  const m1 = maskOldTools(chat, keep, 2, 240, false);
+  const cut = findCompactCut(chat.msgs, start, keep, false);
+  if (cut > start) {
+    busy = new AbortController();
+    $('compact').disabled = true;
+    $('send').innerHTML = ic('stop') + 'stop';
+    status('Compactando histórico da conversa…');
+    try {
+      const res = await compactWithSummary(chat, { keepUserTurns: keep, forceOne: false, allowFallback: false, signal: busy.signal });
+      const after = estimateTokens(sys, wireChat(chat), ts.defs);
+      save(); show();
+      status(`Histórico compactado: ${res.compacted} msgs resumidas${m1.count ? `, ${m1.count} tools mascaradas` : ''} (~${num(before)} → ~${num(after)} tok).`, false);
+    } catch (e) {
+      if (e.name !== 'AbortError') status('Falha ao compactar: ' + e.message, true);
+      else status('');
+    }
+    busy = null;
+    $('send').innerHTML = ic('send') + 'send';
+    updateCompactBtn();
+    return;
+  }
+
+  const m2 = maskOldTools(chat, 1, 1, 160, true);
+  const totalMasked = m1.count + m2.count;
+  const after = estimateTokens(sys, wireChat(chat), ts.defs);
+  if (totalMasked > 0) {
+    save(); show();
+    status(`Compactação rápida: ${totalMasked} saída(s) antiga(s) de tool mascarada(s) (~${num(before)} → ~${num(after)} tok).`, false);
+  } else {
+    status('Histórico já está enxuto (poucos turnos antigos para compactar).', false);
+  }
+};
+
+// Detecta respostas curtas em que o modelo apenas anuncia a próxima ação sem emitir a chamada de ferramenta
+// ("narração sem ação"), permitindo retomada automática segura em modo autônomo.
+function looksLikeStalledIntent(text) {
+  const s = (text || '').trim();
+  if (!s || s.length > 900) return false;
+  // Se o modelo fez uma pergunta ou pediu confirmação ao usuário, não força continuação.
+  if (s.includes('?') || /\b(confirme|confirmar|deseja que eu|quer que eu|preciso que você|please confirm|would you like|let me know)\b/i.test(s)) return false;
+  const tail = s.slice(-320);
+  if (/(?:deixe-me|vou|irei|preciso|vamos)\s+(?:ler|verificar|inspecionar|analisar|checar|examinar|abrir|buscar|procurar|editar|modificar|atualizar|criar|escrever|implementar|executar|rodar|testar|corrigir|consultar|mapear|investigar|continuar|começar)\b/i.test(tail)) return true;
+  if (/(?:let me|i(?:'ll| will)|now i(?:'ll| will)|next,? i(?:'ll| will)|i need to|going to)\s+(?:read|check|inspect|analyze|examine|open|search|look|edit|modify|update|create|write|implement|run|execute|test|fix|fetch|map|investigate|continue|start)\b/i.test(tail)) return true;
+  if (s.length <= 240 && /:\s*$/.test(s)) return true;
+  return false;
+}
+
+async function executeToolCalls(calls, ts, round, max, cap) {
+  const results = [];
+  busy = new AbortController();
+  $('send').innerHTML = ic('stop') + 'stop';
+  updateCompactBtn();
+  for (const c of calls) {
+    const at = ts.by[c.name];
+    let content, bad = true;
+    if (busy.signal.aborted) break;
+    if (!at) content = `There is no tool ${c.name}.`;
+    // ponytail: the browser's own confirm box; replace with an inline allow/deny row if it annoys.
+    else if (!$('mcpauto').checked && !confirm(`Run ${at.server} / ${at.tool}?\n\n${c.args}`)) content = 'The user did not allow this tool call.';
+    else {
+      status(`rodada ${round + 1}/${max} — executando ${at.server} / ${at.tool}…`);
+      try {
+        let args = {}; try { args = JSON.parse(c.args || '{}'); } catch {}
+        // "stop" ends the wait here; the server still waits for the tool's answer (up to STRATA_MCP_TIMEOUT).
+        const r = await api('/api/mcp/call', { server: at.server, tool: at.tool, arguments: args }, busy.signal);
+        content = r.content.length > cap ? r.content.slice(0, cap) + `\n[cut: ${r.content.length - cap} more characters]` : r.content;
+        bad = r.is_error;
+      } catch (e) { content = 'The tool failed: ' + e.message; }
+    }
+    results.push({ role: 'tool', id: c.id, name: c.name, content, error: bad });
+  }
+  const ok = results.length === calls.length && !busy.signal.aborted;
+  busy = null;
+  $('send').innerHTML = ic('send') + 'send';
+  status('');
+  return { ok, results };
+}
+
+async function resumePendingCalls(msgIndex) {
+  if (busy || !cur) return;
+  const chat = cur, m = chat.msgs[msgIndex];
+  if (!m || !m.pendingCalls?.length) return;
+  const ts = toolset();
+  const max = +$('mcprounds').value || 40, cap = +$('mcpmax').value || 8000;
+  m.calls = m.pendingCalls;
+  delete m.pendingCalls;
+  const { ok, results } = await executeToolCalls(m.calls, ts, 0, max, cap);
+  if (ok) {
+    chat.msgs.push(...results);
+    chat.at = Date.now();
+    save();
+    if (chat === cur) show(); else list();
+    stats();
+    return reply(false, 1, false, 0, 0);
+  }
+  m.pendingCalls = m.calls;
+  delete m.calls;
+  save();
+  if (chat === cur) show(); else list();
+}
+
+// `round` counts the tool rounds of this reply: after the model's tool calls ran, `reply` asks again with the results.
+async function reply(cont, round = 0, retried = false, nudges = 0, contAuto = 0) {
+  const chat = cur, sys = chat.system?.trim() || $('system').value.trim();
+  const ts = !cont && $('tools').checked ? toolset() : { defs: [], by: {} };
+  busy = new AbortController();
+  $('send').innerHTML = ic('stop') + 'stop';
+  updateCompactBtn();
+  if (!cont) {
+    try {
+      const comp = await ensureContextBudget(chat, sys, ts.defs, null, { force: false, signal: busy.signal });
+      if (comp.changed) status(`Contexto otimizado automaticamente: ${comp.note} (~${num(comp.before)} → ~${num(comp.after)} tok).`, false);
+    } catch (e) {
+      if (e.name === 'AbortError') { busy = null; $('send').innerHTML = ic('send') + 'send'; updateCompactBtn(); status(''); return; }
+      status('Aviso na auto-compactação: ' + e.message, true);
+    }
+  }
   const m = cont ? chat.msgs.at(-1) : { role: 'assistant', content: '', think: '' };
   if (cont) m.content = m.content.trimEnd();
-  const history = wire(chat.msgs, m), ts = !cont && $('tools').checked ? toolset() : { defs: [], by: {} };
+  const history = wireChat(chat, m);
   if (!cont) chat.msgs.push(m);
   show();
   const b = $('msgs').lastElementChild.querySelector('.body');
   $('msgs').lastElementChild.querySelector('.meta')?.remove();
   if (cont) body(b, m, true); else b.innerHTML = '<span class="caret"></span>';
-  busy = new AbortController();
-  $('send').innerHTML = ic('stop') + 'stop';
   let usage = null, tr = 0, t1 = 0, n = 0, err = null, finish = 'abort';
   const t0 = performance.now();
   try {
@@ -947,7 +1440,9 @@ async function reply(cont, round = 0) {
       while ((i = buf.indexOf('\n\n')) >= 0) {
         const line = buf.slice(0, i); buf = buf.slice(i + 2);
         if (!line.startsWith('data: ') || line === 'data: [DONE]') continue;
-        const j = JSON.parse(line.slice(6)), c = j.choices?.[0], d = c?.delta || {};
+        const j = JSON.parse(line.slice(6));
+        if (j.error) throw new Error(j.error.message || 'server error');
+        const c = j.choices?.[0], d = c?.delta || {};
         if (j.usage) usage = j.usage;
         if (c?.finish_reason) finish = c.finish_reason;
         for (const t of d.tool_calls || []) {
@@ -966,7 +1461,8 @@ async function reply(cont, round = 0) {
           body(b, m, true);
           const s = (performance.now() - (tr || t1)) / 1000;
           live = { rate: s > .5 ? n / s : 0 }; sbar();
-          status(t1 ? `writing… ${n} tokens` : 'thinking…');
+          const rTag = round > 0 ? `[rodada ${round + 1}] ` : '';
+          status(t1 ? `${rTag}writing… ${n} tokens` : `${rTag}thinking…`);
           const ch = $('chat'); if (ch.scrollHeight - ch.scrollTop - ch.clientHeight < 160) ch.scrollTop = ch.scrollHeight;
         }
       }
@@ -974,6 +1470,17 @@ async function reply(cont, round = 0) {
   } catch (e) { if (e.name !== 'AbortError') err = e.message; }
   busy = null; live = null;
   $('send').innerHTML = ic('send') + 'send';
+  // Recuperação automática se o servidor recusou por excesso de contexto: compacta em modo forçado e reenvia 1 vez.
+  if (!retried && !cont && err && /prompt is too long|exceeds the available context size/i.test(err) && !m.content && !m.think) {
+    const idx = chat.msgs.indexOf(m);
+    if (idx >= 0) chat.msgs.splice(idx, 1);
+    const comp = await ensureContextBudget(chat, sys, ts.defs, null, { force: true });
+    if (comp.changed && comp.after < comp.before) {
+      status(`Limite de contexto atingido — compactado automaticamente (${comp.note}) e reenviando…`, false);
+      return reply(false, round, true, nudges, contAuto);
+    }
+    chat.msgs.push(m);
+  }
   const why = err === 'no model loaded' ? 'No model is loaded. Pick one in the list at the top.' : err === 'Failed to fetch' ? 'The server is not reachable. Is rustingstrata still running?' : 'The server answered: ' + err;
   status(err ? why : '', !!err);
   if (err && !m.content && !m.think) { m.error = true; m.content = why; }
@@ -985,43 +1492,24 @@ async function reply(cont, round = 0) {
       m.meta = [`${k} tok`, ...(k > 1 ? [`${((k - 1) / gen).toFixed(1)} tok/s`] : []), `ttft ${secs((first - t0) / 1000)}`];
     }
   }
-  // Tool round: run each call, add its result as a tool message and ask again. A call that was not run (stopped,
-  // refused by the round limit, a reply cut inside the call) must not stay in the history without its result, so
-  // the calls are dropped then.
+  // Tool round: executa chamadas de ferramentas; se atingir o limite de rodadas, preserva em `pendingCalls`
+  // para o usuário continuar sem descartar trabalho nem perder KV cache.
   let again = false;
+  let paused = false;
+  const max = +$('mcprounds').value || 40, cap = +$('mcpmax').value || 8000;
   if (m.calls?.length) {
-    const max = +$('mcprounds').value || 8, cap = +$('mcpmax').value || 16000, results = [];
     if (err || finish !== 'tool_calls') {}
-    else if (round >= max) status(`Stopped after ${max} tool rounds. Raise the limit in settings, tools.`, true);
-    else {
-      busy = new AbortController();
-      $('send').innerHTML = ic('stop') + 'stop';
-      for (const c of m.calls) {
-        const at = ts.by[c.name];
-        let content, bad = true;
-        if (busy.signal.aborted) break;
-        if (!at) content = `There is no tool ${c.name}.`;
-        // ponytail: the browser's own confirm box; replace with an inline allow/deny row if it annoys.
-        else if (!$('mcpauto').checked && !confirm(`Run ${at.server} / ${at.tool}?\n\n${c.args}`)) content = 'The user did not allow this tool call.';
-        else {
-          status(`running ${at.server} / ${at.tool}…`);
-          try {
-            let args = {}; try { args = JSON.parse(c.args || '{}'); } catch {}
-            // "stop" ends the wait here; the server still waits for the tool's answer (up to STRATA_MCP_TIMEOUT).
-            const r = await api('/api/mcp/call', { server: at.server, tool: at.tool, arguments: args }, busy.signal);
-            content = r.content.length > cap ? r.content.slice(0, cap) + `\n[cut: ${r.content.length - cap} more characters]` : r.content;
-            bad = r.is_error;
-          } catch (e) { content = 'The tool failed: ' + e.message; }
-        }
-        results.push({ role: 'tool', id: c.id, name: c.name, content, error: bad });
-      }
-      again = results.length === m.calls.length && !busy.signal.aborted;
-      busy = null;
-      $('send').innerHTML = ic('send') + 'send';
-      status('');
-      if (again) chat.msgs.push(...results);
+    else if (round >= max) {
+      m.pendingCalls = m.calls;
+      delete m.calls;
+      paused = true;
+      status(`Pausado após ${max} rodadas de ferramentas. Clique em "Continuar" na mensagem ou aumente o limite em Settings > Tools.`, false);
+    } else {
+      const res = await executeToolCalls(m.calls, ts, round, max, cap);
+      again = res.ok;
+      if (again) chat.msgs.push(...res.results);
     }
-    if (!again) {
+    if (!again && !paused) {
       delete m.calls;
       if (!m.content && !m.think && !m.error) chat.msgs.splice(chat.msgs.indexOf(m), 1);   // nothing but the dropped calls
     }
@@ -1030,7 +1518,23 @@ async function reply(cont, round = 0) {
   save();
   if (chat === cur) show(); else list();
   stats();
-  if (again) return reply(false, round + 1);
+  if (again) return reply(false, round + 1, false, 0, 0);
+  // Auto-continuação segura quando o modelo corta por `max_tokens` (`length`) ou narra intenção sem chamar ferramenta.
+  if (!err && !paused && $('autoresume')?.checked) {
+    if (finish === 'length' && m.content && contAuto < 2) {
+      status(`Resposta atingiu max_tokens — continuando automaticamente (${contAuto + 1}/2)…`, false);
+      return reply(true, round, false, nudges, contAuto + 1);
+    }
+    if (finish === 'stop' && ts.defs.length && round < max && nudges < 3 && looksLikeStalledIntent(m.content)) {
+      chat.msgs.push({
+        role: 'user',
+        content: 'Continue executando imediatamente o passo anunciado usando as ferramentas (sem apenas descrever o que vai fazer). Se já concluiu e validou tudo, forneça o resultado final.',
+      });
+      save();
+      status(`Auto-continuando ação pendente (${nudges + 1}/3)…`, false);
+      return reply(false, round + 1, false, nudges + 1, 0);
+    }
+  }
 }
 function send(text) {
   if (busy) return;
@@ -1038,6 +1542,7 @@ function send(text) {
   renderPreview();
   if (!text && !images.length) return;
   if (!cur) { cur = { id: Date.now().toString(36) + Math.random().toString(36).slice(2, 6), title: text.slice(0, 60) || 'image', at: Date.now(), system: nextSystem, msgs: [] }; nextSystem = ''; chats.push(cur); }
+  for (const prev of cur.msgs) delete prev.pendingCalls;
   cur.msgs.push({ role: 'user', content: text, images });
   cur.at = Date.now();
   save();
@@ -1046,6 +1551,7 @@ function send(text) {
 function regenerate() {
   if (busy || !cur) return;
   while (cur.msgs.length && cur.msgs.at(-1).role !== 'user') cur.msgs.pop();
+  if ((cur.compactAt || 0) >= cur.msgs.length) { cur.compactAt = 0; delete cur.summary; }
   if (cur.msgs.length) reply();
 }
 $('form').onsubmit = e => {
@@ -1223,14 +1729,19 @@ let statsTimer = 0, lastStats = null, live = null;   // live: { rate } while a r
 function sbar(s = lastStats) {
   const last = s?.recent?.at(-1);
   const dec = live?.rate ?? (last && last.completion_tokens > 1 && last.decode_ms > 0 ? (last.completion_tokens - 1) / (last.decode_ms / 1000) : 0);
+  const est = cur && cur.msgs.length ? estimateTokens(cur.system?.trim() || $('system').value.trim(), wireChat(cur), $('tools').checked ? toolset().defs : []) : 0;
+  const ctxUsed = est || (last ? last.prompt_tokens + last.completion_tokens : 0);
+  const ctxRatio = s?.ctx ? ctxUsed / s.ctx : 0;
+  const ctxCls = ctxRatio >= 0.85 ? 'hot' : ctxRatio >= 0.70 ? 'warn' : '';
   $('sbar').innerHTML = [
     dec ? `<span><b>${dec.toFixed(1)}</b> tok/s</span>` : '',
     last ? `<span class="wide">ttft ${esc(secs(last.prefill_ms / 1000))}</span>` : '',
-    s?.ctx ? `<span>ctx ${num(last ? last.prompt_tokens + last.completion_tokens : 0)}/${num(s.ctx)}</span>` : '',
+    s?.ctx ? `<span class="${ctxCls}">ctx ${est ? '~' : ''}${num(ctxUsed)}/${num(s.ctx)}</span>` : '',
     s?.vram ? `<span class="wide">vram ${esc(gb(s.vram[0]))}/${esc(gb(s.vram[1]))}</span>` : '',
     s?.experts ? `<span class="wide">experts ${(100 * s.experts[0] / Math.max(1, s.experts[0] + s.experts[1])).toFixed(0)}%</span>` : '',
     `<span class="dev wide">${esc(s ? [s.backend, s.device || s.system?.cpu].filter(Boolean).join(' · ').toLowerCase() : 'offline')}</span>`,
   ].join('');
+  updateCompactBtn();
 }
 async function stats() {
   clearTimeout(statsTimer);
@@ -1351,6 +1862,67 @@ function selftest() {
     ['import keeps the newer chat', () => swap([{ id: 'x', title: 'new', at: 5, msgs: [] }], () => merge(pack([{ id: 'x', title: 'old', at: 1, msgs: [] }])) === 0 && chats[0].title === 'new')],
     ['import rejects other files', () => { try { merge('{"chats":[{"id":1}]}'); return false; } catch { return true; } }],
     ['import drops remote images', () => swap([], () => { merge(pack([{ id: 'y', title: 't', at: 1, msgs: [{ role: 'user', content: '', images: ['https://example.com/a.png', 'data:image/png;base64,AA=='] }] }])); return chats[0].msgs[0].images.length === 1; })],
+    ['observation masking keeps tool_call_id and recent tools', () => {
+      const big = 'FILE: src/app.ts (200L)\n' + 'x'.repeat(1200);
+      const c = {
+        id: 'm1', title: 't', at: 1, msgs: [
+          { role: 'user', content: 'u1' },
+          { role: 'assistant', content: '', calls: [{ id: 'c1', name: 'dev__code_read', args: '{}' }] },
+          { role: 'tool', id: 'c1', name: 'dev__code_read', content: big },
+          { role: 'assistant', content: 'a1' },
+          { role: 'user', content: 'u2' },
+          { role: 'assistant', content: '', calls: [{ id: 'c2', name: 'dev__check', args: '{}' }] },
+          { role: 'tool', id: 'c2', name: 'dev__check', content: big },
+          { role: 'assistant', content: 'a2' },
+          { role: 'user', content: 'u3' },
+        ],
+      };
+      const r1 = maskOldTools(c, 2, 1, 300, false);
+      const r2 = maskOldTools(c, 2, 1, 300, false);
+      const w = wireChat(c);
+      return r1.count === 1 && r2.count === 0 && c.msgs[2].masked && !c.msgs[6].masked
+        && w[2].role === 'tool' && w[2].tool_call_id === 'c1' && w[2].content.includes('saída antiga omitida')
+        && w[6].content === big;
+    }],
+    ['findCompactCut never splits assistant tool_calls from tool results', () => {
+      const msgs = [
+        { role: 'user', content: 'u1' },
+        { role: 'assistant', content: '', calls: [{ id: 'c1', name: 'dev__x', args: '{}' }] },
+        { role: 'tool', id: 'c1', name: 'dev__x', content: 'r1' },
+        { role: 'assistant', content: 'a1' },
+        { role: 'user', content: 'u2' },
+        { role: 'assistant', content: 'a2' },
+        { role: 'user', content: 'u3' },
+      ];
+      return findCompactCut(msgs, 0, 2, false) === 4 && findCompactCut(msgs, 4, 2, false) === -1 && findCompactCut(msgs, 4, 2, true) === 6;
+    }],
+    ['wireChat injects compacted summary as first user turn', () => {
+      const c = {
+        id: 'm2', title: 't', at: 1, summary: 'Resumo técnico.', compactAt: 2,
+        msgs: [
+          { role: 'user', content: 'old' }, { role: 'assistant', content: 'old_a' },
+          { role: 'user', content: 'new' }, { role: 'assistant', content: 'new_a' },
+        ],
+      };
+      const w = wireChat(c);
+      return w.length === 4 && w[0].role === 'user' && w[0].content.includes('Resumo técnico.') && w[1].role === 'assistant' && w[2].content === 'new';
+    }],
+    ['findCompactCut compacts long single-turn autonomous tool loops safely', () => {
+      const msgs = [{ role: 'user', content: 'construa o modulo inteiro' }];
+      for (let i = 0; i < 8; i++) {
+        msgs.push({ role: 'assistant', content: '', think: 'p' + i, calls: [{ id: 'c' + i, name: 'dev__code_read', args: '{}' }] });
+        msgs.push({ role: 'tool', id: 'c' + i, name: 'dev__code_read', content: 'ok' });
+      }
+      const cut = findCompactCut(msgs, 0, 2, false);
+      const w = wire(msgs, null, { summary: 'Resumo parcial.', compactAt: cut });
+      return cut > 0 && msgs[cut].role === 'assistant' && w[0].role === 'user' && w[1].role === 'assistant' && w[1].reasoning_content === 'p4' && w[2].role === 'tool';
+    }],
+    ['looksLikeStalledIntent catches narration without tool calls and ignores final answers or questions', () => {
+      return looksLikeStalledIntent('Agora, deixe-me ler com mais atenção a seção da documentação do modelo de domínio sobre domain_events tabelas e a estrutura existente do projeto.')
+        && looksLikeStalledIntent('Let me inspect src/main.rs next.')
+        && !looksLikeStalledIntent('Alterações concluídas e todos os 12 testes passaram.')
+        && !looksLikeStalledIntent('Qual banco de dados você prefere usar?');
+    }],
   ];
   const bad = tests.filter(([, f]) => { try { return !f(); } catch { return true; } }).map(([n]) => 'selftest: FAIL ' + n);
   const pre = el('pre'); pre.id = 'selftest'; pre.textContent = bad.length ? bad.join('\n') : 'selftest: ok';

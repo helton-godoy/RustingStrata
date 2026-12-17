@@ -76,8 +76,15 @@ impl CpuWorker {
             let m = unsafe { &*(mp as *const Model) };
             // Missed experts not in the page cache are read from the drive: reading all of a layer's ahead keeps
             // the reads in flight together instead of one page fault at a time per compute thread.
-            let pre = crate::weights::Prefetch::start();
+            // STRATA_EXPERT_READAHEAD=0 desliga a thread de MADV_WILLNEED quando o shard 1 ja esta quente em RAM.
+            let pre = (std::env::var("STRATA_EXPERT_READAHEAD").as_deref() != Ok("0"))
+                .then(crate::weights::Prefetch::start);
             let w = |i: usize| host as *mut u32 as usize + 4 * i;
+            let mut v_buf = vec![0u32; (3 * lay.k * TMAX).next_multiple_of(4)];
+            let mut h_u32 = vec![0u32; lay.n];
+            let mut h_f32 = vec![0f32; lay.n];
+            let mut sel_buf: Vec<(usize, f32)> = Vec::with_capacity(lay.k);
+            let mut scratch = crate::cpu_moe::ExpertScratch::new(m.cfg.n_embd, m.cfg.n_ff_exp, lay.k);
             while let Ok(seq) = rx.recv() {
                 for &il in &moe_layers {
                     let b = il * lay.stride;
@@ -97,15 +104,18 @@ impl CpuWorker {
                     let (k, kt, n) = (lay.k, lay.k * nt, lay.n);
                     // Bulk streaming reads, as in `routing`: plain loads of the Vulkan BAR mailbox are each an
                     // uncached read (~130 us for one activation).
-                    let mut v = vec![0u32; (3 * kt).next_multiple_of(4)];
-                    unsafe { read_wc(at(IDS), &mut v) };
-                    let missed: Vec<usize> = (0..kt).filter(|&j| (v[2 * kt + j] as i32) < 0).map(|j| v[j] as usize).collect();
-                    if !missed.is_empty() {
-                        // Gate and up first: they are read first.
-                        pre.send(["ffn_gate_exps.weight", "ffn_up_exps.weight", "ffn_down_exps.weight"].iter()
-                            .filter_map(|s| m.w.layer(il, s).ok())
-                            .flat_map(|t| missed.iter().map(move |&e| { let d = t.expert(e, m.cfg.n_expert).data; (d.as_ptr() as usize, d.len()) }).collect::<Vec<_>>())
-                            .collect());
+                    let vlen = (3 * kt).next_multiple_of(4);
+                    let v = &mut v_buf[..vlen];
+                    unsafe { read_wc(at(IDS), v) };
+                    if let Some(pre) = &pre && !crate::weights::preloaded() {
+                        let missed: Vec<usize> = (0..kt).filter(|&j| (v[2 * kt + j] as i32) < 0).map(|j| v[j] as usize).collect();
+                        if !missed.is_empty() {
+                            // Gate and up first: they are read first.
+                            pre.send(["ffn_gate_exps.weight", "ffn_up_exps.weight", "ffn_down_exps.weight"].iter()
+                                .filter_map(|s| m.w.layer(il, s).ok())
+                                .flat_map(|t| missed.iter().map(move |&e| { let d = t.expert(e, m.cfg.n_expert).data; (d.as_ptr() as usize, d.len()) }).collect::<Vec<_>>())
+                                .collect());
+                        }
                     }
                     if nt > 1 {
                         // A verify batch: one pass over each missed expert's weights for all of its tokens.
@@ -114,9 +124,8 @@ impl CpuWorker {
                             let sel: Vec<(usize, f32)> = (t * k..(t + 1) * k).filter(|&j| (v[2 * kt + j] as i32) < 0)
                                 .map(|j| (v[j] as usize, f32::from_bits(v[kt + j]))).collect();
                             if sel.is_empty() { continue; }
-                            let mut h = vec![0u32; n];
-                            unsafe { read_wc(at(lay.h + t * n), &mut h) };
-                            hs.push(h.into_iter().map(f32::from_bits).collect::<Vec<f32>>());
+                            unsafe { read_wc(at(lay.h + t * n), &mut h_u32) };
+                            hs.push(h_u32.iter().map(|&u| f32::from_bits(u)).collect::<Vec<f32>>());
                             sels.push(sel);
                             rows.push(t);
                         }
@@ -127,15 +136,17 @@ impl CpuWorker {
                             }
                         }
                     } else {
-                        for t in 0..nt {
-                            let sel: Vec<(usize, f32)> = (t * k..(t + 1) * k).filter(|&j| (v[2 * kt + j] as i32) < 0)
-                                .map(|j| (v[j] as usize, f32::from_bits(v[kt + j]))).collect();
-                            if sel.is_empty() { continue; }
-                            let mut h = vec![0u32; n];
-                            unsafe { read_wc(at(lay.h + t * n), &mut h) };
-                            let h: Vec<f32> = h.into_iter().map(f32::from_bits).collect();
-                            let y = crate::cpu_moe::experts(m, il, &h, &sel);
-                            unsafe { std::ptr::copy_nonoverlapping(y.as_ptr(), at(lay.y + t * n) as *mut f32, n) };
+                        sel_buf.clear();
+                        for j in 0..k {
+                            if (v[2 * kt + j] as i32) < 0 {
+                                sel_buf.push((v[j] as usize, f32::from_bits(v[kt + j])));
+                            }
+                        }
+                        if !sel_buf.is_empty() {
+                            unsafe { read_wc(at(lay.h), &mut h_u32) };
+                            for (dst, &u) in h_f32.iter_mut().zip(&h_u32) { *dst = f32::from_bits(u); }
+                            let y = crate::cpu_moe::experts_into(m, il, &h_f32, &sel_buf, &mut scratch);
+                            unsafe { std::ptr::copy_nonoverlapping(y.as_ptr(), at(lay.y) as *mut f32, n) };
                         }
                     }
                     // SeqCst fences (mfence on x86) also order and flush write-combining stores (Vulkan maps the
@@ -209,7 +220,7 @@ fn wait_req(seq: u32, req: impl Fn() -> u32, skip: impl Fn() -> u32, stop: &Atom
 /// expert passes that follow start on awake threads instead of waking a sleeping pool on the critical path. On the
 /// Qwen3.8-Flash-Next Gyro file (RTX 3060, 6 threads) worker time went from ~10.4 to ~9.1 ms a token. A request
 /// already there skips the broadcast: the threads are still awake from the last layer.
-fn wait_req_hot(seq: u32, req: impl Fn() -> u32 + Sync, skip: impl Fn() -> u32 + Sync, stop: &AtomicBool) -> Option<u32> {
+pub(crate) fn wait_req_hot(seq: u32, req: impl Fn() -> u32 + Sync, skip: impl Fn() -> u32 + Sync, stop: &AtomicBool) -> Option<u32> {
     let ahead = |v: u32| v != 0 && (v.wrapping_sub(seq) as i32) >= 0;
     let r = req();
     if r == seq || ahead(r) || ahead(skip()) || rayon::current_num_threads() < 2 { return wait_req(seq, req, skip, stop); }

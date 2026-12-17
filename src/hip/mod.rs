@@ -442,7 +442,7 @@ impl Gpu {
     }
 
     /// Decode attention: `attn_decode_gq` plus `attn_merge`, which also writes `out` quantized into xq.
-    fn attn(&self, q: u64, kc: u64, vc: u64, qg: u64, out: u64, part: u64, step: u64, nh: usize, nkv: usize, hd: usize,
+    fn attn(&self, q: u64, kc: u64, vc: u64, qg: u64, qg_sep: bool, out: u64, part: u64, step: u64, nh: usize, nkv: usize, hd: usize,
             scale: f32, gq_min: i32, nt: usize, xq: u64, sel: u64, sst: usize, sink: u64, win: usize, kvt: u64, ns1: usize) -> anyhow::Result<()> {
         if ![64, 128, 256, 512].contains(&hd) { bail!("attention head_dim {hd} unsupported (64, 128, 256 or 512)"); }
         let group = nh / nkv;
@@ -462,7 +462,7 @@ impl Gpu {
                     q, kc, vc, part, step, nh as i32, nkv as i32, hd as i32, scale, gq_min, pz, nt as i32, sel, sst as i32, sink, win as i32, kvt);
         }
         launch!(self, "attn_merge", LaunchConfig { grid_dim: (nh as u32, 1, nt as u32), block_dim: (256, 1, 1), shared_mem_bytes: 0 },
-                part, qg, out, hd as i32, ns as i32, step, ns1 as i32, gq_min, xq, sink);
+                part, qg, out, hd as i32, ns as i32, step, ns1 as i32, gq_min, xq, sink, qg_sep as i32);
         Ok(())
     }
 
@@ -866,7 +866,12 @@ impl Backend for Gpu {
 
     fn attn_rows(&self, q: u64, qg: u64, out: u64, part: u64, step: u64, nh: usize, nkv: usize, hd: usize, scale: f32, nt: usize,
                  sink: u64, win: usize, kvt: u64, splits: usize) -> anyhow::Result<()> {
-        self.attn(q, 0, 0, qg, out, part, step, nh, nkv, hd, scale, 0, nt, 0, 0, 0, sink, win, kvt, splits)
+        self.attn(q, 0, 0, qg, false, out, part, step, nh, nkv, hd, scale, 0, nt, 0, 0, 0, sink, win, kvt, splits)
+    }
+
+    fn attn_rows_gate(&self, q: u64, qg: u64, qg_sep: bool, out: u64, part: u64, step: u64, nh: usize, nkv: usize, hd: usize, scale: f32, nt: usize,
+                      sink: u64, win: usize, kvt: u64, splits: usize) -> anyhow::Result<()> {
+        self.attn(q, 0, 0, qg, qg_sep, out, part, step, nh, nkv, hd, scale, 0, nt, 0, 0, 0, sink, win, kvt, splits)
     }
 
     fn add(&self, x: u64, y: u64, n: usize) -> anyhow::Result<()> {
@@ -1068,6 +1073,11 @@ impl Backend for Gpu {
 
     fn attn_prefill_m(&self, q: u64, kc: u64, vc: u64, qg: u64, out: u64, step: u64, t: usize, nh: usize, nkv: usize, hd: usize,
                       scale: f32, qm: u64, mw: usize, sink: u64, win: usize) -> anyhow::Result<()> {
+        self.attn_prefill_m_gate(q, kc, vc, qg, false, out, step, t, nh, nkv, hd, scale, qm, mw, sink, win)
+    }
+
+    fn attn_prefill_m_gate(&self, q: u64, kc: u64, vc: u64, qg: u64, qg_sep: bool, out: u64, step: u64, t: usize, nh: usize, nkv: usize, hd: usize,
+                           scale: f32, qm: u64, mw: usize, sink: u64, win: usize) -> anyhow::Result<()> {
         if !matches!(hd, 64 | 128 | 256) { bail!("attention prefill: head_dim {hd} unsupported (64, 128 or 256)"); }
         // The tile depth has to be the one the kernel picks for itself (`FA_BK_FOR(HD)`, which takes 16 keys rather than
         // 32 at head_dim 256): 32 keys plus the score staging tile need 78 KiB, more than a 64 KiB workgroup may use,
@@ -1083,7 +1093,7 @@ impl Backend for Gpu {
         let stat = if self.kv_v_mode >= 4 { 2 * 4 * 128 * 4 } else { 0 };
         anyhow::ensure!(smem as usize + stat <= self.max_smem, "attn_prefill_{hd}: {smem} B dynamic + {stat} B static shared memory, {} allowed", self.max_smem);
         launch!(self, &format!("attn_prefill_{hd}"), cfg((t.div_ceil(64) as u32, nh as u32), 128, smem),
-                q, kc, vc, qg, out, step, t as i32, nh as i32, nkv as i32, scale, qm, mw as i32, sink, win as i32);
+                q, kc, vc, qg, out, step, t as i32, nh as i32, nkv as i32, scale, qm, mw as i32, sink, win as i32, qg_sep as i32);
         Ok(())
     }
 
@@ -1157,32 +1167,47 @@ impl Backend for Gpu {
 
     fn attn_decode_gq(&self, q: u64, kc: u64, vc: u64, qg: u64, out: u64, part: u64, step: u64, nh: usize, nkv: usize, hd: usize,
                       scale: f32, gq_min: i32, nt: usize, sink: u64, win: usize) -> anyhow::Result<()> {
-        self.attn(q, kc, vc, qg, out, part, step, nh, nkv, hd, scale, gq_min, nt, 0, 0, 0, sink, win, 0, ATT_SPLITS_1)
+        self.attn(q, kc, vc, qg, false, out, part, step, nh, nkv, hd, scale, gq_min, nt, 0, 0, 0, sink, win, 0, ATT_SPLITS_1)
     }
 
     fn attn_decode_q(&self, q: u64, kc: u64, vc: u64, qg: u64, out: u64, part: u64, step: u64, nh: usize, nkv: usize, hd: usize,
                      scale: f32, gq_min: i32, nt: usize, xq: u64, sel: u64, sst: usize, sink: u64, win: usize) -> anyhow::Result<u64> {
+        self.attn_decode_q_gate(q, kc, vc, qg, false, out, part, step, nh, nkv, hd, scale, gq_min, nt, xq, sel, sst, sink, win)
+    }
+
+    fn attn_decode_q_gate(&self, q: u64, kc: u64, vc: u64, qg: u64, qg_sep: bool, out: u64, part: u64, step: u64, nh: usize, nkv: usize, hd: usize,
+                          scale: f32, gq_min: i32, nt: usize, xq: u64, sel: u64, sst: usize, sink: u64, win: usize) -> anyhow::Result<u64> {
         let xq = if crate::cuda::llama_numerics() { 0 } else { xq };
-        self.attn(q, kc, vc, qg, out, part, step, nh, nkv, hd, scale, gq_min, nt, xq, sel, sst, sink, win, 0, ATT_SPLITS_1)?;
+        self.attn(q, kc, vc, qg, qg_sep, out, part, step, nh, nkv, hd, scale, gq_min, nt, xq, sel, sst, sink, win, 0, ATT_SPLITS_1)?;
         Ok(xq)
     }
 
     fn router_topk(&self, p: u64, n: usize, k: usize, extra_scale: f32, ids: u64, wts: u64, t: usize, sigmoid: bool) -> anyhow::Result<()> {
+        self.router_topk_bias(p, 0, n, k, extra_scale, ids, wts, t, sigmoid)
+    }
+
+    fn router_topk_bias(&self, p: u64, bias: u64, n: usize, k: usize, extra_scale: f32, ids: u64, wts: u64, t: usize, sigmoid: bool) -> anyhow::Result<()> {
         anyhow::ensure!(n <= 512 && k <= 32, "router_topk: {n} experts, top {k}");
-        launch!(self, "router_topk", cfg((t as u32, 1), 32, 0), p, n as i32, k as i32, extra_scale, ids, wts, sigmoid as i32);
+        launch!(self, "router_topk", cfg((t as u32, 1), 32, 0), p, bias, n as i32, k as i32, extra_scale, ids, wts, sigmoid as i32);
         Ok(())
     }
 
     fn moe_route(&self, p: u64, n: usize, k: usize, extra_scale: f32, table: u64, ids: u64, wts: u64, slots: u64, wh: u64, h: u64,
                  mb: u64, nh: usize, h_off: usize, step: u64, t: usize, pid: u64, sigmoid: bool) -> anyhow::Result<()> {
+        self.moe_route_bias(p, 0, n, k, extra_scale, table, ids, wts, slots, wh, h, mb, nh, h_off, step, t, pid, sigmoid)
+    }
+
+    fn moe_route_bias(&self, p: u64, bias: u64, n: usize, k: usize, extra_scale: f32, table: u64, ids: u64, wts: u64, slots: u64, wh: u64, h: u64,
+                      mb: u64, nh: usize, h_off: usize, step: u64, t: usize, pid: u64, sigmoid: bool) -> anyhow::Result<()> {
         anyhow::ensure!(n <= 512 && k <= 32, "moe_route: {n} experts, top {k}");
-        launch!(self, "moe_route", cfg((1, 1), 256, 0), p, n as i32, k as i32, extra_scale, table, ids, wts, slots, wh, h, mb,
+        launch!(self, "moe_route", cfg((1, 1), 256, 0), p, bias, n as i32, k as i32, extra_scale, table, ids, wts, slots, wh, h, mb,
                 nh as i32, h_off as i32, step, t as i32, pid, sigmoid as i32);
         Ok(())
     }
 
     fn moe_mailbox_optional(&self) -> bool { true }
     fn moe_prefetch_supported(&self) -> bool { false }
+    fn max_expert_pool_bytes(&self) -> usize { usize::MAX }
 
     fn moe_combine(&self, x: u64, ye: u64, w: u64, k: usize, sh: u64, sg: u64, mb: u64, y_off: usize, step: u64, slots: u64, n: usize, t: usize) -> anyhow::Result<()> {
         let mut c = Self::grid(n);

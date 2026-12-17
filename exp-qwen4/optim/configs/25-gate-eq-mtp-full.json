@@ -1,0 +1,25 @@
+{
+  "binary": "target/release/rustingstrata",
+  "prompt": "prompt_short.txt",
+  "flags": [
+    "--kv",
+    "q8",
+    "--ctx",
+    "16384",
+    "--chunk",
+    "512",
+    "--mtp",
+    "1",
+    "--spec-type",
+    "none",
+    "--vram-margin",
+    "64",
+    "--fixed-experts",
+    "-n",
+    "128"
+  ],
+  "env": {
+    "STRATA_DIRECT_ROWS": "0"
+  },
+  "samples": 1
+}

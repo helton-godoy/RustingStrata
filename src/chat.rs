@@ -188,7 +188,12 @@ impl Msg {
             }).collect::<anyhow::Result<_>>()?,
             _ => bail!("tool_calls must be an array on an assistant message"),
         };
-        Ok(Msg { role: role.into(), content, reasoning: m.get("reasoning_content").as_str().map(Into::into), calls, images })
+        let reasoning = m
+            .get("reasoning_content")
+            .as_str()
+            .or_else(|| m.get("reasoning").as_str())
+            .map(Into::into);
+        Ok(Msg { role: role.into(), content, reasoning, calls, images })
     }
 }
 
@@ -210,6 +215,9 @@ pub fn tool_def(t: &Json) -> anyhow::Result<Json> {
 pub enum Template {
     /// Qwen3.6: `<function=name><parameter=key>` calls, contents trimmed, an empty think block when thinking is off.
     Xml,
+    /// Qwen4-35B-A3B: cabecalho `Reasoning effort is set to <off|low|high|xhigh>.`, chamadas XML `<function=..>`,
+    /// `<think>` sem quebra de linha inicial e respostas de ferramenta em turno proprio `<|im_start|>tool`.
+    Qwen4,
     /// Qwen3 2507 and Qwen3-Next: `{"name": .., "arguments": ..}` calls. `reasoning` (2507) puts the turns after the
     /// last user query in a think block; `hybrid` (Qwen3, which has `enable_thinking`) closes an empty think block
     /// when thinking is off.
@@ -223,6 +231,8 @@ pub enum Template {
 }
 
 const XML_RULES: &str = "\n\nIf you choose to call a function ONLY reply in the following format with NO suffix:\n\n<tool_call>\n<function=example_function_name>\n<parameter=example_parameter_1>\nvalue_1\n</parameter>\n<parameter=example_parameter_2>\nThis is the value for the second parameter\nthat can span\nmultiple lines\n</parameter>\n</function>\n</tool_call>\n\n<IMPORTANT>\nReminder:\n- Function calls MUST follow the specified format: an inner <function=...></function> block must be nested within <tool_call></tool_call> XML tags\n- Required parameters MUST be specified\n- You may provide optional reasoning for your function call in natural language BEFORE the function call, but NOT after\n- If there is no function call available, answer the question like normal with your current knowledge and do not tell the user about function calls\n</IMPORTANT>";
+const QWEN4_TOOLS_HEAD: &str = "\n\n# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>";
+const QWEN4_TOOLS_TAIL: &str = "\n</tools>\n\nIf you choose to call a function, use exactly this format:\n<tool_call>\n<function={function-name}>\n<parameter={parameter-name}>\n{parameter-value}\n</parameter>\n</function>\n</tool_call>";
 const JSON_HEAD: &str = "# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>";
 const JSON_TAIL: &str = "\n</tools>\n\nFor each function call, return a json object with function name and arguments within <tool_call></tool_call> XML tags:\n<tool_call>\n{\"name\": <function-name>, \"arguments\": <args-json-object>}\n</tool_call><|im_end|>\n";
 const TAG: &str = "<tool_call>";
@@ -419,12 +429,71 @@ fn split_think<'a>(m: &'a Msg, c: &'a str) -> (&'a str, &'a str) {
     (r.trim_start_matches('\n'), c.rsplit("</think>").next().unwrap().trim_start_matches('\n'))
 }
 
+/// Mapeia `think` + `reasoning_effort` de cliente para os niveis aceitos pelo template do Qwen 4.
+fn qwen4_effort(think: bool, effort: Option<&str>) -> &'static str {
+    if !think { return "off"; }
+    match effort.map(|s| s.trim().to_ascii_lowercase()).as_deref() {
+        Some("off" | "none" | "minimal" | "disabled" | "false" | "0") => "off",
+        Some("low") => "low",
+        Some("xhigh" | "max" | "maximum") => "xhigh",
+        _ => "high",
+    }
+}
+
+/// Renderizacao do protocolo oficial do Qwen4-35B-A3B (espelha `chat_template.jinja` / `qwen4_dialect.py`).
+fn render_qwen4(msgs: &[Msg], tools: &[Json], think: bool, preserve: bool, generate: bool, effort: Option<&str>) -> String {
+    let level = qwen4_effort(think, effort);
+    let mut s = format!("<|im_start|>system\nReasoning effort is set to {level}.");
+    if !tools.is_empty() {
+        s += QWEN4_TOOLS_HEAD;
+        for t in tools {
+            s += "\n";
+            s += &t.dump();
+        }
+        s += QWEN4_TOOLS_TAIL;
+    }
+    s += "<|im_end|>\n";
+    let lq = last_query(msgs, false);
+    for (i, m) in msgs.iter().enumerate() {
+        match m.role.as_str() {
+            "system" => s += &format!("<|im_start|>system\n{}<|im_end|>\n", m.content),
+            "user" => s += &format!("<|im_start|>user\n{}<|im_end|>\n", m.content),
+            "tool" => s += &format!("<|im_start|>tool\n{}\n<|im_end|>\n", m.content),
+            "assistant" => {
+                let (r, c) = split_think(m, &m.content);
+                let reasoning = if preserve || i > lq { r } else { "" };
+                s += &format!("<|im_start|>assistant\n<think>{reasoning}</think>{c}");
+                for call in &m.calls {
+                    s += &format!("<tool_call>\n<function={}>\n", call.name);
+                    if let Json::Obj(o) = &call.args {
+                        for (k, v) in o {
+                            let val = match v {
+                                Json::Str(x) => x.clone(),
+                                _ => v.dump(),
+                            };
+                            s += &format!("<parameter={k}>\n{val}\n</parameter>\n");
+                        }
+                    }
+                    s += "</function>\n</tool_call>";
+                }
+                s += "<|im_end|>\n";
+            }
+            _ => s += &format!("<|im_start|>system\n{}<|im_end|>\n", m.content),
+        }
+    }
+    if generate {
+        s += if level != "off" { "<|im_start|>assistant\n<think>" } else { "<|im_start|>assistant\n<think></think>" };
+    }
+    s
+}
+
 impl Template {
     /// The family of a GGUF's `tokenizer.chat_template`. Files without one get Qwen3.6's format.
     pub fn detect(src: Option<&str>) -> Template {
         match src {
             Some(s) if s.contains("｜DSML｜") => Template::Ds,
             Some(s) if s.contains("<|observation|>") && s.contains("<|begin_of_text|>") => Template::Flint,
+            Some(s) if s.contains("Reasoning effort is set to") && s.contains("<function=") => Template::Qwen4,
             Some(s) if !s.contains("<function=") && s.contains(TAG) => Template::Json { reasoning: s.contains("reasoning_content"), hybrid: s.contains("enable_thinking") },
             _ => Template::Xml,
         }
@@ -435,6 +504,11 @@ impl Template {
     /// every earlier reply, not only of those after the last user turn (Qwen3.6's `preserve_thinking`), so a new user
     /// turn leaves the text of the earlier ones as it was and their cached state can be reused.
     pub fn render(&self, msgs: &[Msg], tools: &[Json], think: bool, preserve: bool, generate: bool) -> String {
+        self.render_with_effort(msgs, tools, think, preserve, generate, None)
+    }
+
+    /// Versao de `render` que tambem repassa `reasoning_effort` (usado por `Template::Qwen4`).
+    pub fn render_with_effort(&self, msgs: &[Msg], tools: &[Json], think: bool, preserve: bool, generate: bool, effort: Option<&str>) -> String {
         let mut s = String::new();
         let tool_end = |s: &mut String, i: usize| {
             if i + 1 == msgs.len() || msgs[i + 1].role != "tool" { *s += "<|im_end|>\n"; }
@@ -442,6 +516,7 @@ impl Template {
         match *self {
             Template::Flint => s += &render_flint(msgs, tools, generate),
             Template::Ds => s += &render_ds(msgs, tools, think, preserve, generate),
+            Template::Qwen4 => s += &render_qwen4(msgs, tools, think, preserve, generate, effort),
             Template::Xml => {
                 // Every leading system message goes into the one system block (SillyTavern sends a card as many).
                 let n_sys = msgs.iter().take_while(|m| m.role == "system").count();
@@ -534,8 +609,13 @@ impl Template {
     /// model continues that reply (prefill, as llama.cpp's server and the Anthropic Messages API do). `None` when
     /// the last message is not one.
     pub fn render_open(&self, msgs: &[Msg], tools: &[Json], think: bool, preserve: bool) -> Option<String> {
+        self.render_open_with_effort(msgs, tools, think, preserve, None)
+    }
+
+    /// Versao de `render_open` com suporte a `reasoning_effort` (Qwen 4).
+    pub fn render_open_with_effort(&self, msgs: &[Msg], tools: &[Json], think: bool, preserve: bool, effort: Option<&str>) -> Option<String> {
         msgs.last().filter(|m| m.role == "assistant" && m.calls.is_empty())?;
-        let s = self.render(msgs, tools, think, preserve, false);
+        let s = self.render_with_effort(msgs, tools, think, preserve, false, effort);
         let end = match self { Template::Ds => "<｜end▁of▁sentence｜>", Template::Flint => "", _ => "<|im_end|>\n" };
         Some(s.strip_suffix(end).unwrap_or(&s).to_string())
     }
@@ -550,7 +630,8 @@ impl Template {
     pub fn parse_calls(&self, text: &str, tools: &[Json]) -> Option<(String, Vec<(String, String)>)> {
         if let Template::Ds = self { return ds_calls(text); }
         if let Template::Flint = self { return flint_calls(text); }
-        let start = text.find(TAG)?;
+        let from = if matches!(self, Template::Qwen4) { text.rfind("</think>").map_or(0, |p| p + 8) } else { 0 };
+        let start = from + text[from..].find(TAG)?;
         let mut rest = &text[start..];
         let mut calls = Vec::new();
         loop {
@@ -558,7 +639,12 @@ impl Template {
             if rest.is_empty() { break; }
             let inner;
             (inner, rest) = rest.strip_prefix(TAG)?.split_once("</tool_call>")?;
-            calls.push(match self { Template::Ds | Template::Flint => unreachable!(), Template::Xml => xml_call(inner, tools)?, Template::Json { .. } => json_call(inner)? });
+            calls.push(match self {
+                Template::Ds | Template::Flint => unreachable!(),
+                Template::Xml => xml_call(inner, tools)?,
+                Template::Qwen4 => qwen4_call(inner, tools)?,
+                Template::Json { .. } => json_call(inner)?,
+            });
         }
         Some((text[..start].trim_end().to_string(), calls))
     }
@@ -567,7 +653,30 @@ impl Template {
     pub fn finished_calls(&self, text: &str, tools: &[Json]) -> Option<(String, Vec<(String, String)>)> {
         if matches!(self, Template::Ds | Template::Flint) { return None; }
         let end = text.rfind("</tool_call>")? + "</tool_call>".len();
-        self.parse_calls(&text[..end], tools)
+        if let Some(res) = self.parse_calls(&text[..end], tools) {
+            return Some(res);
+        }
+        // Em Qwen4, recupera blocos `<tool_call>...</tool_call>` válidos mesmo quando o modelo
+        // inseriu breve texto de transição entre duas chamadas no mesmo turno.
+        if matches!(self, Template::Qwen4) {
+            let from = text.rfind("</think>").map_or(0, |p| p + 8);
+            let slice = &text[..end];
+            let first = from + slice[from..].find(TAG)?;
+            let mut rest = &slice[first..];
+            let mut calls = Vec::new();
+            while let Some(rel) = rest.find(TAG) {
+                let after = &rest[rel + TAG.len()..];
+                let Some((inner, tail)) = after.split_once("</tool_call>") else { break };
+                if let Some(c) = qwen4_call(inner, tools) {
+                    calls.push(c);
+                }
+                rest = tail;
+            }
+            if !calls.is_empty() {
+                return Some((slice[..first].trim_end().to_string(), calls));
+            }
+        }
+        None
     }
     /// The calls of a reply that is still being written, as (name, arguments) for a stream: the arguments of each are
     /// a prefix of what `parse_calls` gives for the finished reply. A finished call is whole; in the call still open
@@ -577,14 +686,21 @@ impl Template {
     pub fn partial_calls(&self, text: &str, tools: &[Json]) -> Vec<(String, String)> {
         let mut out = Vec::new();
         if matches!(self, Template::Ds | Template::Flint) { return out; }
-        let Some(start) = text.find(TAG) else { return out };
-        let mut rest = &text[start..];
+        let from = if matches!(self, Template::Qwen4) { text.rfind("</think>").map_or(0, |p| p + 8) } else { 0 };
+        let Some(rel) = text[from..].find(TAG) else { return out };
+        let mut rest = &text[from + rel..];
         while let Some(r) = rest.trim_start().strip_prefix(TAG) {
             let Some((inner, after)) = r.split_once("</tool_call>") else {
-                if let Template::Xml = self && let Some(c) = xml_partial(r, tools) { out.push(c); }
+                if matches!(self, Template::Xml | Template::Qwen4) && let Some(c) = xml_partial(r, tools) { out.push(c); }
                 break;
             };
-            match if let Template::Xml = self { xml_call(inner, tools) } else { json_call(inner) } { Some(c) => out.push(c), None => break }
+            let parsed = match self {
+                Template::Xml => xml_call(inner, tools),
+                Template::Qwen4 => qwen4_call(inner, tools),
+                Template::Json { .. } => json_call(inner),
+                Template::Ds | Template::Flint => None,
+            };
+            match parsed { Some(c) => out.push(c), None => break }
             rest = after;
         }
         out
@@ -636,6 +752,38 @@ fn json_call(inner: &str) -> Option<(String, String)> {
     };
     let Json::Obj(_) = args else { return None };
     Some((v.get("name").as_str()?.to_string(), args.dump()))
+}
+
+/// Parser resiliente para `Template::Qwen4`: tenta XML estrito, depois XML tolerando falta
+/// de `</function>` no fim do bloco e, por fim, fallback JSON `{"name":..,"arguments":..}`.
+fn qwen4_call(inner: &str, tools: &[Json]) -> Option<(String, String)> {
+    xml_call(inner, tools)
+        .or_else(|| xml_call_lenient(inner, tools))
+        .or_else(|| json_call(inner))
+}
+
+fn xml_call_lenient(inner: &str, tools: &[Json]) -> Option<(String, String)> {
+    let (name, mut r) = inner.trim_start().strip_prefix("<function=")?.split_once('>')?;
+    let name = name.trim();
+    if name.is_empty() { return None; }
+    let props = tools.iter().map(|t| t.get("function")).find(|f| f.get("name").as_str() == Some(name))
+        .map_or(&NULL, |f| f.get("parameters").get("properties"));
+    let mut args = Vec::new();
+    loop {
+        r = r.trim_start();
+        if r.is_empty() {
+            break;
+        }
+        if let Some(x) = r.strip_prefix("</function>") {
+            if !x.trim().is_empty() { return None; }
+            break;
+        }
+        let (k, x) = r.strip_prefix("<parameter=")?.split_once('>')?;
+        let (v, x) = x.split_once("</parameter>")?;
+        r = x;
+        args.push((k.trim().to_string(), xml_value(v, props.get(k.trim()))));
+    }
+    Some((name.to_string(), Json::Obj(args).dump()))
 }
 
 /// `<function=name>` with `<parameter=key>\nvalue\n</parameter>` items. A value is a string when the tool's schema
@@ -934,5 +1082,97 @@ mod flint_tests {
         let t = "Hel<tool_call>calc<arg_key>x</arg_key><arg_value>2</arg_value></tool_call>";
         assert_eq!(Template::Flint.parse_calls(t, &[]).unwrap(), ("Hel".into(), vec![("calc".into(), r#"{"x":2}"#.into())]));
         assert_eq!(Template::Flint.parse_calls("plain", &[]), None);
+    }
+}
+
+#[cfg(test)]
+mod qwen4_tests {
+    use super::*;
+
+    #[test]
+    fn qwen4_detect_and_efforts() {
+        let tpl = "Reasoning effort is set to high. <function={function-name}>";
+        assert_eq!(Template::detect(Some(tpl)), Template::Qwen4);
+        let u = [Msg::new("user", "What is the weather in Paris?")];
+        assert_eq!(
+            Template::Qwen4.render(&u, &[], true, true, true),
+            "<|im_start|>system\nReasoning effort is set to high.<|im_end|>\n<|im_start|>user\nWhat is the weather in Paris?<|im_end|>\n<|im_start|>assistant\n<think>"
+        );
+        assert_eq!(
+            Template::Qwen4.render_with_effort(&u, &[], true, true, true, Some("xhigh")),
+            "<|im_start|>system\nReasoning effort is set to xhigh.<|im_end|>\n<|im_start|>user\nWhat is the weather in Paris?<|im_end|>\n<|im_start|>assistant\n<think>"
+        );
+        assert_eq!(
+            Template::Qwen4.render_with_effort(&u, &[], true, true, true, Some("low")),
+            "<|im_start|>system\nReasoning effort is set to low.<|im_end|>\n<|im_start|>user\nWhat is the weather in Paris?<|im_end|>\n<|im_start|>assistant\n<think>"
+        );
+        assert_eq!(
+            Template::Qwen4.render_with_effort(&u, &[], false, true, true, None),
+            "<|im_start|>system\nReasoning effort is set to off.<|im_end|>\n<|im_start|>user\nWhat is the weather in Paris?<|im_end|>\n<|im_start|>assistant\n<think></think>"
+        );
+        assert_eq!(
+            Template::Qwen4.render_with_effort(&u, &[], true, true, true, Some("off")),
+            "<|im_start|>system\nReasoning effort is set to off.<|im_end|>\n<|im_start|>user\nWhat is the weather in Paris?<|im_end|>\n<|im_start|>assistant\n<think></think>"
+        );
+    }
+
+    #[test]
+    fn qwen4_system_history_and_tools() {
+        let m = [Msg::new("system", "Be brief."), Msg::new("user", "What is the weather in Paris?")];
+        assert_eq!(
+            Template::Qwen4.render(&m, &[], true, true, true),
+            "<|im_start|>system\nReasoning effort is set to high.<|im_end|>\n<|im_start|>system\nBe brief.<|im_end|>\n<|im_start|>user\nWhat is the weather in Paris?<|im_end|>\n<|im_start|>assistant\n<think>"
+        );
+        let mut a = Msg::new("assistant", "Sunny.");
+        a.reasoning = Some("Look it up.".into());
+        let h = [Msg::new("user", "What is the weather in Paris?"), a, Msg::new("user", "And Rome?")];
+        assert_eq!(
+            Template::Qwen4.render(&h, &[], true, true, true),
+            "<|im_start|>system\nReasoning effort is set to high.<|im_end|>\n<|im_start|>user\nWhat is the weather in Paris?<|im_end|>\n<|im_start|>assistant\n<think>Look it up.</think>Sunny.<|im_end|>\n<|im_start|>user\nAnd Rome?<|im_end|>\n<|im_start|>assistant\n<think>"
+        );
+        assert_eq!(
+            Template::Qwen4.render(&h, &[], true, false, true),
+            "<|im_start|>system\nReasoning effort is set to high.<|im_end|>\n<|im_start|>user\nWhat is the weather in Paris?<|im_end|>\n<|im_start|>assistant\n<think></think>Sunny.<|im_end|>\n<|im_start|>user\nAnd Rome?<|im_end|>\n<|im_start|>assistant\n<think>"
+        );
+        let tool: Json = serde_json::from_str(
+            r#"{"type":"function","function":{"name":"get_weather","description":"Weather for a city","parameters":{"type":"object","properties":{"city":{"type":"string"},"days":{"type":"integer"}},"required":["city"]}}}"#,
+        ).unwrap();
+        let mut call_msg = Msg::new("assistant", "");
+        call_msg.reasoning = Some("I should call the tool.".into());
+        call_msg.calls.push(Call {
+            name: "get_weather".into(),
+            args: serde_json::from_str(r#"{"city":"Paris","days":3}"#).unwrap(),
+        });
+        let round = [Msg::new("user", "What is the weather in Paris?"), call_msg, Msg::new("tool", "sunny 21C")];
+        let rendered = Template::Qwen4.render(&round, &[tool.clone()], true, true, true);
+        assert!(rendered.contains("If you choose to call a function, use exactly this format:"));
+        assert!(rendered.contains("<think>I should call the tool.</think><tool_call>\n<function=get_weather>\n<parameter=city>\nParis\n</parameter>\n<parameter=days>\n3\n</parameter>\n</function>\n</tool_call><|im_end|>\n<|im_start|>tool\nsunny 21C\n<|im_end|>\n<|im_start|>assistant\n<think>"));
+        let reply = "<think>Ignore <tool_call> here</think><tool_call>\n<function=get_weather>\n<parameter=city>\nParis\n</parameter>\n<parameter=days>\n3\n</parameter>\n</function>\n</tool_call>";
+        let (txt, calls) = Template::Qwen4.parse_calls(reply, &[tool.clone()]).unwrap();
+        assert_eq!(txt, "<think>Ignore <tool_call> here</think>");
+        assert_eq!(calls, vec![("get_weather".into(), r#"{"city": "Paris", "days": 3}"#.into())]);
+
+        // Resiliência Qwen4: falta de `</function>`, fallback JSON e texto intermediário entre chamadas.
+        let missing_close = "Lendo...\n<tool_call>\n<function=get_weather>\n<parameter=city>\nParis\n</parameter>\n</tool_call>";
+        let (t2, c2) = Template::Qwen4.parse_calls(missing_close, &[tool.clone()]).unwrap();
+        assert_eq!(t2, "Lendo...");
+        assert_eq!(c2, vec![("get_weather".into(), r#"{"city": "Paris"}"#.into())]);
+
+        let json_fb = "Lendo...\n<tool_call>\n{\"name\": \"get_weather\", \"arguments\": {\"city\": \"Rome\"}}\n</tool_call>";
+        let (_, c3) = Template::Qwen4.parse_calls(json_fb, &[tool.clone()]).unwrap();
+        assert_eq!(c3, vec![("get_weather".into(), r#"{"city": "Rome"}"#.into())]);
+
+        let between = "Agora vou ler:\n<tool_call>\n<function=get_weather>\n<parameter=city>\nParis\n</parameter>\n</function>\n</tool_call>\nE também:\n<tool_call>\n<function=get_weather>\n<parameter=city>\nRome\n</parameter>\n</function>\n</tool_call>";
+        let (t4, c4) = Template::Qwen4.finished_calls(between, &[tool]).unwrap();
+        assert_eq!(t4, "Agora vou ler:");
+        assert_eq!(c4.len(), 2);
+
+        // `Msg::from_json` aceita `reasoning` além de `reasoning_content`, e `render_qwen4` usa booleans JSON.
+        let m_reas = Msg::from_json(&serde_json::from_str::<Json>(r#"{"role":"assistant","content":"ok","reasoning":"passo 1"}"#).unwrap()).unwrap();
+        assert_eq!(m_reas.reasoning.as_deref(), Some("passo 1"));
+        let mut bool_call = Msg::new("assistant", "");
+        bool_call.calls.push(Call { name: "f".into(), args: serde_json::from_str(r#"{"flag":true}"#).unwrap() });
+        let rendered_bool = Template::Qwen4.render(&[Msg::new("user", "go"), bool_call], &[], true, true, true);
+        assert!(rendered_bool.contains("<parameter=flag>\ntrue\n</parameter>"), "{rendered_bool}");
     }
 }

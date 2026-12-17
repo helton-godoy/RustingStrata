@@ -1,0 +1,6 @@
+<|im_start|>system
+Reasoning effort is set to low.<|im_end|>
+<|im_start|>user
+Qual é o valor de 37 * 43 + 19? Responda com o número final.<|im_end|>
+<|im_start|>assistant
+<think>

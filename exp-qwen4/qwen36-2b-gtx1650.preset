@@ -1,0 +1,18 @@
+# Preset otimizado para Qwen4-35B-A3B (UD-IQ4_XS) em i5-11300H + GTX 1650 4 GiB
+# Uso:
+#   STRATA_KV_HOST=all STRATA_CUDA_MTP_SHORTLIST=1 STRATA_DIRECT_ROWS=0 STRATA_PREFILL_PROTECT=1 \
+#     /home/helton/git/RustingStrata/target/release/rustingstrata serve \
+#     --model /home/helton/git/RustingStrata/exp-qwen4/Qwen4-35B-A3B/UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf \
+#     --preset /home/helton/git/RustingStrata/exp-qwen4/qwen4-gtx1650.preset
+models-dir = "/media/helton/arquivos/model/Qwen3.5-2B-UD-Q4_K_XL.gguf"
+gpu = true
+backend = cuda
+device = 0
+kv = q8
+ctx = 262144
+chunk = 2048
+mtp = 0
+spec-type = none
+vram-margin = 96
+threads = 6
+short = 32

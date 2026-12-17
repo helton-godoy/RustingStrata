@@ -568,6 +568,11 @@ pub trait Backend: Send {
     /// words a row, rows up to `t` rounded up to 64; see `qsa_select`). `qm` 0: no mask. `sink` (0 = none): per-head
     /// attention-sink logits. `win` (0 = none): sliding-window width.
     fn attn_prefill_m(&self, q: u64, kc: u64, vc: u64, qg: u64, out: u64, step: u64, t: usize, nh: usize, nkv: usize, hd: usize, scale: f32, qm: u64, mw: usize, sink: u64, win: usize) -> anyhow::Result<()>;
+    /// `attn_prefill_m` with `qg_sep = true` when `qg` is a separate contiguous `[t, nh * hd]` gate tensor.
+    fn attn_prefill_m_gate(&self, q: u64, kc: u64, vc: u64, qg: u64, qg_sep: bool, out: u64, step: u64, t: usize, nh: usize, nkv: usize, hd: usize, scale: f32, qm: u64, mw: usize, sink: u64, win: usize) -> anyhow::Result<()> {
+        anyhow::ensure!(!qg_sep, "{}: separate attn_gate not implemented", self.name());
+        self.attn_prefill_m(q, kc, vc, qg, out, step, t, nh, nkv, hd, scale, qm, mw, sink, win)
+    }
     /// QSA indexer keys (see `Model::qsa`): pool the blocks of 4 positions that the `t` raw keys (rows of 128) at
     /// positions step[0] .. complete into `pool` (rows of 128 per block: mean, rms norm with `w`, NEOX rope at the
     /// block's first position). `ring`: 4 rows of 128, the raw keys of the incomplete block (row = position % 4).
@@ -618,6 +623,11 @@ pub trait Backend: Send {
         self.attn_decode_gq(q, kc, vc, qg, out, part, step, nh, nkv, hd, scale, gq_min, nt, sink, win)?;
         Ok(0)
     }
+    /// `attn_decode_q` with `qg_sep = true` when `qg` is a separate contiguous `[nt, nh * hd]` gate tensor.
+    fn attn_decode_q_gate(&self, q: u64, kc: u64, vc: u64, qg: u64, qg_sep: bool, out: u64, part: u64, step: u64, nh: usize, nkv: usize, hd: usize, scale: f32, gq_min: i32, nt: usize, xq: u64, sel: u64, sst: usize, sink: u64, win: usize) -> anyhow::Result<u64> {
+        anyhow::ensure!(!qg_sep, "{}: separate attn_gate not implemented", self.name());
+        self.attn_decode_q(q, kc, vc, qg, out, part, step, nh, nkv, hd, scale, gq_min, nt, xq, sel, sst, sink, win)
+    }
     /// Whether `rms_norm_rope_qk_rows` and `attn_rows` exist here (`GpuModel::step_batch` needs them).
     fn kv_rows(&self) -> bool { false }
     /// `rms_norm_rope_qk` for `nt` tokens of different sequences: token t is at position `step[2t]` and stores its K
@@ -633,15 +643,29 @@ pub trait Backend: Send {
                  _splits: usize) -> anyhow::Result<()> {
         anyhow::bail!("{}: no per-row KV kernels", self.name())
     }
+    fn attn_rows_gate(&self, q: u64, qg: u64, qg_sep: bool, out: u64, part: u64, step: u64, nh: usize, nkv: usize, hd: usize, scale: f32, nt: usize, sink: u64, win: usize, kvt: u64, splits: usize) -> anyhow::Result<()> {
+        anyhow::ensure!(!qg_sep, "{}: separate attn_gate not implemented", self.name());
+        self.attn_rows(q, qg, out, part, step, nh, nkv, hd, scale, nt, sink, win, kvt, splits)
+    }
     /// `attn_decode` that shares K/V loads across a GQA group from `gq_min` positions on (tests use 0 to force it).
     fn attn_decode_gq(&self, q: u64, kc: u64, vc: u64, qg: u64, out: u64, part: u64, step: u64, nh: usize, nkv: usize, hd: usize, scale: f32, gq_min: i32, nt: usize, sink: u64, win: usize) -> anyhow::Result<()>;
     /// Route `t` tokens (logit rows of n, ids / wts rows of k). `sigmoid` selects sigmoid scores instead of softmax.
     fn router_topk(&self, p: u64, n: usize, k: usize, extra_scale: f32, ids: u64, wts: u64, t: usize, sigmoid: bool) -> anyhow::Result<()>;
+    /// `router_topk` with optional selection-only router bias (`exp_probs_b.bias`, `0` = none).
+    fn router_topk_bias(&self, p: u64, bias: u64, n: usize, k: usize, extra_scale: f32, ids: u64, wts: u64, t: usize, sigmoid: bool) -> anyhow::Result<()> {
+        anyhow::ensure!(bias == 0, "{}: exp_probs_b.bias router not implemented", self.name());
+        self.router_topk(p, n, k, extra_scale, ids, wts, t, sigmoid)
+    }
     /// Decode routing: `router_topk`, the expert cache lookup (slots[j] = table[ids[j]], -1 = not resident; wh[j] =
     /// wts[j] on a hit, else 0), then the routing and (on a miss) `h` (rows of nh) written to the layer mailbox at
     /// `mb` and its request flag raised. `mb` = 0 skips every mailbox store where `moe_mailbox_optional` holds. `pid`
     /// (0 = none) receives the last token's ids, the prediction the next token's prefetch uses.
     fn moe_route(&self, p: u64, n: usize, k: usize, extra_scale: f32, table: u64, ids: u64, wts: u64, slots: u64, wh: u64, h: u64, mb: u64, nh: usize, h_off: usize, step: u64, t: usize, pid: u64, sigmoid: bool) -> anyhow::Result<()>;
+    /// `moe_route` with optional selection-only router bias (`exp_probs_b.bias`, `0` = none).
+    fn moe_route_bias(&self, p: u64, bias: u64, n: usize, k: usize, extra_scale: f32, table: u64, ids: u64, wts: u64, slots: u64, wh: u64, h: u64, mb: u64, nh: usize, h_off: usize, step: u64, t: usize, pid: u64, sigmoid: bool) -> anyhow::Result<()> {
+        anyhow::ensure!(bias == 0, "{}: exp_probs_b.bias router not implemented", self.name());
+        self.moe_route(p, n, k, extra_scale, table, ids, wts, slots, wh, h, mb, nh, h_off, step, t, pid, sigmoid)
+    }
     /// `mb` = 0: no CPU part. Otherwise adds the CPU result at word `y_off` of the mailbox once its done flag is `seq`.
     fn moe_combine(&self, x: u64, ye: u64, w: u64, k: usize, sh: u64, sg: u64, mb: u64, y_off: usize, step: u64, slots: u64, n: usize, t: usize) -> anyhow::Result<()>;
     /// Whether `moe_route`/`moe_combine` accept `mb = 0`, i.e. a fully resident expert cache costs the CPU worker
@@ -650,8 +674,11 @@ pub trait Backend: Send {
     fn verify_rows(&self) -> usize { 4 }
     fn moe_mailbox_optional(&self) -> bool { false }
 
-    /// Whether `moe_prefetch` does anything here (CUDA: yes; Vulkan: no kernel, the knob is ignored).
+    /// Whether `moe_prefetch` does anything here (CUDA: yes on GPUs with >2 MB L2; Vulkan: no kernel, ignored).
     fn moe_prefetch_supported(&self) -> bool { false }
+
+    /// Maximum single allocation size for an expert cache pool (2 GiB default for Vulkan SSBO limits; unlimited on CUDA/HIP).
+    fn max_expert_pool_bytes(&self) -> usize { 2048 << 20 }
 
     /// Hint into L2 the cached slots of the experts `ids` of a layer (`table` maps expert to slot, -1 = on the CPU):
     /// `STRATA_MOE_PREFETCH`, a performance knob only. A no-op where `moe_prefetch_supported` is false.

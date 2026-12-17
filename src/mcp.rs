@@ -169,10 +169,23 @@ impl Server {
 
 /// All servers of one config file. Each server has its own lock: a slow tool blocks only its own server (the name
 /// is kept outside that lock so finding a server never waits for a running call).
-pub struct Hub { path: PathBuf, servers: Mutex<Vec<(String, std::sync::Arc<Mutex<Server>>)>>, loaded: Mutex<bool>, error: Mutex<Option<String>> }
+/// Opcionalmente inclui um servidor nativo in-process (`dev`) para ferramentas de desenvolvimento em Rust.
+pub struct Hub {
+    path: PathBuf,
+    servers: Mutex<Vec<(String, std::sync::Arc<Mutex<Server>>)>>,
+    loaded: Mutex<bool>,
+    error: Mutex<Option<String>>,
+    dev: Option<std::sync::Arc<crate::dev_tools::DevEnv>>,
+}
 
 impl Hub {
-    pub fn new(path: PathBuf) -> Hub { Hub { path, servers: Default::default(), loaded: Default::default(), error: Default::default() } }
+    pub fn new(path: PathBuf) -> Hub {
+        Self::new_with_dev(path, None)
+    }
+
+    pub fn new_with_dev(path: PathBuf, dev: Option<std::sync::Arc<crate::dev_tools::DevEnv>>) -> Hub {
+        Hub { path, servers: Default::default(), loaded: Default::default(), error: Default::default(), dev }
+    }
 
     /// Reads the file on first use (and again on `reload`, which also stops the running servers).
     fn load(&self, reload: bool) {
@@ -194,13 +207,30 @@ impl Hub {
         self.load(reload);
         let servers = self.servers.lock().unwrap().clone();
         std::thread::scope(|sc| for (_, s) in &servers { sc.spawn(move || { let mut s = s.lock().unwrap(); s.error = s.up().err().map(|e| format!("{e:#}")); }); });
-        let list: Vec<_> = servers.iter().map(|(name, s)| { let s = s.lock().unwrap(); json!({"name": name, "error": s.error, "tools": s.tools}) }).collect();
-        json!({"path": self.path, "error": *self.error.lock().unwrap(), "servers": list})
+        let mut list: Vec<Value> = Vec::new();
+        if let Some(dev) = &self.dev {
+            list.push(json!({
+                "name": crate::dev_tools::BUILTIN_SERVER_NAME,
+                "builtin": true,
+                "error": null,
+                "tools": dev.tool_schemas(),
+            }));
+        }
+        list.extend(servers.iter().map(|(name, s)| { let s = s.lock().unwrap(); json!({"name": name, "error": s.error, "tools": s.tools}) }));
+        let mut out = json!({"path": self.path, "error": *self.error.lock().unwrap(), "servers": list});
+        if let Some(dev) = &self.dev {
+            out["dev"] = dev.info_json();
+        }
+        out
     }
 
     /// Calls `tool` on `server`. A protocol failure (or a timeout) is an error and drops the connection, so the next
     /// call starts the server again; a tool's own failure comes back as `is_error` for the model to read.
     pub fn call(&self, server: &str, tool: &str, args: Value) -> anyhow::Result<Value> {
+        if server == crate::dev_tools::BUILTIN_SERVER_NAME && let Some(dev) = &self.dev {
+            let (content, is_error) = dev.call(tool, &args);
+            return Ok(json!({"content": content, "is_error": is_error}));
+        }
         self.load(false);
         let s = self.servers.lock().unwrap().iter().find(|(n, _)| n == server).map(|(_, s)| s.clone()).with_context(|| format!("no MCP server {server:?}"))?;
         let mut s = s.lock().unwrap();
@@ -223,5 +253,39 @@ impl Hub {
             t => format!("[{}]", t.unwrap_or("content")),
         }).collect();
         Ok(json!({"content": text.join("\n"), "is_error": r["isError"] == true}))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hub_exposes_builtin_dev_server_in_process() {
+        let dir = std::env::temp_dir().join(format!("strata_hub_dev_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("notes.txt"), "linha1\nlinha2\n").unwrap();
+
+        let dev = std::sync::Arc::new(
+            crate::dev_tools::DevEnv::new(crate::dev_tools::DevConfig::new(
+                &dir,
+                crate::dev_tools::security::DevPolicy::Safe,
+            ))
+            .unwrap(),
+        );
+        let hub = Hub::new_with_dev(dir.join("inexistente_mcp.json"), Some(dev));
+        let listed = hub.list(false);
+        assert!(listed["dev"]["workspace"].is_string());
+        let servers = listed["servers"].as_array().unwrap();
+        assert_eq!(servers.len(), 1);
+        assert_eq!(servers[0]["name"], "dev");
+        assert_eq!(servers[0]["builtin"], true);
+
+        let res = hub.call("dev", "code_read", json!({"path": "notes.txt"})).unwrap();
+        assert_eq!(res["is_error"], false);
+        assert!(res["content"].as_str().unwrap().contains("linha2"));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

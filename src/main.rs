@@ -300,6 +300,53 @@ struct Hosting {
     slot_save_path: Option<PathBuf>,
 }
 
+/// Opções do ambiente de desenvolvimento nativo em Rust (`serve --workspace` e `dev-mcp`).
+#[derive(clap::Args)]
+struct DevArgs {
+    /// Diretório raiz do projeto exposto ao LLM pelas ferramentas nativas (`dev`) [default: $STRATA_WORKSPACE].
+    #[arg(long, value_name = "DIR")]
+    workspace: Option<PathBuf>,
+    /// Política de segurança das ferramentas: `readonly`, `safe` (padrão) ou `full` [default: $STRATA_DEV_POLICY].
+    #[arg(long, default_value = "safe", value_parser = ["readonly", "safe", "full"])]
+    dev_policy: String,
+    /// Timeout máximo em segundos para `check`/`debug`/`deps` [default: $STRATA_DEV_TIMEOUT ou 60].
+    #[arg(long, value_name = "SECONDS")]
+    dev_timeout: Option<u64>,
+    /// Orçamento máximo em bytes por retorno de ferramenta ao LLM [default: $STRATA_DEV_MAX_OUTPUT ou 4096].
+    #[arg(long, value_name = "BYTES")]
+    dev_max_output: Option<usize>,
+    /// Habilita ferramentas seguras de pesquisa/leitura na internet (`web_search`, `web_fetch`) [default: $STRATA_DEV_WEB=1 ou política full].
+    #[arg(long)]
+    dev_web: bool,
+}
+
+impl DevArgs {
+    fn build(&self) -> anyhow::Result<Option<std::sync::Arc<rusting_strata::dev_tools::DevEnv>>> {
+        let Some(ws) = self.workspace.clone().or_else(|| std::env::var_os("STRATA_WORKSPACE").filter(|v| !v.is_empty()).map(PathBuf::from)) else {
+            return Ok(None);
+        };
+        let pol_str = if self.dev_policy != "safe" {
+            self.dev_policy.clone()
+        } else {
+            std::env::var("STRATA_DEV_POLICY").unwrap_or_else(|_| self.dev_policy.clone())
+        };
+        let policy = rusting_strata::dev_tools::security::DevPolicy::parse(&pol_str)?;
+        let mut cfg = rusting_strata::dev_tools::DevConfig::new(&ws, policy);
+        cfg.allow_web = self.dev_web
+            || std::env::var("STRATA_DEV_WEB")
+                .ok()
+                .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on"));
+        if let Some(t) = self.dev_timeout.or_else(|| std::env::var("STRATA_DEV_TIMEOUT").ok().and_then(|s| s.parse().ok())) {
+            cfg.limits.timeout_secs = t.max(1);
+            cfg.limits.exec_timeout_secs = t.clamp(1, 60);
+        }
+        if let Some(b) = self.dev_max_output.or_else(|| std::env::var("STRATA_DEV_MAX_OUTPUT").ok().and_then(|s| s.parse().ok())) {
+            cfg.limits.max_output_bytes = b.max(512);
+        }
+        Ok(Some(std::sync::Arc::new(rusting_strata::dev_tools::DevEnv::new(cfg)?)))
+    }
+}
+
 /// `Own`: a model outside the main engine (`config::OWN_ARCHS`). Its chat answers a request whole, so the token
 /// methods below do not apply to it.
 enum Runner<'a> { Cpu(&'a Model<'a>, State), Gpu(Box<GpuModel<'a>>), Slot(Client), Own(serve::Own<'a>) }
@@ -421,6 +468,10 @@ impl Runner<'_> {
                 else if st.all_fast { format!("fast path on, {}/{} experts resident", st.resident, st.total) }
                 else { format!("fast path off, {}/{} experts resident", st.resident, st.total) };
             say!("mailbox traffic: {} GPU writes, {} host routing reads ({mode})", sum(&|p| p.mailbox_writes.get()), sum(&|p| p.mailbox_reads.get()));
+            if let Some((ple_h, ple_m, ple_ns)) = g.ple_stats() && ple_h + ple_m > 0 {
+                say!("PLE cache: {:.1}% hit ({ple_h} hits, {ple_m} misses), I/O {:.1} ms",
+                    100.0 * ple_h as f64 / (ple_h + ple_m) as f64, ple_ns as f64 / 1e6);
+            }
             for p in g.parts() { if let Some(c) = &p.cache { c.save_profile()?; } }
         }
         Ok(())
@@ -497,9 +548,8 @@ impl Engine {
     /// --ctx look implicit to the main engine's runner.
     fn own_calib(&self, model: &Path) {
         restore_calib_env();
-        let Ok(g) = Gguf::open(model) else { return };
-        let arch = g.get("general.architecture").ok().and_then(|v| v.as_str()).unwrap_or("");
-        if !rusting_strata::config::OWN_ARCHS.contains(&arch) { return; }
+        let Some(arch) = Gguf::arch(model) else { return };
+        if !rusting_strata::config::OWN_ARCHS.contains(&arch.as_str()) { return; }
         // Like `runner`, look up the file under the backend that really opened: with no --backend, CUDA may fall
         // back to Vulkan, and `calibrate` writes the file under that name.
         let Some(&d) = self.device.first() else { return };
@@ -536,7 +586,13 @@ impl Engine {
         if let Some(n) = num("vram_margin", 0, 1 << 20)? { e.vram_margin = vec![n.to_string()]; }
         if let Some(n) = num("mtp", 0, 8)? { e.mtp = Some(n); }
         if let Some(n) = num("chunk", 0, 1 << 20)? { e.chunk = Some(n); }
-        if !v["kv"].is_null() { e.kv = v["kv"].as_str().filter(|k| ["f16", "q8", "q4", "q2"].contains(k)).context("kv must be f16, q8, q4 or q2")?.into(); }
+        if !v["kv"].is_null() {
+            e.kv = v["kv"]
+                .as_str()
+                .filter(|k| ["f16", "q8", "q4", "q2", "turbo4", "turbo4-3", "turbo4-2", "turbo3", "turbo3-2", "turbo2"].contains(k))
+                .context("kv must be f16, q8, q4, q2, turbo4, turbo4-3, turbo4-2, turbo3, turbo3-2 or turbo2")?
+                .into();
+        }
         Ok(e)
     }
 
@@ -1184,9 +1240,17 @@ enum Cmd {
         #[arg(long)]
         mcp: Option<PathBuf>,
         #[command(flatten)]
+        dev: DevArgs,
+        #[command(flatten)]
         host: Hosting,
         #[command(flatten)]
         engine: Engine,
+    },
+    /// Servidor MCP (JSON-RPC 2.0 sobre stdio) com o ambiente nativo de desenvolvimento em Rust
+    /// para conectar clientes externos (Claude Code, OpenCode, Cursor, Cline) ao workspace local.
+    DevMcp {
+        #[command(flatten)]
+        dev: DevArgs,
     },
     /// Benchmark a budgeted search over prefill chunk, MTP drafts and the short-prompt threshold on this machine,
     /// and write the best point to the model's calibration file, which later runs read unless flags override.
@@ -1552,9 +1616,9 @@ fn start() -> anyhow::Result<()> {
     }
     let Some(cmd) = <Cli as clap::FromArgMatches>::from_arg_matches(&m).unwrap_or_else(|e| e.exit()).cmd else {
         // Started without arguments, as by a double click: keep the window open on an error so it can be read.
-        let Some(Cmd::Serve { model, models_dir, addr, api_key, mcp, open, host, mut engine }) = Cli::parse_from(["rustingstrata", "serve", "--gpu", "--open"]).cmd else { unreachable!() };
+        let Some(Cmd::Serve { model, models_dir, addr, api_key, mcp, dev, open, host, mut engine }) = Cli::parse_from(["rustingstrata", "serve", "--gpu", "--open"]).cmd else { unreachable!() };
         engine.cpu_fallback = true;
-        let r = run(Cmd::Serve { model, models_dir, addr, api_key, mcp, open, host, engine });
+        let r = run(Cmd::Serve { model, models_dir, addr, api_key, mcp, dev, open, host, engine });
         if let Err(e) = &r {
             say!("error: {e:#}\npress Enter to close");
             let _ = std::io::stdin().read_line(&mut String::new());
@@ -1694,6 +1758,7 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
                 return rusting_strata::raon::chat::generate(&g, &prompt, n, engine.draft_model.as_deref());
             }
             if g.get("general.architecture").ok().and_then(|v| v.as_str()) .is_some_and(rusting_strata::inkling2::is_arch) {
+                engine.ds_threads();
                 engine.inkling_margin()?;
                 let prompt = if prompt == "-" { let mut s = String::new(); std::io::stdin().read_to_string(&mut s)?; s } else { prompt };
                 let max_ctx = 0;
@@ -1768,9 +1833,10 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
             // Inkling 2 runs its own forward (`Model` does not load that architecture); it scores the same way, so
             // `--kld-base` compares it with another build the same as it compares llama.cpp with the others.
             let mut ink = if g.get("general.architecture").ok().and_then(|v| v.as_str()).is_some_and(rusting_strata::inkling2::is_arch) {
-                rusting_strata::inkling2::chat::gpu_defaults();
+                engine.ds_threads();
                 engine.ds_env()?;
                 engine.inkling_margin()?;
+                rusting_strata::inkling2::chat::gpu_defaults();
                 Some(rusting_strata::inkling2::forward::Inkling2Model::new_with_ctx(&g, n)?)
             } else {
                 None
@@ -2081,6 +2147,7 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
                 return rusting_strata::raon::chat::chat(&g, system, n, think, engine.draft_model.as_deref());
             }
             if g.get("general.architecture").ok().and_then(|v| v.as_str()) .is_some_and(rusting_strata::inkling2::is_arch) {
+                engine.ds_threads();
                 engine.inkling_margin()?;
                 let max_ctx = 0;
                 let mmproj = engine.mmproj_for(&model);
@@ -2180,7 +2247,14 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
             }
             r.finish()?;
         }
-        Cmd::Serve { model, models_dir, addr, api_key, mcp, open, host, mut engine } => {
+        Cmd::DevMcp { dev } => {
+            let env = dev.build()?.context("informe --workspace <DIR> (ou STRATA_WORKSPACE) para iniciar o servidor dev-mcp")?;
+            let stdin = std::io::stdin();
+            let stdout = std::io::stdout();
+            rusting_strata::dev_tools::mcp_server::serve_stdio(&env, stdin.lock(), stdout.lock())?;
+            return Ok(());
+        }
+        Cmd::Serve { model, models_dir, addr, api_key, mcp, dev, open, host, mut engine } => {
             rusting_strata::update::notice();
             term::live(true);
             let _ = effective_kv(&engine.kv, engine.k.as_deref(), engine.v.as_deref())?;
@@ -2207,8 +2281,16 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
             anyhow::ensure!(host.api_keys.is_none() || !users.is_empty() || api_key.is_some(), "the key file has no keys");
             let keys = std::sync::Arc::new(std::sync::RwLock::new(serve::Keys { admin: api_key, users }));
             // Beside the default models folder (its parent), whatever --models-dir says.
-            let hub = std::sync::Arc::new(rusting_strata::mcp::Hub::new(mcp.or_else(|| std::env::var_os("STRATA_MCP").map(PathBuf::from))
-                .unwrap_or_else(|| models_dir_default().with_file_name("mcp.json"))));
+            let dev_env = dev.build()?;
+            if let Some(d) = &dev_env {
+                say!("dev tools: workspace={} policy={} web={} timeout={}s max_output={}B",
+                    d.workspace().display(), d.policy().as_str(), d.web_enabled(), d.limits().timeout_secs, d.limits().max_output_bytes);
+            }
+            let hub = std::sync::Arc::new(rusting_strata::mcp::Hub::new_with_dev(
+                mcp.or_else(|| std::env::var_os("STRATA_MCP").map(PathBuf::from))
+                    .unwrap_or_else(|| models_dir_default().with_file_name("mcp.json")),
+                dev_env,
+            ));
             let keys_file = host.api_keys.clone();
             let usage = match &host.usage_log {
                 Some(f) => Some(std::sync::Mutex::new(std::fs::OpenOptions::new().create(true).append(true).open(f)
@@ -2725,8 +2807,9 @@ fn gemma_bench_chunk(v: Option<&str>) -> usize {
 fn bench_inkling2(g: &Gguf, model: &Path, pp: &[usize], tg: usize, reps: usize, json_out: Option<PathBuf>, engine: &mut Engine) -> anyhow::Result<()> {
     // The same defaults `chat`, `generate` and `serve` set: without them the plain weights spread over both cards,
     // `Device::new` refuses the second one and the whole benchmark runs the host path (about a fifth of the speed).
-    rusting_strata::inkling2::chat::gpu_defaults();
+    engine.ds_threads();
     engine.inkling_margin()?;
+    rusting_strata::inkling2::chat::gpu_defaults();
     let tok = Tokenizer::from_gguf(g)?;
     let max_ctx = engine.ctx.max(pp.iter().copied().max().unwrap_or(0) + tg + 64);
     let opts = rusting_strata::inkling2::chat::Inkling2Opts {
@@ -4230,9 +4313,9 @@ fn serve_model(model: &Path, mut engine: Engine, s: &Serving, w: &mut Option<Tcp
             rusting_strata::kolibri::ARCH => rusting_strata::kolibri::chat::serve(&g, &tok, &name)?,
             rusting_strata::gigachat4::ARCH => rusting_strata::gigachat4::chat::serve(&g, &tok, &name)?,
             rusting_strata::raon::ARCH => rusting_strata::raon::chat::serve(&g, &tok, &name)?,
-            _ => rusting_strata::inkling2::chat::serve(&g, &tok, &name, rusting_strata::inkling2::chat::Inkling2Opts {
+            _ => { engine.ds_threads(); rusting_strata::inkling2::chat::serve(&g, &tok, &name, rusting_strata::inkling2::chat::Inkling2Opts {
                 max_ctx: 0, sampler: engine.sampler(), thinking_budget: engine.thinking_budget, think_default: engine.think_default,
-                mmproj, draft_model: engine.draft_model.clone(), ngram_cfg: engine.ngram_config()? })?,
+                mmproj, draft_model: engine.draft_model.clone(), ngram_cfg: engine.ngram_config()? })? }
         })
     } else {
         aux_g = open_mtp_gguf(engine.aux_model_path())?;
@@ -4538,7 +4621,7 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, l: Option<&mut Lo
             if anthropic_refused(&mut w, &l.r) { return Ok(()); }
             // An image the server cannot use (no projector, a URL that is not an image) gets a 400 like a malformed body.
             let n = serve::messages_body(&body).and_then(|b| serve::chat_request(&b)).and_then(|req| {
-                let prompt = l.tpl.render(&req.messages, &req.tools, req.think.unwrap_or(e.think_default), req.preserve_thinking.unwrap_or(e.preserve_thinking), true);
+                let prompt = l.tpl.render_with_effort(&req.messages, &req.tools, req.think.unwrap_or(e.think_default), req.preserve_thinking.unwrap_or(e.preserve_thinking), true, req.reasoning_effort.as_deref());
                 let images: Vec<String> = req.messages.iter().flat_map(|m| m.images.iter().cloned()).collect();
                 Ok(if images.is_empty() { l.tok.encode(&prompt)?.len() } else {
                     let mmproj = e.mmproj_for(&l.path);
@@ -4619,13 +4702,14 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, l: Option<&mut Lo
             if head_sent { return send(&mut w, "", json!({"error": {"message": "the model changed while this request waited; send it again", "type": "server_error"}})); }
             // Room is checked on the full prompt before any state changes.
             let preserve = req.preserve_thinking.unwrap_or(e.preserve_thinking);
+            let effort = req.reasoning_effort.as_deref();
             // An assistant message at the end is continued, not answered: the prompt stops inside it.
-            let open = tpl.render_open(&req.messages, &req.tools, req.think.unwrap_or(e.think_default), preserve);
+            let open = tpl.render_open_with_effort(&req.messages, &req.tools, req.think.unwrap_or(e.think_default), preserve, effort);
             let n_hist = req.messages.len() - open.is_some() as usize;
-            let prompt = open.unwrap_or_else(|| tpl.render(&req.messages, &req.tools, req.think.unwrap_or(e.think_default), preserve, true));
+            let prompt = open.unwrap_or_else(|| tpl.render_with_effort(&req.messages, &req.tools, req.think.unwrap_or(e.think_default), preserve, true, effort));
             // The system and tools block, which compacted or rewritten conversations keep.
             let n_sys = req.messages.iter().take_while(|m| m.role == "system").count();
-            let system = tpl.render(&req.messages[..n_sys], &req.tools, req.think.unwrap_or(e.think_default), preserve, false);
+            let system = tpl.render_with_effort(&req.messages[..n_sys], &req.tools, req.think.unwrap_or(e.think_default), preserve, false, effort);
             let images: Vec<String> = req.messages.iter().flat_map(|m| m.images.iter().cloned()).collect();
             // An image the server cannot use (no projector, a URL that is not an image) gets a 400, not a dropped connection.
             let (image_input, vision_prompt, ids) = match (|| -> anyhow::Result<_> {
@@ -4714,7 +4798,7 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, l: Option<&mut Lo
                     Some(p) => {
                         // The history's rows are kept for the next turn, as `chat` keeps its tokens (#143).
                         let input = image_input.as_ref().unwrap();
-                        let history = tpl.render(&req.messages[..n_hist], &req.tools, req.think.unwrap_or(e.think_default), preserve, false);
+                        let history = tpl.render_with_effort(&req.messages[..n_hist], &req.tools, req.think.unwrap_or(e.think_default), preserve, false, effort);
                         let n_img: usize = req.messages[..n_hist].iter().map(|m| m.images.len()).sum();
                         let first = ImageInput { grids: input.grids[..n_img].to_vec(), embeddings: vec![], hashes: vec![] };
                         let keep = build_image_prompt(tok, &first, &images[..n_img], &history).ok()
@@ -4722,7 +4806,7 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, l: Option<&mut Lo
                         let (logits, reused) = r.chat_image(p, &input.embeddings, &input.hashes, keep)?;
                         (p.ids.clone(), logits, reused)
                     }
-                    None => r.chat(tok, &prompt, &tpl.render(&req.messages[..n_hist], &req.tools, req.think.unwrap_or(e.think_default), preserve, false), &system)?,
+                    None => r.chat(tok, &prompt, &tpl.render_with_effort(&req.messages[..n_hist], &req.tools, req.think.unwrap_or(e.think_default), preserve, false, effort), &system)?,
                 }))?;
                 (_, logits, cached) = (chat_ids, chat_logits, chat_cached);
                 if let Runner::Slot(c) = &*r && let Some(t) = c.started { t0 = t; start(&mut busy); }
@@ -4787,10 +4871,21 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, l: Option<&mut Lo
                     // A request that failed before its prefill ended measured no prefill speed (t1 is still t0).
                     if !prefilled { last.prefill_ms = 0.0; }
                     if prefilled || !gone { log(&last, &experts); }
-                    if !req.stream && !gone {
-                        let sent = send(&mut w, "500 Internal Server Error", json!({"error": {"message": format!("{err:#}"), "type": "server_error"}}));
-                        serve::exit_if_gpu_dead(&err);
-                        return sent;
+                    if !gone {
+                        if req.stream {
+                            // Propaga falhas ocorridas após o cabeçalho SSE 200 OK para que a WebUI e clientes
+                            // exibam o erro em vez de receberem uma resposta silenciosamente vazia.
+                            if anth {
+                                let _ = sse(&mut w, json!({"type": "error", "error": {"type": "api_error", "message": format!("{err:#}")}}));
+                            } else {
+                                let _ = write!(w, "data: {}\n\n", json!({"error": {"message": format!("{err:#}"), "type": "server_error"}}));
+                            }
+                            serve::exit_if_gpu_dead(&err);
+                        } else {
+                            let sent = send(&mut w, "500 Internal Server Error", json!({"error": {"message": format!("{err:#}"), "type": "server_error"}}));
+                            serve::exit_if_gpu_dead(&err);
+                            return sent;
+                        }
                     }
                     return Err(err);
                 }
@@ -5043,6 +5138,26 @@ mod flag_tests {
     }
 
     #[test]
+    fn serve_and_dev_mcp_parse_workspace_flags() {
+        use clap::Parser;
+        let Some(super::Cmd::Serve { dev, .. }) = super::Cli::try_parse_from([
+            "rustingstrata", "serve", "--workspace", "/tmp", "--dev-policy", "readonly", "--dev-timeout", "45", "--dev-max-output", "3072", "--dev-web",
+        ]).unwrap().cmd else { panic!() };
+        assert_eq!(dev.workspace, Some(std::path::PathBuf::from("/tmp")));
+        assert_eq!(dev.dev_policy, "readonly");
+        assert_eq!(dev.dev_timeout, Some(45));
+        assert_eq!(dev.dev_max_output, Some(3072));
+        assert!(dev.dev_web);
+
+        let Some(super::Cmd::DevMcp { dev }) = super::Cli::try_parse_from([
+            "rustingstrata", "dev-mcp", "--workspace", "/tmp", "--dev-policy", "safe",
+        ]).unwrap().cmd else { panic!() };
+        assert_eq!(dev.workspace, Some(std::path::PathBuf::from("/tmp")));
+        assert_eq!(dev.dev_policy, "safe");
+        assert!(!dev.dev_web);
+    }
+
+    #[test]
     fn load_options_apply_and_validate() {
         #[derive(clap::Parser)]
         struct T { #[command(flatten)] e: super::Engine }
@@ -5050,6 +5165,7 @@ mod flag_tests {
         let n = e.with(&serde_json::json!({"ctx": 8192, "kv": "q8", "mtp": 2, "vram_margin": 256})).unwrap();
         assert_eq!((n.ctx, n.kv.as_str(), n.mtp, n.vram_margin, n.cache_ram), (8192, "q8", Some(2), vec!["256".to_string()], e.cache_ram));
         assert_eq!(e.with(&serde_json::json!({"kv": "q4"})).unwrap().kv, "q4");
+        assert_eq!(e.with(&serde_json::json!({"kv": "turbo4"})).unwrap().kv, "turbo4");
         assert_eq!(e.with(&serde_json::json!({"kv": "q2"})).unwrap().kv, "q2");
         assert_eq!(e.with(&serde_json::Value::Null).unwrap().ctx, e.ctx);
         for bad in [serde_json::json!({"ctx": 8}), serde_json::json!({"ctx": "big"}), serde_json::json!({"kv": "q1"}), serde_json::json!({"mtp": -1})] {

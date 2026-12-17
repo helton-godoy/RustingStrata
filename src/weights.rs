@@ -123,10 +123,52 @@ impl<'a> Weights<'a> {
             repacked: Vec::new(),
         };
         // llama.cpp src/models/qwen3next.cpp: per key head group, r = nv / nk beta rows, then r alpha rows.
-        for il in 0..c.n_layer {
+        // Inclui tambem blocos MTP (c.n_layer..c.n_layer + c.n_nextn), pois Qwen4-35B-A3B funde hc_*_down_inject no blk.40.
+        for il in 0..(c.n_layer + c.n_nextn) {
             let p = c.phys_layer.get(il).copied().unwrap_or(il);
-            if p != il { continue; }
+            if il < c.n_layer && p != il { continue; }
             let leak = |v: Vec<u8>| -> &'a [u8] { Box::leak(v.into_boxed_slice()) };
+            if c.hc_n > 0 && c.hc_rank > 0 {
+                // Qwen4-35B-A3B (qwen4exp): fatia tensores fundidos hc_*_down_inject [hc_dim, hc_rank + hc_n]
+                // em down [0..hc_rank] e inject [hc_rank..hc_rank + hc_n] sem recopia nem requantizacao.
+                for kind in ["attn", "ffn"] {
+                    if let Ok(di) = w.get(&format!("blk.{il}.hc_{kind}_down_inject.weight")) {
+                        let rb = di.row_bytes();
+                        anyhow::ensure!(
+                            di.rows == c.hc_rank + c.hc_n,
+                            "blk.{il}.hc_{kind}_down_inject: {} rows, expected {}",
+                            di.rows, c.hc_rank + c.hc_n
+                        );
+                        let split_at = c.hc_rank * rb;
+                        w.built.insert(
+                            format!("blk.{il}.hc_{kind}_down.weight"),
+                            Tensor { rows: c.hc_rank, data: &di.data[..split_at], ..di },
+                        );
+                        w.built.insert(
+                            format!("blk.{il}.hc_{kind}_inject.weight"),
+                            Tensor { rows: c.hc_n, data: &di.data[split_at..], ..di },
+                        );
+                    }
+                }
+                if il >= c.n_layer && let Ok(di) = w.get(&format!("blk.{il}.nextn.hc_head_down_inject.weight")) {
+                    let rb = di.row_bytes();
+                    anyhow::ensure!(
+                        di.rows == c.hc_rank + c.hc_n,
+                        "blk.{il}.nextn.hc_head_down_inject: {} rows, expected {}",
+                        di.rows, c.hc_rank + c.hc_n
+                    );
+                    let split_at = c.hc_rank * rb;
+                    w.built.insert(
+                        format!("blk.{il}.nextn.hc_head_down.weight"),
+                        Tensor { rows: c.hc_rank, data: &di.data[..split_at], ..di },
+                    );
+                    w.built.insert(
+                        format!("blk.{il}.nextn.hc_head_inject.weight"),
+                        Tensor { rows: c.hc_n, data: &di.data[split_at..], ..di },
+                    );
+                }
+            }
+            if il >= c.n_layer { continue; }
             if let Ok(qkvg) = w.layer(il, "attn_qkv_gate.weight") {
                 let channels = c.ssm_d_inner + 2 * c.ssm_n_group * c.ssm_d_state;
                 let rb = qkvg.row_bytes();
@@ -407,8 +449,15 @@ pub fn will_need(p: usize, n: usize) {
     }
 }
 
-/// Bytes of the GGUF files this process has mapped now.
+/// Bytes of the GGUF files this process has mapped now (excluindo shards exclusivos de tabela PLE).
 static MAPPED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// Bytes mapeados exclusivamente para tabelas PLE (`per_layer_token_embd.weight`), isolados para nao derrubar `fits_ram()` do trunk.
+static PLE_MAPPED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn ram_budget() -> Option<u64> {
+    static RAM: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+    *RAM.get_or_init(|| crate::memory::total_ram().map(|t| crate::memory::available_ram().map_or(t, |a| a.min(t))))
+}
 
 /// Whether the mapped model files fit in RAM with 4 GiB to spare: then their pages stay in the page cache (`cold` is
 /// a no-op) and `preload` reads them. RAM is the total, or less what other programs hold when that is known (read
@@ -418,12 +467,16 @@ pub fn fits_ram() -> bool {
     match std::env::var("STRATA_PRELOAD").ok().as_deref() {
         Some("0") => false,
         Some(_) => true,
-        None => {
-            static RAM: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
-            let ram = *RAM.get_or_init(|| crate::memory::total_ram().map(|t| crate::memory::available_ram().map_or(t, |a| a.min(t))));
-            ram.is_some_and(|t| MAPPED.load(std::sync::atomic::Ordering::Relaxed) + (4 << 30) <= t)
-        }
+        None => ram_budget().is_some_and(|t| MAPPED.load(std::sync::atomic::Ordering::Relaxed) + (4 << 30) <= t),
     }
+}
+
+/// Indica se o modelo principal somado a tabela PLE cabe em RAM com folga de 4 GiB.
+/// Quando retorna falso, o PLE e mantido fora do page cache (via O_DIRECT) para nao expulsar os experts do trunk.
+pub fn ple_fits_ram() -> bool {
+    if std::env::var("STRATA_PRELOAD").ok().as_deref() == Some("0") { return false; }
+    let total = MAPPED.load(std::sync::atomic::Ordering::Relaxed) + PLE_MAPPED.load(std::sync::atomic::Ordering::Relaxed);
+    ram_budget().is_some_and(|t| total + (4 << 30) <= t)
 }
 
 /// Whether `path` is on a network file system (SMB, NFS, 9p, Ceph, Gluster or a FUSE mount), from
@@ -506,8 +559,10 @@ impl DirectRows {
         let on = match std::env::var("STRATA_DIRECT_ROWS").ok().as_deref() {
             Some("0") => false,
             Some(_) => true,
-            None => !fits_ram() && path.canonicalize().ok().zip(std::fs::read_to_string("/proc/self/mountinfo").ok())
-                .is_some_and(|(p, m)| fs_type_in(&p, &m) == Some("zfs")),
+            // Ativa O_DIRECT automaticamente quando trunk + PLE excedem a RAM disponivel (qualquer filesystem Linux),
+            // evitando que leituras aleatorias do PLE de 10+ GiB expulsem os experts quentes do page cache.
+            None => !ple_fits_ram() || (!fits_ram() && path.canonicalize().ok().zip(std::fs::read_to_string("/proc/self/mountinfo").ok())
+                .is_some_and(|(p, m)| fs_type_in(&p, &m) == Some("zfs"))),
         };
         if !on { return None; }
         #[cfg(target_os = "linux")]
@@ -536,7 +591,8 @@ impl DirectRows {
             let o = self.at + (r * self.row) as u64;
             let a = o & !(P - 1);
             let (len, start) = ((((o + self.row as u64) + P - 1) & !(P - 1)) - a, (o - a) as usize);
-            buf.resize(len as usize + P as usize, 0);
+            let need = len as usize + P as usize;
+            if buf.len() < need { buf.resize(need, 0); }
             let s = buf.as_ptr().align_offset(P as usize);
             let w = &mut buf[s..s + len as usize];
             let mut n = 0;
@@ -624,9 +680,41 @@ pub fn preload(b: &[u8], read: bool) {
     }
 }
 
+/// Registra um shard exclusivo de PLE (`per_layer_token_embd.weight`) sem soma-lo em `MAPPED`.
+/// Se trunk + PLE couberem em RAM, inicia preload normal; caso contrario aplica MADV_RANDOM e MADV_DONTNEED.
+pub fn preload_ple(b: &[u8], read: bool) {
+    PLE_MAPPED.fetch_add(b.len() as u64, std::sync::atomic::Ordering::Relaxed);
+    let (p, n) = (b.as_ptr() as usize, b.len());
+    if read && ple_fits_ram() {
+        PRELOADING.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        std::thread::spawn(move || {
+            let next = std::sync::atomic::AtomicUsize::new(0);
+            let k = std::thread::available_parallelism().map_or(1, |k| k.get());
+            std::thread::scope(|s| for _ in 0..k { s.spawn(|| loop {
+                let a = next.fetch_add(2 << 20, std::sync::atomic::Ordering::Relaxed);
+                if a >= n { break; }
+                will_need(p + a, (2 << 20).min(n - a));
+            }); });
+            PRELOADING.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+        });
+    } else if read {
+        // MADV_RANDOM (1) desativa o readahead de 128 KiB do kernel caso o mmap seja tocado.
+        let (a, e) = ((p + 4095) & !4095, (p + n) & !4095);
+        if e > a {
+            madvise(a, e - a, 1);
+            madvise(a, e - a, 4);
+        }
+    }
+}
+
 /// Takes the bytes of an unmapped model file off the count.
 pub fn unmapped(n: usize) {
     MAPPED.fetch_sub(n as u64, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Debita os bytes de um shard exclusivo de PLE ao desmapea-lo.
+pub fn unmapped_ple(n: usize) {
+    PLE_MAPPED.fetch_sub(n as u64, std::sync::atomic::Ordering::Relaxed);
 }
 
 /// `preload` threads still queueing reads.
@@ -702,4 +790,21 @@ fn nocow_file_counts_as_uncompressed() {
     std::fs::remove_dir_all(&d).ok();
     assert!(!plain);
     if set { assert!(after) }
+}
+
+#[test]
+fn ple_mapping_isolated_from_fits_ram() {
+    use std::sync::atomic::Ordering;
+    struct Guard(u64);
+    impl Drop for Guard {
+        fn drop(&mut self) { PLE_MAPPED.fetch_sub(self.0, Ordering::Relaxed); }
+    }
+    let Some(budget) = ram_budget() else { return };
+    let before_fits = fits_ram();
+    // Simula um shard PLE maior que todo o orçamento de RAM sem tocar em MAPPED.
+    let huge = budget.saturating_add(1u64 << 30);
+    PLE_MAPPED.fetch_add(huge, Ordering::Relaxed);
+    let _g = Guard(huge);
+    assert_eq!(fits_ram(), before_fits, "shard PLE nao pode alterar fits_ram() do modelo principal");
+    assert!(!ple_fits_ram(), "ple_fits_ram() deve retornar false quando MAPPED + PLE_MAPPED excede ram_budget()");
 }

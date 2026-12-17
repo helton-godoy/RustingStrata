@@ -1,0 +1,24 @@
+{
+  "binary": "target/release/rustingstrata",
+  "prompt": "prompt_short.txt",
+  "flags": [
+    "--kv",
+    "q8",
+    "--ctx",
+    "16384",
+    "--chunk",
+    "1024",
+    "--mtp",
+    "1",
+    "--spec-type",
+    "none",
+    "--vram-margin",
+    "64",
+    "-n",
+    "192"
+  ],
+  "env": {
+    "STRATA_CUDA_MTP_SHORTLIST": "1"
+  },
+  "samples": 3
+}
