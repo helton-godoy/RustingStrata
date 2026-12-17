@@ -2801,7 +2801,7 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, l: Option<&mut Lo
             let mut cached = 0;
             let mut k = 0;  // tokens decoded
             let mut opened = false;  // Messages API stream: the text block has started
-            let mut hold = Hold::new(tools, req.stop).tagged(tpl.call_tag());
+            let mut hold = Hold::new(tools, req.stop).tagged(tpl.call_tag()).also_tagged(tpl.alternate_call_tag());
             // A prompt that ends in an open think block makes the reply start with reasoning, up to `</think>`.
             let think_open = prompt.trim_end().ends_with("<think>");
             let mut think = if tpl == Template::Inkling { Think::inkling() } else { Think::new(think_open) };

@@ -1,0 +1,463 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Tetris</title>
+    <style>
+        body {
+            font-family: Arial, sans-serif;
+            display: flex;
+            justify-content: center;
+            align-items: center;
+            height: 100vh;
+            margin: 0;
+            background-color: #f0f0f0;
+        }
+        
+        .game-container {
+            display: flex;
+            gap: 20px;
+        }
+        
+        #game-board {
+            border: 2px solid #333;
+            background-color: #111;
+            box-shadow: 0 0 10px rgba(0,0,0,0.3);
+        }
+        
+        .info-panel {
+            display: flex;
+            flex-direction: column;
+            gap: 20px;
+        }
+        
+        #next-piece {
+            width: 120px;
+            height: 120px;
+            border: 2px solid #333;
+            background-color: #111;
+            display: flex;
+            justify-content: center;
+            align-items: center;
+        }
+        
+        #score {
+            font-size: 24px;
+            font-weight: bold;
+            color: #333;
+        }
+        
+        #level {
+            font-size: 18px;
+            color: #333;
+        }
+        
+        .controls {
+            text-align: center;
+            color: #333;
+        }
+    </style>
+</head>
+<body>
+    <div class="game-container">
+        <canvas id="game-board" width="300" height="600"></canvas>
+        <div class="info-panel">
+            <div id="next-piece"></div>
+            <div id="score">Pontuação: 0</div>
+            <div id="level">Nível: 1</div>
+            <div class="controls">
+                <p>← → : Mover</p>
+                <p>↑ : Rotacionar</p>
+                <p>↓ : Acelerar</p>
+                <p>Space : Pular</p>
+            </div>
+        </div>
+    </div>
+
+    <script>
+        // Configurações do jogo
+        const COLS = 10;
+        const ROWS = 20;
+        const BLOCK_SIZE = 30;
+        const COLORS = [
+            null,
+            '#FF0D72', // I - Vermelho
+            '#0DC2FF', // J - Azul
+            '#0DFF72', // L - Verde
+            '#F538FF', // O - Roxo
+            '#FF8E0D', // S - Laranja
+            '#FFE138', // T - Amarelo
+            '#3877FF'  // Z - Azul claro
+        ];
+
+        // Peças (tetrominos)
+        const SHAPES = [
+            null,
+            [[0,0,0,0], [1,1,1,1], [0,0,0,0], [0,0,0,0]], // I
+            [[2,0,0], [2,2,2], [0,0,0]],                   // J
+            [[0,0,3], [3,3,3], [0,0,0]],                   // L
+            [[4,4], [4,4]],                                // O
+            [[0,5,5], [5,5,0], [0,0,0]],                   // S
+            [[0,6,0], [6,6,6], [0,0,0]],                   // T
+            [[7,7,0], [0,7,7], [0,0,0]]                    // Z
+        ];
+
+        // Variáveis do jogo
+        let canvas = document.getElementById('game-board');
+        let ctx = canvas.getContext('2d');
+        let nextCanvas = document.getElementById('next-piece');
+        let nextCtx = nextCanvas.getContext('2d');
+        let scoreElement = document.getElementById('score');
+        let levelElement = document.getElementById('level');
+        
+        let board = createBoard();
+        let score = 0;
+        let level = 1;
+        let gameOver = false;
+        let dropCounter = 0;
+        let dropInterval = 1000;
+        let lastTime = 0;
+
+        // Jogador atual
+        let player = {
+            pos: {x: 0, y: 0},
+            matrix: null
+        };
+
+        // Criar o tabuleiro
+        function createBoard() {
+            return Array.from(Array(ROWS), () => Array(COLS).fill(0));
+        }
+
+        // Criar peça aleatória
+        function createPiece() {
+            const rand = Math.floor(Math.random() * 7) + 1;
+            return {
+                matrix: SHAPES[rand],
+                color: COLORS[rand]
+            };
+        }
+
+        // Iniciar o jogo
+        function init() {
+            board = createBoard();
+            score = 0;
+            level = 1;
+            gameOver = false;
+            dropInterval = 1000;
+            
+            player.pos.y = 0;
+            player.pos.x = Math.floor(COLS / 2) - 1;
+            
+            // Primeira peça
+            player.matrix = createPiece().matrix;
+            
+            // Próxima peça
+            nextPiece = createPiece();
+            
+            updateScore();
+            
+            requestAnimationFrame(update);
+        }
+
+        // Desenhar bloco
+        function drawBlock(ctx, x, y, color) {
+            ctx.fillStyle = color;
+            ctx.fillRect(x * BLOCK_SIZE, y * BLOCK_SIZE, BLOCK_SIZE, BLOCK_SIZE);
+            
+            ctx.strokeStyle = '#fff';
+            ctx.lineWidth = 2;
+            ctx.strokeRect(x * BLOCK_SIZE, y * BLOCK_SIZE, BLOCK_SIZE, BLOCK_SIZE);
+            
+            ctx.fillStyle = 'rgba(255,255,255,0.3)';
+            ctx.fillRect(x * BLOCK_SIZE + 2, y * BLOCK_SIZE + 2, BLOCK_SIZE - 4, BLOCK_SIZE - 4);
+        }
+
+        // Desenhar o tabuleiro
+        function drawBoard() {
+            ctx.clearRect(0, 0, canvas.width, canvas.height);
+            
+            // Desenhar o tabuleiro
+            board.forEach((row, y) => {
+                row.forEach((value, x) => {
+                    if (value !== 0) {
+                        drawBlock(ctx, x, y, COLORS[value]);
+                    }
+                });
+            });
+            
+            // Desenhar a peça atual
+            if (player.matrix) {
+                player.matrix.forEach((row, y) => {
+                    row.forEach((value, x) => {
+                        if (value !== 0) {
+                            drawBlock(ctx, player.pos.x + x, player.pos.y + y, COLORS[value]);
+                        }
+                    });
+                });
+            }
+        }
+
+        // Desenhar próxima peça
+        function drawNextPiece() {
+            nextCtx.clearRect(0, 0, nextCanvas.width, nextCanvas.height);
+            
+            if (nextPiece) {
+                const matrix = nextPiece.matrix;
+                const offsetX = (4 - matrix[0].length) / 2;
+                const offsetY = (4 - matrix.length) / 2;
+                
+                matrix.forEach((row, y) => {
+                    row.forEach((value, x) => {
+                        if (value !== 0) {
+                            drawBlock(nextCtx, offsetX + x + 1.5, offsetY + y + 1.5, COLORS[value]);
+                        }
+                    });
+                });
+            }
+        }
+
+        // Mover peça
+        function move(dir) {
+            if (gameOver) return;
+            
+            player.pos.x += dir;
+            
+            if (collide()) {
+                player.pos.x -= dir;
+                return false;
+            }
+            
+            return true;
+        }
+
+        // Rotacionar peça
+        function rotate() {
+            if (gameOver) return;
+            
+            const originalMatrix = player.matrix;
+            
+            // Transpor a matriz
+            const rows = originalMatrix.length;
+            const cols = originalMatrix[0].length;
+            
+            const rotatedMatrix = Array.from({length: cols}, () => Array(rows).fill(0));
+            
+            for (let y = 0; y < rows; y++) {
+                for (let x = 0; x < cols; x++) {
+                    rotatedMatrix[x][rows - 1 - y] = originalMatrix[y][x];
+                }
+            }
+            
+            player.matrix = rotatedMatrix;
+            
+            if (collide()) {
+                player.matrix = originalMatrix; // Reverter se colidir
+                return false;
+            }
+            
+            return true;
+        }
+
+        // Colisão
+        function collide() {
+            const [m, o] = [player.matrix, player.pos];
+            
+            for (let y = 0; y < m.length; y++) {
+                for (let x = 0; x < m[y].length; x++) {
+                    if (m[y][x] !== 0 &&
+                        (board[y + o.y] &&
+                         board[y + o.y][x + o.x] !== 0)) {
+                        return true;
+                    }
+                }
+            }
+            
+            return false;
+        }
+
+        // Fixar peça no tabuleiro
+        function merge() {
+            player.matrix.forEach((row, y) => {
+                row.forEach((value, x) => {
+                    if (value !== 0) {
+                        board[y + player.pos.y][x + player.pos.x] = value;
+                    }
+                });
+            });
+        }
+
+        // Remover linhas completas
+        function clearLines() {
+            let linesCleared = 0;
+            
+            outer: for (let y = board.length - 1; y >= 0; y--) {
+                for (let x = 0; x < board[y].length; x++) {
+                    if (board[y][x] === 0) {
+                        continue outer;
+                    }
+                }
+                
+                // Linha completa encontrada
+                const row = board.splice(y, 1)[0].fill(0);
+                board.unshift(row);
+                linesCleared++;
+                y++; // Verificar a mesma linha novamente após mover as linhas de baixo
+            }
+            
+            if (linesCleared > 0) {
+                // Atualizar pontuação
+                const points = [40, 100, 300, 1200][linesCleared - 1] || 40 * linesCleared;
+                score += points * level;
+                
+                // Atualizar nível a cada 10 linhas
+                level = Math.floor(score / 1000) + 1;
+                dropInterval = Math.max(100, 1000 - (level - 1) * 100);
+                
+                updateScore();
+                
+                return true;
+            }
+            
+            return false;
+        }
+
+        // Atualizar pontuação e nível
+        function updateScore() {
+            scoreElement.textContent = `Pontuação: ${score}`;
+            levelElement.textContent = `Nível: ${level}`;
+        }
+
+        // Game over
+        function gameOverCheck() {
+            if (player.pos.y <= 1 && collide()) {
+                gameOver = true;
+                alert(`Game Over! Pontuação final: ${score}`);
+                init();
+                return true;
+            }
+            
+            return false;
+        }
+
+        // Atualizar jogo
+        function update(time = 0) {
+            const deltaTime = time - lastTime;
+            lastTime = time;
+
+            if (!gameOver) {
+                dropCounter += deltaTime;
+                
+                if (dropCounter > dropInterval) {
+                    player.pos.y++;
+                    
+                    if (collide()) {
+                        player.pos.y--;
+                        merge();
+                        
+                        if (gameOverCheck()) return; // Reiniciar se game over
+                        
+                        clearLines();
+                        
+                        player.matrix = nextPiece.matrix || createPiece().matrix;
+                        player.pos.y = 0;
+                        player.pos.x = Math.floor(COLS / 2) - Math.floor(player.matrix[0].length / 2);
+                        
+                        nextPiece = createPiece();
+                        drawNextPiece();
+                        
+                        if (collide()) {
+                            gameOverCheck();
+                            return; // Se colidir imediatamente após fixar peça
+                        }
+                    }
+                    
+                    dropCounter = 0;
+                }
+                
+                drawBoard();
+                drawNextPiece();
+                
+                requestAnimationFrame(update);
+                
+                return true; // Continuar o loop de animação
+            } else {
+                drawBoard();
+                drawNextPiece();
+                
+                requestAnimationFrame(update);
+                
+                return false; // Parar o loop de animação se game over
+            }
+        }
+
+        // Controles do teclado
+        let nextPiece;
+
+        document.addEventListener('keydown', event => {
+            if (gameOver) return;
+
+            switch (event.keyCode) {
+                case 37: // Esquerda
+                    move(-1);
+                    break;
+                case 39: // Direita
+                    move(1);
+                    break;
+                case 40: // Baixo
+                    player.pos.y++;
+                    if (collide()) {
+                        player.pos.y--;
+                        merge();
+                        
+                        if (gameOverCheck()) return; // Reiniciar se game over
+                        
+                        clearLines();
+                        
+                        player.matrix = nextPiece.matrix || createPiece().matrix;
+                        player.pos.y = 0;
+                        player.pos.x = Math.floor(COLS / 2) - Math.floor(player.matrix[0].length / 2);
+                        
+                        nextPiece = createPiece();
+                        drawNextPiece();
+                        
+                        if (collide()) {
+                            gameOverCheck();
+                            return; // Se colidir imediatamente após fixar peça
+                        }
+                    }
+                    break;
+                case 38: // Cima - Rotacionar
+                    rotate();
+                    break;
+                case 32: // Espaço - Pular para baixo
+                    while (!collide()) {
+                        player.pos.y++;
+                    }
+                    player.pos.y--;
+                    merge();
+                    
+                    if (gameOverCheck()) return; // Reiniciar se game over
+                    
+                    clearLines();
+                    
+                    player.matrix = nextPiece.matrix || createPiece().matrix;
+                    player.pos.y = 0;
+                    player.pos.x = Math.floor(COLS / 2) - Math.floor(player.matrix[0].length / 2);
+                    
+                    nextPiece = createPiece();
+                    drawNextPiece();
+                    
+                    if (collide()) {
+                        gameOverCheck();
+                        return; // Se colidir imediatamente após fixar peça
+                    }
+                    break;
+            }
+        });
+
+        init();
+    </script>
+</body>
+</html>

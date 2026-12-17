@@ -1,6 +1,6 @@
 //! Chat templates. Renders OpenAI-style messages and tools as llama.cpp's Jinja engine renders the model's
-//! `tokenizer.chat_template`, and parses tool calls out of a reply. Two template families are covered, picked by
-//! markers in the template text: Qwen3.6 (`<function=..>` XML calls) and Qwen3 2507 / Qwen3-Next (JSON calls).
+//! `tokenizer.chat_template`, and parses tool calls out of a reply. Template families are selected by markers
+//! in the template text, including the XML formats of Qwen3.6 and Qwen3-Coder and the Qwen3 JSON format.
 //! `tests/serve.rs` checks the output byte for byte against llama-server's `/apply-template`.
 
 use anyhow::{Context, bail};
@@ -205,6 +205,8 @@ pub fn tool_def(t: &Json) -> anyhow::Result<Json> {
 pub enum Template {
     /// Qwen3.6: `<function=name><parameter=key>` calls, contents trimmed, an empty think block when thinking is off.
     Xml,
+    /// Qwen3-Coder: XML tool schemas and calls without the thinking prefix.
+    Coder { backticks: bool },
     /// Qwen3 2507 and Qwen3-Next: `{"name": .., "arguments": ..}` calls. `reasoning` (2507) puts the turns after the
     /// last user query in a think block.
     Json { reasoning: bool },
@@ -545,6 +547,101 @@ fn split_think<'a>(m: &'a Msg, c: &'a str) -> (&'a str, &'a str) {
     (r.trim_start_matches('\n'), c.rsplit("</think>").next().unwrap().trim_start_matches('\n'))
 }
 
+fn coder_schema_tag(out: &mut String, key: &str, value: &str) {
+    out.push_str(&format!("\n<{key}>{value}</{key}>"));
+}
+
+fn coder_schema_list(out: &mut String, key: &str, value: &Json) {
+    let Json::Arr(items) = value else { return };
+    if items.is_empty() { return; }
+    let fields = items.iter().map(|item| match item {
+        Json::Str(text) => format!("`{text}`"),
+        _ => item.param(),
+    }).collect::<Vec<_>>();
+    coder_schema_tag(out, key, &format!("[{}]", fields.join(", ")));
+}
+
+fn render_coder(msgs: &[Msg], tools: &[Json], generate: bool, backticks: bool) -> String {
+    let mut out = String::new();
+    let mut turns = msgs;
+    if let Some(sys) = msgs.first().filter(|m| m.role == "system") {
+        out.push_str("<|im_start|>system\n");
+        out.push_str(&sys.content);
+        turns = &msgs[1..];
+    } else if !tools.is_empty() {
+        out.push_str("<|im_start|>system\nYou are Qwen, a helpful AI assistant that can interact with a computer to solve tasks.");
+    }
+    if !tools.is_empty() {
+        if !backticks { out.push_str("\n\n# Tools"); }
+        out.push_str("\n\nYou have access to the following functions:\n\n<tools>");
+        for t in tools {
+            let f = t.get("function");
+            out.push_str("\n<function>");
+            coder_schema_tag(&mut out, "name", f.get("name").as_str().unwrap_or_default());
+            coder_schema_tag(&mut out, "description", f.get("description").as_str().unwrap_or_default().trim());
+            out.push_str("\n<parameters>");
+            let params = f.get("parameters");
+            if let Json::Obj(properties) = params.get("properties") {
+                for (name, fields) in properties {
+                    out.push_str("\n<parameter>");
+                    coder_schema_tag(&mut out, "name", name);
+                    if let Json::Obj(fields) = fields {
+                        for (key, value) in fields {
+                            match key.as_str() {
+                                "required" | "enum" if backticks => coder_schema_list(&mut out, key, value),
+                                "description" => coder_schema_tag(&mut out, key, value.as_str().unwrap_or_default().trim()),
+                                _ => coder_schema_tag(&mut out, key, &value.param()),
+                            }
+                        }
+                    }
+                    out.push_str("\n</parameter>");
+                }
+            }
+            if let Json::Obj(fields) = params {
+                for (key, value) in fields {
+                    match key.as_str() {
+                        "type" | "properties" => {}
+                        "required" if backticks => coder_schema_list(&mut out, key, value),
+                        _ if !backticks => coder_schema_tag(&mut out, key, &value.param()),
+                        _ => {}
+                    }
+                }
+            }
+            out.push_str("\n</parameters>\n</function>");
+        }
+        out.push_str("\n</tools>");
+        out.push_str(XML_RULES);
+    }
+    if !out.is_empty() { out.push_str("<|im_end|>\n"); }
+    for (i, m) in turns.iter().enumerate() {
+        if m.role == "tool" {
+            if i == 0 || turns[i - 1].role != "tool" { out.push_str("<|im_start|>user\n"); }
+            out.push_str(&format!("<tool_response>\n{}\n</tool_response>", m.content));
+            if turns.get(i + 1).is_none_or(|next| next.role != "tool") { out.push_str("<|im_end|>\n"); }
+            continue;
+        }
+        out.push_str(&format!("<|im_start|>{}", m.role));
+        if m.calls.is_empty() {
+            out.push_str(&format!("\n{}", m.content));
+        } else {
+            let text = m.content.trim();
+            if !text.is_empty() { out.push_str(&format!("\n{text}\n")); }
+            for call in &m.calls {
+                out.push_str(&format!("\n<tool_call>\n<function={}>\n", call.name));
+                if let Json::Obj(args) = &call.args {
+                    for (key, value) in args {
+                        out.push_str(&format!("<parameter={key}>\n{}\n</parameter>\n", value.param()));
+                    }
+                }
+                out.push_str("</function>\n</tool_call>");
+            }
+        }
+        out.push_str("<|im_end|>\n");
+    }
+    if generate { out.push_str("<|im_start|>assistant\n"); }
+    out
+}
+
 impl Template {
     /// The family of a GGUF's `tokenizer.chat_template`. Files without one get Qwen3.6's format.
     pub fn detect(src: Option<&str>) -> Template {
@@ -552,6 +649,8 @@ impl Template {
             Some(s) if s.contains("<|message_user|>") && s.contains("<|content_model_end_sampling|>") => Template::Inkling,
             Some(s) if s.contains("｜DSML｜") => Template::Ds,
             Some(s) if s.contains("<|observation|>") && s.contains("<|begin_of_text|>") => Template::Flint,
+            Some(s) if s.contains("<function=") && s.contains("<function>") && s.contains("tool.parameters.properties") =>
+                Template::Coder { backticks: s.contains("render_item_list") },
             Some(s) if !s.contains("<function=") && s.contains(TAG) => Template::Json { reasoning: s.contains("reasoning_content") },
             _ => Template::Xml,
         }
@@ -570,6 +669,7 @@ impl Template {
             Template::Inkling => s += &render_inkling(msgs, tools, think, generate),
             Template::Flint => s += &render_flint(msgs, tools, generate),
             Template::Ds => s += &render_ds(msgs, tools, think, preserve, generate),
+            Template::Coder { backticks } => s += &render_coder(msgs, tools, generate, backticks),
             Template::Xml => {
                 let (n_sys, sys) = match msgs {
                     [a, b, ..] if a.role == "system" && b.role == "system" => (2, format!("{}\n{}", a.content.trim(), b.content.trim())),
@@ -683,6 +783,10 @@ impl Template {
         }
     }
 
+    pub fn alternate_call_tag(&self) -> Option<&'static str> {
+        matches!(self, Template::Coder { .. }).then_some("<function=")
+    }
+
     /// Tool calls at the end of a reply: the text before them, and the name and arguments (JSON text) of each call.
     /// None when the reply has no call or a call is malformed; the reply then goes out as plain text.
     // ponytail: a literal `<tool_call>` inside the thinking part makes the reply plain text; strip the think block
@@ -691,7 +795,22 @@ impl Template {
         if let Template::Ds = self { return ds_calls(text); }
         if let Template::Flint = self { return flint_calls(text); }
         if let Template::Inkling = self { return inkling_calls(text); }
-        let start = text.find(TAG)?;
+        let Some(start) = text.find(TAG) else {
+            let start = text.find(self.alternate_call_tag()?)?;
+            let prefix = &text[..start];
+            if !prefix.is_empty() && !prefix.ends_with('\n') { return None; }
+            let body = text[start..].trim_end();
+            let body = body.strip_suffix("</tool_call>").unwrap_or(body);
+            let call = xml_call(body, tools)?;
+            let params = tools.iter().map(|t| t.get("function")).find(|f| f.get("name").as_str() == Some(&call.0))?.get("parameters");
+            let args: Json = serde_json::from_str(&call.1).ok()?;
+            if let Json::Arr(required) = params.get("required") {
+                for name in required {
+                    if matches!(args.get(name.as_str()?), Json::Null) { return None; }
+                }
+            }
+            return Some((prefix.trim_end().to_string(), vec![call]));
+        };
         let mut rest = &text[start..];
         let mut calls = Vec::new();
         loop {
@@ -699,7 +818,7 @@ impl Template {
             if rest.is_empty() { break; }
             let inner;
             (inner, rest) = rest.strip_prefix(TAG)?.split_once("</tool_call>")?;
-            calls.push(match self { Template::Ds | Template::Flint | Template::Inkling => unreachable!(), Template::Xml => xml_call(inner, tools)?, Template::Json { .. } => json_call(inner)? });
+            calls.push(match self { Template::Ds | Template::Flint | Template::Inkling => unreachable!(), Template::Xml | Template::Coder { .. } => xml_call(inner, tools)?, Template::Json { .. } => json_call(inner)? });
         }
         Some((text[..start].trim_end().to_string(), calls))
     }
@@ -776,12 +895,13 @@ fn xml_call(inner: &str, tools: &[Json]) -> Option<(String, String)> {
 /// Streams reply text but holds back everything from a `<tool_call>` tag on (unless `no_tag`), so a call is never
 /// sent as content, and ends the reply before the first of the `stops` strings.
 #[derive(Default)]
-pub struct Hold { pub text: String, sent: usize, held: bool, no_tag: bool, tag: &'static str, stops: Vec<String>, pub stopped: bool }
+pub struct Hold { pub text: String, sent: usize, held: bool, no_tag: bool, tag: &'static str, alternate_tag: Option<&'static str>, stops: Vec<String>, pub stopped: bool }
 
 impl Hold {
     pub fn new(tag: bool, stops: Vec<String>) -> Hold { Hold { no_tag: !tag, stops, ..Hold::default() } }
     /// Holds back from `tag` instead of `<tool_call>` (the DeepSeek call block).
     pub fn tagged(mut self, tag: &'static str) -> Hold { self.tag = tag; self }
+    pub fn also_tagged(mut self, tag: Option<&'static str>) -> Hold { self.alternate_tag = tag; self }
     /// Adds a piece of the reply; returns the text that is safe to send now.
     pub fn push(&mut self, piece: &str) -> &str {
         let from = self.sent;
@@ -793,7 +913,7 @@ impl Hold {
             self.stopped = true;
         }
         if !self.held {
-            self.sent = match self.text[from..].find(self.tag()).filter(|_| !self.no_tag) {
+            self.sent = match self.tags().filter_map(|tag| self.text[from..].find(tag)).min() {
                 Some(p) => { self.held = true; from + p }
                 None if self.stopped => self.text.len(),
                 None => (self.text.len() - self.tail()).max(from),
@@ -802,9 +922,12 @@ impl Hold {
         &self.text[from..self.sent]
     }
     fn tag(&self) -> &'static str { if self.tag.is_empty() { TAG } else { self.tag } }
+    fn tags(&self) -> impl Iterator<Item = &str> + '_ {
+        [Some(self.tag()), self.alternate_tag].into_iter().flatten().filter(|_| !self.no_tag)
+    }
     /// The longest end of the text that could be the start of the tag or of a stop string.
     fn tail(&self) -> usize {
-        (!self.no_tag).then_some(self.tag()).into_iter().chain(self.stops.iter().map(String::as_str))
+        self.tags().chain(self.stops.iter().map(String::as_str))
             .flat_map(|s| s.char_indices().skip(1).map(move |(k, _)| &s[..k]))
             .filter(|p| self.text.ends_with(p)).map(str::len).max().unwrap_or(0)
     }
@@ -913,6 +1036,36 @@ mod think_tests {
         for p in ["hm", " ok\n</th", "ink>", "\n\nHi", "!"] { let (x, y) = t.feed(p); r += &x; a += &y; }
         let (x, y) = t.finish(); r += &x; a += &y;
         assert_eq!((r.trim_end(), a.as_str()), ("hm ok", "Hi!"));
+    }
+}
+
+#[cfg(test)]
+mod coder_tests {
+    use super::*;
+
+    #[test]
+    fn coder_xml_round_trip_preserves_tool_result() {
+        let template = Template::detect(Some("render_item_list <function> <function= tool.parameters.properties"));
+        assert_eq!(template, Template::Coder { backticks: true });
+        let tool = serde_json::from_str(r#"{"function":{"name":"read","description":"Read a file","parameters":{"type":"object","properties":{"path":{"type":"string"}},"required":["path"]}}}"#).unwrap();
+        let tool = tool_def(&tool).unwrap();
+        let call = "<tool_call>\n<function=read>\n<parameter=path>\nCargo.toml\n</parameter>\n</function>\n</tool_call>";
+        let (_, calls) = template.parse_calls(call, std::slice::from_ref(&tool)).unwrap();
+        let bare = call.strip_prefix("<tool_call>\n").unwrap();
+        assert_eq!(template.parse_calls(bare, std::slice::from_ref(&tool)).unwrap().1, calls);
+        assert!(template.parse_calls(bare, &[]).is_none());
+        let mut hold = Hold::new(true, vec![]).tagged(template.call_tag()).also_tagged(template.alternate_call_tag());
+        assert_eq!(hold.push("Vou ler.\n<func"), "Vou ler.\n");
+        assert_eq!(hold.push("tion=read>"), "");
+        assert_eq!(hold.rest(), "<function=read>");
+        let (name, args) = &calls[0];
+        let mut assistant = Msg::new("assistant", "");
+        assistant.calls.push(Call { name: name.clone(), args: serde_json::from_str(args).unwrap() });
+        let messages = [Msg::new("user", "Leia o arquivo"), assistant, Msg::new("tool", "conteúdo\n")];
+        let prompt = template.render(&messages, &[tool], true, true, true);
+        assert!(prompt.contains("<parameter>\n<name>path</name>\n<type>string</type>\n</parameter>\n<required>[`path`]</required>"));
+        assert!(prompt.ends_with(&format!("<|im_start|>assistant\n{call}<|im_end|>\n<|im_start|>user\n<tool_response>\nconteúdo\n\n</tool_response><|im_end|>\n<|im_start|>assistant\n")));
+        assert!(!prompt.contains("<think>"));
     }
 }
 

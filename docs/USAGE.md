@@ -52,6 +52,34 @@ other MCP clients use, and pass it with `--mcp <file>` (or `STRATA_MCP`; the def
 - The model needs a chat template with tool calls (the Qwen families have one).
 - API clients are not affected: `/v1/chat/completions` and `/v1/messages` take the client's own `tools` as before.
 - `STRATA_MCP_TIMEOUT` (seconds, default 120) is how long one answer from a server may take.
+
+### Local Rust development workspace
+
+Register the bundled Python 3 workspace server in your MCP configuration. Pass the absolute path to the script and
+the absolute path to the project as its only argument. The project needs Git for search and diffs and Cargo for
+builds and tests.
+
+```json
+{"mcpServers":{"desenvolvimento":{"command":"python3","args":["/absolute/path/to/RustingStrata/tools/workspace_mcp.py","/absolute/path/to/project"]}}}
+```
+
+Open the Tools tab in the chat settings, reload the server list, and turn on tools for the conversation.
+For example, ask the model to find a Rust function, read it, propose a change, apply it, run `cargo check` and show
+the diff. The tools list directories, find literal text, read line ranges, create files and replace a unique
+literal match. For a full rewrite, use `write_file` with the revision returned by `read_file` and the new
+content. Small edits are easier for the model to send as complete calls. The task tool offers Git status,
+a diff against HEAD, Cargo check, test and build. Git status
+also shows files that are still untracked. Each task has an 80-second timeout.
+
+For an individual existing file, pass its parent directory as the workspace and append
+`"--file", "filename.html"` to the argument list. That server exposes only read and edit for the selected
+file. Use a separate server name if you also keep a programming workspace.
+
+Select a trusted project directory and keep per-call confirmation enabled for edits and builds. File tools
+accept relative paths and absolute paths inside the registered scope. They reject symbolic links and Git metadata.
+Cargo commands execute project build
+scripts and tests with the permissions of the RustingStrata process. Workspace path checks apply to file tools
+and provide no process sandbox for Cargo.
 - On Windows a command starts through `cmd /c` (for the `npx`/`uvx` shims); this path is not tested yet.
 
 ## Flags
