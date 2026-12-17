@@ -330,7 +330,7 @@ fn wait_req(seq: u32, req: impl Fn() -> u32, skip: impl Fn() -> u32, stop: &Atom
 /// expert passes that follow start on awake threads instead of waking a sleeping pool on the critical path. On the
 /// Qwen3.8-Flash-Next Gyro file (RTX 3060, 6 threads) worker time went from ~10.4 to ~9.1 ms a token. A request
 /// already there skips the broadcast: the threads are still awake from the last layer.
-fn wait_req_hot(seq: u32, req: impl Fn() -> u32 + Sync, skip: impl Fn() -> u32 + Sync, stop: &AtomicBool) -> Option<u32> {
+pub(crate) fn wait_req_hot(seq: u32, req: impl Fn() -> u32 + Sync, skip: impl Fn() -> u32 + Sync, stop: &AtomicBool) -> Option<u32> {
     let ahead = |v: u32| v != 0 && (v.wrapping_sub(seq) as i32) >= 0;
     let r = req();
     if r == seq || ahead(r) || ahead(skip()) || rayon::current_num_threads() < 2 { return wait_req(seq, req, skip, stop); }

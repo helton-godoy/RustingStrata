@@ -54,7 +54,150 @@ impl Model<'_> {
 }
 
 /// qwen4exp per-layer embedding (PLE): n-gram hash constants from the GGUF.
-struct Ple { mult: Vec<u64>, off: Vec<u64>, vocab: Vec<u64>, eos: i64, heads_per_ngram: usize, direct: Option<crate::weights::DirectRows> }
+struct Ple {
+    mult: Vec<u64>,
+    off: Vec<u64>,
+    vocab: Vec<u64>,
+    eos: i64,
+    heads_per_ngram: usize,
+    direct: Option<crate::weights::DirectRows>,
+    cache: Option<PleRowCache>,
+}
+
+const PLE_CACHE_SHARDS: usize = 16;
+
+struct PleShard {
+    sets: usize,
+    row_bytes: usize,
+    tags: Vec<u64>,
+    victim: Vec<u8>,
+    data: Vec<u8>,
+}
+
+impl PleShard {
+    fn new(sets: usize, row_bytes: usize) -> Self {
+        let sets = sets.max(1).next_power_of_two();
+        Self {
+            sets,
+            row_bytes,
+            tags: vec![u64::MAX; 2 * sets],
+            victim: vec![0; sets],
+            data: vec![0u8; 2 * sets * row_bytes],
+        }
+    }
+
+    fn get_into(&mut self, set: usize, row: u64, dst: &mut [u8]) -> bool {
+        let base = 2 * set;
+        if self.tags[base] == row {
+            self.victim[set] = 1;
+            let o = base * self.row_bytes;
+            dst.copy_from_slice(&self.data[o..o + self.row_bytes]);
+            return true;
+        }
+        if self.tags[base + 1] == row {
+            self.victim[set] = 0;
+            let o = (base + 1) * self.row_bytes;
+            dst.copy_from_slice(&self.data[o..o + self.row_bytes]);
+            return true;
+        }
+        false
+    }
+
+    fn insert(&mut self, set: usize, row: u64, src: &[u8]) {
+        let base = 2 * set;
+        if self.tags[base] == row {
+            self.victim[set] = 1;
+            return;
+        }
+        if self.tags[base + 1] == row {
+            self.victim[set] = 0;
+            return;
+        }
+        let way = self.victim[set] as usize;
+        self.tags[base + way] = row;
+        let o = (base + way) * self.row_bytes;
+        self.data[o..o + self.row_bytes].copy_from_slice(src);
+        self.victim[set] = (way ^ 1) as u8;
+    }
+}
+
+/// Cache associativo 2-way particionado em RAM para linhas brutas da tabela PLE (`STRATA_PLE_CACHE_MB`),
+/// evitando releituras `O_DIRECT` repetidas de n-gramas frequentes sem poluir o page cache do SO.
+struct PleRowCache {
+    shards: Vec<std::sync::Mutex<PleShard>>,
+    row_bytes: usize,
+    hits: std::sync::atomic::AtomicU64,
+    misses: std::sync::atomic::AtomicU64,
+}
+
+impl PleRowCache {
+    fn from_env(row_bytes: usize, direct_on: bool) -> Option<Self> {
+        let mb = match std::env::var("STRATA_PLE_CACHE_MB").ok().and_then(|v| v.parse::<usize>().ok()) {
+            Some(0) => return None,
+            Some(v) => v.min(2048),
+            None => if direct_on || !crate::weights::fits_ram() { 64 } else { return None },
+        };
+        let cache = Self::with_bytes(mb << 20, row_bytes)?;
+        crate::say!(
+            "PLE row cache: {} MiB ({} linhas brutas em {} shards; STRATA_PLE_CACHE_MB=0 desativa)",
+            mb,
+            cache.capacity_rows(),
+            PLE_CACHE_SHARDS
+        );
+        Some(cache)
+    }
+
+    fn with_bytes(budget_bytes: usize, row_bytes: usize) -> Option<Self> {
+        if budget_bytes == 0 || row_bytes == 0 { return None; }
+        let slot_bytes = row_bytes + std::mem::size_of::<u64>() + 1;
+        let total_sets = (budget_bytes / (2 * slot_bytes)).max(PLE_CACHE_SHARDS);
+        let raw_per_shard = (total_sets / PLE_CACHE_SHARDS).max(1);
+        // Usa a maior potência de 2 <= raw_per_shard para respeitar o teto de memória.
+        let sets_per_shard = 1usize << raw_per_shard.ilog2();
+        let shards = (0..PLE_CACHE_SHARDS).map(|_| std::sync::Mutex::new(PleShard::new(sets_per_shard, row_bytes))).collect();
+        Some(Self {
+            shards,
+            row_bytes,
+            hits: std::sync::atomic::AtomicU64::new(0),
+            misses: std::sync::atomic::AtomicU64::new(0),
+        })
+    }
+
+    fn capacity_rows(&self) -> usize {
+        self.shards.iter().map(|s| 2 * s.lock().unwrap().sets).sum()
+    }
+
+    #[inline]
+    fn hash_row(row: u64) -> (usize, usize) {
+        let mut h = row.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        h ^= h >> 30;
+        h = h.wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        h ^= h >> 27;
+        ((h as usize) & (PLE_CACHE_SHARDS - 1), (h >> 4) as usize)
+    }
+
+    fn get_into(&self, row: u64, dst: &mut [u8]) -> bool {
+        debug_assert_eq!(dst.len(), self.row_bytes);
+        let (si, set_raw) = Self::hash_row(row);
+        let mut sh = self.shards[si].lock().unwrap();
+        let set = set_raw & (sh.sets - 1);
+        let hit = sh.get_into(set, row, dst);
+        if hit {
+            self.hits.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        } else {
+            self.misses.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+        hit
+    }
+
+    fn insert(&self, row: u64, src: &[u8]) {
+        debug_assert_eq!(src.len(), self.row_bytes);
+        let (si, set_raw) = Self::hash_row(row);
+        let mut sh = self.shards[si].lock().unwrap();
+        let set = set_raw & (sh.sets - 1);
+        sh.insert(set, row, src);
+    }
+}
 
 // PLE geometry, checked against the GGUF at load: n-grams up to 3 tokens, `heads_per_ngram` hash heads per n-gram order,
 // a 4-tap causal conv dilated by the n-gram size, so it reads rows t-9, t-6, t-3, t.
@@ -519,7 +662,8 @@ impl<'a> Model<'a> {
                 let (f, at) = g.file_of(i);
                 crate::weights::DirectRows::open(f, at, t.row_bytes())
             });
-            let ple = Ple { mult: arr("layer_multipliers")?, off: arr("head_offsets")?, vocab: arr("head_vocab_sizes")?, eos: int("eos_token_id")? as i64, heads_per_ngram, direct };
+            let cache = PleRowCache::from_env(t.row_bytes(), direct.is_some());
+            let ple = Ple { mult: arr("layer_multipliers")?, off: arr("head_offsets")?, vocab: arr("head_vocab_sizes")?, eos: int("eos_token_id")? as i64, heads_per_ngram, direct, cache };
             let heads = (PLE_NGRAM - 1) * heads_per_ngram;
             anyhow::ensure!(ple.mult.len() == PLE_NGRAM && ple.off.len() == heads && ple.vocab.len() == heads
                 && ple.vocab.iter().all(|&v| v > 0) && heads * cfg.n_embd_ple == cfg.n_embd, "bad PLE metadata");
@@ -853,22 +997,77 @@ impl<'a> Model<'a> {
         rows
     }
 
+    /// Avança apenas o contexto de 2 tokens do PLE sem ler linhas da tabela (usado no rollback de drafts).
+    #[inline]
+    pub fn ple_advance_prev(prev: &mut [i64; 2], token: u32) {
+        *prev = [token as i64, prev[0]];
+    }
+
+    fn ple_decode_row(&self, table: &Tensor, r: u64, dst: &mut [f32], io_buf: &mut Vec<u8>, raw_buf: &mut [u8]) {
+        let p = self.ple.as_ref().unwrap();
+        if let Some(cache) = &p.cache {
+            if cache.get_into(r, raw_buf) {
+                table.row_of(raw_buf, dst);
+                return;
+            }
+        }
+        let rb = table.row_bytes();
+        match p.direct.as_ref().map(|f| f.read(r as usize, io_buf)) {
+            Some(Ok(b)) => {
+                if let Some(cache) = &p.cache { cache.insert(r, b); }
+                table.row_of(b, dst);
+            }
+            Some(Err(err)) => {
+                crate::say!("PLE row {r}: {err}; read through the map");
+                let raw = &table.data[r as usize * rb..(r as usize + 1) * rb];
+                if let Some(cache) = &p.cache { cache.insert(r, raw); }
+                table.row_of(raw, dst);
+            }
+            None => {
+                let raw = &table.data[r as usize * rb..(r as usize + 1) * rb];
+                if let Some(cache) = &p.cache { cache.insert(r, raw); }
+                table.row_of(raw, dst);
+            }
+        }
+    }
+
     /// The PLE input of `token`: its 16 table rows, head after head (empty for models without PLE).
     pub fn ple_embed(&self, prev: &mut [i64; 2], token: u32) -> Vec<f32> {
         let rows = self.ple_rows(prev, token);
         if rows.is_empty() { return Vec::new() }
         let (table, d) = (self.w.get("per_layer_token_embd.weight").unwrap(), self.cfg.n_embd_ple);
         let mut emb = vec![0f32; self.cfg.n_embd];
-        let direct = self.ple.as_ref().and_then(|p| p.direct.as_ref());
-        // ponytail: no row cache; each token reads its 16 rows from the drive. Cache hot rows if a drive is too slow.
-        let mut buf = Vec::new();
+        let mut io_buf = Vec::new();
+        let mut raw_buf = vec![0u8; table.row_bytes()];
         for (r, e) in rows.into_iter().zip(emb.chunks_exact_mut(d)) {
-            match direct.map(|f| f.read(r as usize, &mut buf)) {
-                Some(Ok(b)) => table.row_of(b, e),
-                Some(Err(err)) => { crate::say!("PLE row {r}: {err}; read through the map"); table.row(r as usize, e) }
-                None => table.row(r as usize, e),
-            }
+            self.ple_decode_row(&table, r, e, &mut io_buf, &mut raw_buf);
         }
+        emb
+    }
+
+    /// Resolve em paralelo os embeddings PLE de um lote de tokens (`prefill` e `verify`),
+    /// preservando exatamente a ordem sequencial de atualização de `prev`.
+    pub fn ple_embed_batch(&self, prev: &mut [i64; 2], tokens: &[u32]) -> Vec<f32> {
+        if self.ple.is_none() || tokens.is_empty() { return Vec::new(); }
+        if tokens.len() == 1 { return self.ple_embed(prev, tokens[0]); }
+        let (table, d, ne) = (self.w.get("per_layer_token_embd.weight").unwrap(), self.cfg.n_embd_ple, self.cfg.n_embd);
+        let n_heads = self.ple.as_ref().unwrap().vocab.len();
+        let mut all_rows = Vec::with_capacity(tokens.len() * n_heads);
+        for &tk in tokens {
+            all_rows.extend(self.ple_rows(prev, tk));
+        }
+        let rb = table.row_bytes();
+        let mut emb = vec![0f32; tokens.len() * ne];
+        emb.par_chunks_exact_mut(ne)
+            .zip(all_rows.par_chunks_exact(n_heads))
+            .for_each_init(
+                || (Vec::new(), vec![0u8; rb]),
+                |(io_buf, raw_buf), (out_tok, row_ids)| {
+                    for (&r, dst) in row_ids.iter().zip(out_tok.chunks_exact_mut(d)) {
+                        self.ple_decode_row(&table, r, dst, io_buf, raw_buf);
+                    }
+                },
+            );
         emb
     }
 
@@ -2137,5 +2336,56 @@ mod tests {
             }
         }
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn ple_row_cache_roundtrip_lru_and_concurrent_reads() {
+        let rb = 72usize;
+        let cache = PleRowCache::with_bytes(128 * 1024, rb).unwrap();
+        assert!(cache.capacity_rows() >= 2 * PLE_CACHE_SHARDS);
+
+        let mk_row = |id: u64| -> Vec<u8> { (0..rb).map(|j| ((id as usize * 31 + j * 17) & 0xFF) as u8).collect() };
+        let mut dst = vec![0u8; rb];
+        assert!(!cache.get_into(42, &mut dst));
+
+        for id in 0..64u64 {
+            let src = mk_row(id);
+            cache.insert(id, &src);
+            assert!(cache.get_into(id, &mut dst), "linha {id} deveria estar em cache");
+            assert_eq!(dst, src);
+        }
+
+        // Teste concorrente em múltiplas threads (mesmo padrão de `ple_embed_batch`).
+        (0..256u64).into_par_iter().for_each(|id| {
+            let src = mk_row(id);
+            cache.insert(id, &src);
+            let mut local = vec![0u8; rb];
+            if cache.get_into(id, &mut local) {
+                assert_eq!(local, src);
+            }
+        });
+        assert!(cache.hits.load(std::sync::atomic::Ordering::Relaxed) >= 64);
+
+        // Teste determinístico de 2-way LRU em um único shard.
+        let mut sh = PleShard::new(1, 4);
+        sh.insert(0, 10, &[1, 2, 3, 4]);
+        sh.insert(0, 20, &[5, 6, 7, 8]);
+        let mut out4 = [0u8; 4];
+        // Toca a linha 10 para torná-la mais recente; a vítima passa a ser a linha 20.
+        assert!(sh.get_into(0, 10, &mut out4));
+        assert_eq!(out4, [1, 2, 3, 4]);
+        sh.insert(0, 30, &[9, 10, 11, 12]);
+        assert!(sh.get_into(0, 10, &mut out4), "linha 10 deveria permanecer (LRU)");
+        assert!(sh.get_into(0, 30, &mut out4), "linha 30 deveria estar presente");
+        assert!(!sh.get_into(0, 20, &mut out4), "linha 20 deveria ter sido expulsa");
+
+        // `ple_advance_prev` deve replicar exatamente a atualização de contexto de 2 tokens.
+        let mut prev = [-1i64, -1];
+        Model::ple_advance_prev(&mut prev, 101);
+        assert_eq!(prev, [101, -1]);
+        Model::ple_advance_prev(&mut prev, 202);
+        assert_eq!(prev, [202, 101]);
+        Model::ple_advance_prev(&mut prev, 303);
+        assert_eq!(prev, [303, 202]);
     }
 }

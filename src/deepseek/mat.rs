@@ -1455,10 +1455,12 @@ pub fn matvec_rows(m: &Mat, xs: &[&[f32]]) -> Vec<f32> {
         let xq: Vec<_> = xs.par_iter().map(|x| crate::cpu_moe::quantize_q8k(x)).collect();
         let mut by_row = vec![0f32; m.rows * n];
         let dot4 = crate::cpu_moe::int_dot4(m.ty);
+        let dot3 = crate::cpu_moe::int_dot3(m.ty);
+        let dot2 = crate::cpu_moe::int_dot2(m.ty);
         let sc = m.scale;
         // Q6_K, Q3_K and Q2_K: the one-row 4-activation kernels win below 8 activations (measured at 4, DeepSeek-V3 shapes,
         // 12 threads: Q6_K 30.4 against 43.6 ms, Q2_K 16.0 against 22.5 ms).
-        let x8 = m.rows % 8 == 0 && match m.ty { GgmlType::Q4K | GgmlType::Q8_0 => true, GgmlType::Q6K | GgmlType::Q3K | GgmlType::Q2K => n >= 8, _ => false };
+        let x8 = m.rows % 8 == 0 && match m.ty { GgmlType::Q4K | GgmlType::Q8_0 | GgmlType::NVFP4 => true, GgmlType::Q6K | GgmlType::Q3K | GgmlType::Q2K => n >= 8, _ => false };
         by_row.par_chunks_mut(32 * n).enumerate().for_each(|(c, o)| {
             if x8 && crate::cpu_moe::rows_x8(m.ty, &m.data[c * 32 * rb..][..o.len() / n * rb], rb, &xq, sc, o) { return; }
             for (k, o) in o.chunks_exact_mut(n).enumerate() {
@@ -1470,6 +1472,15 @@ pub fn matvec_rows(m: &Mat, xs: &[&[f32]]) -> Vec<f32> {
                         for j in 0..4 { o[t + j] = v4[j] * sc; }
                         t += 4;
                     }
+                }
+                if t + 3 == n && let Some(dot3) = dot3 {
+                    let v3 = dot3(w, [&xq[t], &xq[t + 1], &xq[t + 2]]);
+                    for j in 0..3 { o[t + j] = v3[j] * sc; }
+                    t += 3;
+                } else if t + 2 == n && let Some(dot2) = dot2 {
+                    let v2 = dot2(w, [&xq[t], &xq[t + 1]]);
+                    for j in 0..2 { o[t + j] = v2[j] * sc; }
+                    t += 2;
                 }
                 for t in t..n { o[t] = dot(w, &xq[t]) * sc; }
             }

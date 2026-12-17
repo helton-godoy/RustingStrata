@@ -2009,6 +2009,7 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
                 return rusting_strata::raon::chat::generate(&g, &prompt, n, engine.draft_model.as_deref());
             }
             if g.get("general.architecture").ok().and_then(|v| v.as_str()) .is_some_and(rusting_strata::inkling2::is_arch) {
+                engine.ds_threads();
                 engine.inkling_margin()?;
                 let prompt = if prompt == "-" { let mut s = String::new(); std::io::stdin().read_to_string(&mut s)?; s } else { prompt };
                 let _live = term::Live::start();
@@ -2086,9 +2087,10 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
             // Inkling 2 runs its own forward (`Model` does not load that architecture); it scores the same way, so
             // `--kld-base` compares it with another build the same as it compares llama.cpp with the others.
             let mut ink = if g.get("general.architecture").ok().and_then(|v| v.as_str()).is_some_and(rusting_strata::inkling2::is_arch) {
-                rusting_strata::inkling2::chat::gpu_defaults();
+                engine.ds_threads();
                 engine.ds_env()?;
                 engine.inkling_margin()?;
+                rusting_strata::inkling2::chat::gpu_defaults();
                 Some(rusting_strata::inkling2::forward::Inkling2Model::new_with_ctx(&g, n)?)
             } else {
                 None
@@ -2412,6 +2414,7 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
                 return rusting_strata::raon::chat::chat(&g, system, n, think, engine.draft_model.as_deref());
             }
             if g.get("general.architecture").ok().and_then(|v| v.as_str()) .is_some_and(rusting_strata::inkling2::is_arch) {
+                engine.ds_threads();
                 engine.inkling_margin()?;
                 let max_ctx = 0;
                 let mmproj = engine.mmproj_for(&model);
@@ -3119,8 +3122,9 @@ fn gemma_bench_chunk(v: Option<&str>) -> usize {
 fn bench_inkling2(g: &Gguf, model: &Path, pp: &[usize], tg: usize, reps: usize, json_out: Option<PathBuf>, engine: &mut Engine) -> anyhow::Result<()> {
     // The same defaults `chat`, `generate` and `serve` set: without them the plain weights spread over both cards,
     // `Device::new` refuses the second one and the whole benchmark runs the host path (about a fifth of the speed).
-    rusting_strata::inkling2::chat::gpu_defaults();
+    engine.ds_threads();
     engine.inkling_margin()?;
+    rusting_strata::inkling2::chat::gpu_defaults();
     let tok = Tokenizer::from_gguf(g)?;
     let max_ctx = engine.ctx.max(pp.iter().copied().max().unwrap_or(0) + tg + 64);
     let opts = rusting_strata::inkling2::chat::Inkling2Opts {
@@ -4766,9 +4770,12 @@ fn serve_model(model: &Path, mut engine: Engine, s: &Serving, w: &mut Option<Tcp
             rusting_strata::kolibri::ARCH => rusting_strata::kolibri::chat::serve(&g, &tok, &name)?,
             rusting_strata::gigachat4::ARCH => rusting_strata::gigachat4::chat::serve(&g, &tok, &name)?,
             rusting_strata::raon::ARCH => rusting_strata::raon::chat::serve(&g, &tok, &name)?,
-            _ => rusting_strata::inkling2::chat::serve(&g, &tok, &name, rusting_strata::inkling2::chat::Inkling2Opts {
-                max_ctx: 0, sampler: engine.sampler(), thinking_budget: engine.thinking_budget, think_default: engine.think_default,
-                mmproj, draft_model: engine.draft_model.clone(), ngram_cfg: engine.ngram_config()? })?,
+            _ => {
+                engine.ds_threads();
+                rusting_strata::inkling2::chat::serve(&g, &tok, &name, rusting_strata::inkling2::chat::Inkling2Opts {
+                    max_ctx: 0, sampler: engine.sampler(), thinking_budget: engine.thinking_budget, think_default: engine.think_default,
+                    mmproj, draft_model: engine.draft_model.clone(), ngram_cfg: engine.ngram_config()? })?
+            }
         })
     } else {
         aux_g = open_mtp_gguf(engine.aux_model_path())?;

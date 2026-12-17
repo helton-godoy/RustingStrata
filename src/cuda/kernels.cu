@@ -3026,7 +3026,7 @@ extern "C" __global__ void ink_ffn_sum(float* acc, const float* d, const float* 
     if (c >= n) return;
     float o = cpu ? cpu[(size_t)tok * n + c] : 0.f;
     size_t db = (size_t)tok * ne * n + c, wb = (size_t)tok * ne;
-    for (int e = 0; e < ne; e++) o += wts[wb + e] * d[db + (size_t)e * n];
+    for (int e = 0; e < ne; e++) if (wts[wb + e] != 0.f) o += wts[wb + e] * d[db + (size_t)e * n];
     acc[(size_t)tok * n + c] = o;
 }
 
@@ -5115,6 +5115,85 @@ extern "C" __global__ void __launch_bounds__(128) ink_attn_128_q4(const float* q
 #else
 // Another cache format keeps its kernel: this entry point is never selected (see ink_attn_pick in cuda/mod.rs).
 extern "C" __global__ void __launch_bounds__(128) ink_attn_128_q4(const float*, const float*, const float*, const u16*,
+        const u16*, const float*, float*, int, int, int, int, int, int, int, const int*) { __trap(); }
+#endif
+
+#if K_MODE == 1 && V_MODE == 1
+// ink_attn_128 on a q8 cache, whose row of 128 values is 136 bytes: 128 signed bytes, then the four f16 block scales.
+// A 128-thread block owns 128 key positions and stages their K rows in shared memory with coalesced 8-byte loads
+// (17 ulonglongs/row); lane i of warp w scores key 32w + i from 4-byte words of 4 signed bytes, and V is read
+// 4 bytes (4 values) a lane, one key at a time. Every value matches ldkv1_at<1> (differs from ink_attn only by sum order).
+extern "C" __global__ void __launch_bounds__(128) ink_attn_128_q8(const float* q, const float* r, const float* sink,
+        const u16* k, const u16* v, const float* bias, float* sc, int rows, int at, int ring, int nkv, int hd,
+        int nr, int ext, const int* pos_ptr) {
+    constexpr int HD = 128, RB = HD + HD / 16;
+    __shared__ __align__(16) float qs[HD], rs[32], lg[128], ac[4][HD];
+    __shared__ __align__(8) unsigned char ks[128 * RB];
+    int h = blockIdx.x, kh = h / (gridDim.x / nkv);
+    int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
+    if (pos_ptr) { int pos = *pos_ptr; rows = min(pos + 1, ring); at = pos % ring; }
+    int i0 = blockIdx.y * 128, n = i0 < rows ? min(128, rows - i0) : 0;
+    float* o = sc + ((size_t)h * gridDim.y + blockIdx.y) * (HD + 2);
+    if (n == 0) {
+        if (tid < HD) o[2 + tid] = 0.f;
+        if (tid == 0) { o[0] = -3.0e38f; o[1] = 0.f; }
+        return;
+    }
+    if (tid < HD) qs[tid] = q[h * HD + tid] * rsqrtf((float)HD);
+    if (tid < nr) rs[tid] = r[h * nr + tid];
+    const unsigned char* kb = (const unsigned char*)k + ((size_t)i0 * nkv + kh) * RB;
+    const unsigned char* vb = (const unsigned char*)v + ((size_t)i0 * nkv + kh) * RB;
+    size_t step = (size_t)nkv * RB;
+    for (int i = tid; i < 128 * (RB / 8); i += 128) {
+        int row = i / (RB / 8), part = i % (RB / 8);
+        unsigned long long x = 0;
+        if (row < n) x = *(const unsigned long long*)(kb + (size_t)row * step + part * 8);
+        *(unsigned long long*)(ks + row * RB + part * 8) = x;
+    }
+    __syncthreads();
+    int i = i0 + tid;
+    float l = -3.0e38f;
+    if (tid < n) {
+        const unsigned char* kr = ks + tid * RB;
+        float d = 0.f;
+        for (int g = 0; g < HD / 32; g++) {
+            float s = h2f(*(const u16*)(kr + HD + 2 * g));
+            for (int m = 0; m < 8; m++) {
+                unsigned w = *(const unsigned*)(kr + 32 * g + 4 * m);
+                const float* qq = qs + 32 * g + 4 * m;
+                d += qq[0] * rh((float)(signed char)(w & 0xffu) * s);
+                d += qq[1] * rh((float)(signed char)((w >> 8) & 0xffu) * s);
+                d += qq[2] * rh((float)(signed char)((w >> 16) & 0xffu) * s);
+                d += qq[3] * rh((float)(signed char)(w >> 24) * s);
+            }
+        }
+        int dist = at - i; if (dist < 0) dist += rows;
+        if (dist < ext) for (int c = 0; c < nr; c++) d += rs[c] * bias[(size_t)dist * nr + c];
+        l = d - sink[h];
+    }
+    float mx = block_max(l);
+    float p = tid < n ? expf(l - mx) : 0.f;
+    lg[tid] = p;
+    float z = block_sum(p);
+    __syncthreads();
+    float a0 = 0.f, a1 = 0.f, a2 = 0.f, a3 = 0.f;
+    for (int j = warp; j < n; j += 4) {
+        float pj = lg[j];
+        const unsigned char* vr = vb + (size_t)j * step;
+        unsigned w = *(const unsigned*)(vr + 4 * lane);
+        float s = h2f(*(const u16*)(vr + HD + 2 * (lane >> 3)));
+        a0 += pj * rh((float)(signed char)(w & 0xffu) * s);
+        a1 += pj * rh((float)(signed char)((w >> 8) & 0xffu) * s);
+        a2 += pj * rh((float)(signed char)((w >> 16) & 0xffu) * s);
+        a3 += pj * rh((float)(signed char)(w >> 24) * s);
+    }
+    *(float4*)&ac[warp][4 * lane] = make_float4(a0, a1, a2, a3);
+    __syncthreads();
+    if (tid < HD) o[2 + tid] = ac[0][tid] + ac[1][tid] + ac[2][tid] + ac[3][tid];
+    if (tid == 0) { o[0] = mx; o[1] = z; }
+}
+#else
+extern "C" __global__ void __launch_bounds__(128) ink_attn_128_q8(const float*, const float*, const float*, const u16*,
         const u16*, const float*, float*, int, int, int, int, int, int, int, const int*) { __trap(); }
 #endif
 

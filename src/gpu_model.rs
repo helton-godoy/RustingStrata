@@ -1296,9 +1296,15 @@ impl<'a> GpuModel<'a> {
         let adapt_swaps = std::env::var("STRATA_ADAPT_SWAPS").ok().and_then(|v| v.parse().ok()).unwrap_or(64);
         let keep_decode_set = std::env::var_os("STRATA_RESET_COUNTS").is_some();
         let _ = &mut ext_draft;
+        let init_cpu_frac = std::env::var("STRATA_PF_CPU_FRAC")
+            .ok()
+            .and_then(|v| v.parse::<f64>().ok())
+            .filter(|v| v.is_finite())
+            .map(|v| v.clamp(0.02, 1.0))
+            .unwrap_or(0.5);
         crate::weights::trim_working_set();
         Ok(GpuModel { m, gpu, layers, output_norm, output_hc, output, ple_ring, qsa, ple_prev: [-1, -1], saved_ple_prev: [-1, -1], ple_undo: ([-1, -1], vec![]), bufs, x, worker, logits, amax, ids, slots, step_buf, rope_buf, rope_offset: 0, hada, mrope: false, mrope_buf: gpu_mrope, pf_mrope: None, pf_mrope_buf: None, ctx, pos: 0, saved, saved_pos: 0, saved_ids: vec![], sys: None, parked: vec![], owner: 0, saved_owner: 0, sys_owner: 0, cache_ram: 0, cache, adapt_every, adapt_swaps, keep_decode_set, hits: 0, misses: 0, tokens: 0, mailbox_writes: Default::default(), mailbox_reads: Default::default(), pids, host_exp, hc_defer: Default::default(), hc_pend: Default::default(), hc_cnt, cpu_time: Duration::ZERO, resumed: Default::default(), lora_applied: Default::default(), drafts: (0, 0), split_time: Default::default(), k, nsnap, short: 32, pf, prompt_cache_path: None, bt, mtp, dflash, ext_draft, ext_draft_pend: Vec::new(), mhc_ones, graph_tag: 0, ngram: None, first: range.start, next: None, vram_margin,
-                      cur: 0, seqs, kv_cap: if grow { vec![kv0; ns] } else { vec![] }, kv0, rows: vec![], row_tokens: 0, cpu_frac: 0.5, cpu_unsampled: 0, kv_stage, hand: Vec::new() })
+                      cur: 0, seqs, kv_cap: if grow { vec![kv0; ns] } else { vec![] }, kv0, rows: vec![], row_tokens: 0, cpu_frac: init_cpu_frac, cpu_unsampled: 0, kv_stage, hand: Vec::new() })
     }
 
     /// Clear KV and recurrent state (and forget the `prefill_cached` prefix, whose KV this zeroes).
@@ -1738,7 +1744,7 @@ impl<'a> GpuModel<'a> {
         self.gpu.put(&emb, &self.x, 0)?;
         if self.ple_ring.is_some() {
             self.ple_undo = (self.ple_prev, tokens.to_vec());
-            let pe: Vec<f32> = tokens.iter().flat_map(|&t| self.m.ple_embed(&mut self.ple_prev, t)).collect();
+            let pe = self.m.ple_embed_batch(&mut self.ple_prev, tokens);
             self.gpu.put(&pe, &self.bufs["emb"], 0)?;
         }
         self.note_short_tokens(tokens);
@@ -2220,8 +2226,9 @@ impl<'a> GpuModel<'a> {
         // with more rows than a verify writes, so the rows a later token reads are still the kept ones.
         if self.ple_ring.is_some() {
             self.ple_prev = self.ple_undo.0;
-            let kept: Vec<u32> = self.ple_undo.1.iter().take(keep).copied().collect();
-            for t in kept { self.m.ple_embed(&mut self.ple_prev, t); }
+            for &t in self.ple_undo.1.iter().take(keep) {
+                Model::ple_advance_prev(&mut self.ple_prev, t);
+            }
         }
         if let Some(df) = self.dflash.as_mut() {
             df.pend_ctx = keep;
@@ -2496,10 +2503,18 @@ impl<'a> GpuModel<'a> {
     fn ple(&self, pl: &Ple, x: u64, step: u64, nt: usize, a: &HcAt) -> anyhow::Result<()> {
         let (c, g) = (&self.m.cfg, &self.gpu);
         let (ne, hc, d) = (c.n_embd, c.hc_n, c.hc_n * c.n_embd);
-        self.hmv(a, &pl.key, a.emb, ne, a.xn, d, nt)?;
-        self.gnorm(a.xn, pl.norm_key.ptr, a.pk, nt)?;
-        self.gnorm(x, pl.norm_query.ptr, a.pq, nt)?;
-        self.hmv(a, &pl.value, a.emb, ne, a.pv, ne, nt)?;
+        if !a.gemm {
+            // Em decode/verify, `pl.key` e `pl.value` leem o mesmo `a.emb`: um único launch `gemvq2` economiza
+            // uma leitura de `a.emb` e um dispatch por camada PLE.
+            g.gemvq2(&pl.key, &pl.value, a.emb, ne, 0, a.xn, a.pv, nt)?;
+            self.gnorm(a.xn, pl.norm_key.ptr, a.pk, nt)?;
+            self.gnorm(x, pl.norm_query.ptr, a.pq, nt)?;
+        } else {
+            self.hmv(a, &pl.key, a.emb, ne, a.xn, d, nt)?;
+            self.gnorm(a.xn, pl.norm_key.ptr, a.pk, nt)?;
+            self.gnorm(x, pl.norm_query.ptr, a.pq, nt)?;
+            self.hmv(a, &pl.value, a.emb, ne, a.pv, ne, nt)?;
+        }
         g.ple_gate(a.pk, a.pq, a.pv, a.pg, ne, hc, nt)?;
         self.gnorm(a.pg, pl.norm_conv.ptr, a.pn, nt)?;
         let ring = self.ple_ring.as_ref().unwrap();

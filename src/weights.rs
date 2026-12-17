@@ -563,10 +563,10 @@ pub fn warn_compressed_fs(path: &std::path::Path) {
 }
 
 /// Rows of a mapped table read from its file with `pread` and `O_DIRECT`, past the page cache and the file system's
-/// own readahead. On ZFS a page fault in the mapped Flash-Next n-gram table starts ZFS's prefetch (up to 64 MB by
-/// default), which no madvise reaches: a few scattered rows a token then read about 40 times the bytes they need
-/// (issue #132). `STRATA_DIRECT_ROWS=1` reads this way on any file system, `0` never; by default on ZFS when the model
-/// does not fit in RAM (when it fits, the preload keeps the table in the page cache).
+/// own readahead. On ZFS a page fault in the mapped n-gram table starts ZFS's prefetch (up to 64 MB by default), and
+/// on ext4/btrfs/xfs when the model does not fit in RAM (`!fits_ram()`), scattered reads into an 11–14 GB PLE table
+/// evict cold MoE experts from the OS page cache. `STRATA_DIRECT_ROWS=1` forces `O_DIRECT` on any file system, `0`
+/// disables it; by default it activates on Linux local file systems whenever `!fits_ram()`.
 // Only Linux opens one (O_DIRECT); elsewhere `open` returns `None`.
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub struct DirectRows { f: std::fs::File, at: u64, row: usize }
@@ -578,8 +578,7 @@ impl DirectRows {
         let on = match std::env::var("STRATA_DIRECT_ROWS").ok().as_deref() {
             Some("0") => false,
             Some(_) => true,
-            None => !fits_ram() && path.canonicalize().ok().zip(std::fs::read_to_string("/proc/self/mountinfo").ok())
-                .is_some_and(|(p, m)| fs_type_in(&p, &m) == Some("zfs")),
+            None => !fits_ram() && !net_fs(path),
         };
         if !on { return None; }
         #[cfg(target_os = "linux")]

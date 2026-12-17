@@ -73,6 +73,10 @@ pub struct ExpertCache {
     profile: Option<PathBuf>,
     /// Whether `record` ran since the load: a fully resident run records nothing and must not rewrite the profile.
     recorded: bool,
+    /// Número de camadas do tronco (`c.n_layer`); camadas com `il >= trunk_layers` pertencem ao MTP.
+    trunk_layers: usize,
+    /// Peso relativo dos experts MTP (`STRATA_MTP_EXPERT_WEIGHT`, padrão `1.0`; `0` mantém MTP 100% na CPU).
+    mtp_weight: f32,
     pub swaps: usize,
 }
 
@@ -98,9 +102,20 @@ impl ExpertCache {
         let n_layers = range.end;
         let c = &m.cfg;
         let n = c.n_expert;
+        let mtp_weight = std::env::var("STRATA_MTP_EXPERT_WEIGHT")
+            .ok()
+            .and_then(|v| v.parse::<f32>().ok())
+            .filter(|v| v.is_finite() && *v >= 0.0)
+            .unwrap_or(1.0);
+        if n_layers > c.n_layer && (mtp_weight - 1.0).abs() > 1e-6 {
+            crate::say!(
+                "expert cache: STRATA_MTP_EXPERT_WEIGHT={mtp_weight} ({})",
+                if mtp_weight == 0.0 { "experts do MTP mantidos na CPU" } else { "peso relativo dos experts MTP na VRAM" }
+            );
+        }
         const MAX_POOL_FULL_BYTES: usize = 2048 << 20;
         let mut layers: Vec<Option<(usize, [Mat; 3])>> = Vec::new();
-        let mut pool_specs: Vec<(usize, usize)> = Vec::new(); // (slot_bytes, experts in pool)
+        let mut pool_specs: Vec<(usize, usize)> = Vec::new(); // (slot_bytes, experts elegíveis no pool)
         for il in 0..n_layers {
             if !c.is_moe_layer(il) || !range.contains(&il) { layers.push(None); continue; }
             let mut off = 0;
@@ -110,14 +125,16 @@ impl ExpertCache {
                 mats[i] = Mat { ty: t.ty, rows: t.rows, cols: t.cols, off, bytes: t.data.len() };
                 off = (off + t.data.len()).next_multiple_of(16);  // GEMV kernels read 8-byte words
             }
+            let eligible = !(il >= c.n_layer && mtp_weight == 0.0);
+            let add = if eligible { n } else { 0 };
             let pid = pool_specs
                 .iter()
-                .position(|&(sb, cnt)| sb == off && (cnt + n) * off <= MAX_POOL_FULL_BYTES)
+                .position(|&(sb, cnt)| sb == off && (cnt + add) * off <= MAX_POOL_FULL_BYTES)
                 .unwrap_or_else(|| {
                     pool_specs.push((off, 0));
                     pool_specs.len() - 1
                 });
-            pool_specs[pid].1 += n;
+            pool_specs[pid].1 += add;
             layers.push(Some((pid, mats)));
         }
         let total: usize = pool_specs.iter().map(|(b, k)| b * k).sum();
@@ -149,18 +166,31 @@ impl ExpertCache {
             });
         }
         let prompt = vec![0.0; counts.len()];
-        let mut cache = ExpertCache { pools, specs: pool_specs, full: (0, 0), layers: out, n_expert: n, counts, long, prompt, steady, profile, recorded: false, swaps: 0 };
+        let mut cache = ExpertCache { pools, specs: pool_specs, full: (0, 0), layers: out, n_expert: n, counts, long, prompt, steady, profile, recorded: false, trunk_layers: c.n_layer, mtp_weight, swaps: 0 };
         cache.fill(m, gpu)?;
         cache.full = (cache.slot_bytes_total(), cache.slots());
         Ok(cache)
+    }
+
+    #[inline]
+    fn layer_eligible(&self, il: usize) -> bool {
+        il < self.trunk_layers || self.mtp_weight > 0.0
+    }
+
+    #[inline]
+    fn weighted_count(&self, idx: usize) -> f32 {
+        let il = idx / self.n_expert;
+        if il >= self.trunk_layers { self.counts[idx] * self.mtp_weight } else { self.counts[idx] }
     }
 
     /// Fill the empty pools, hottest expert first by `counts` (the profile at the load); ties (and no profile) keep
     /// layer order.
     fn fill(&mut self, m: &Model, gpu: &dyn Backend) -> anyhow::Result<()> {
         let n = self.n_expert;
-        let mut order: Vec<usize> = (0..self.layers.len() * n).filter(|&i| self.layers[i / n].is_some()).collect();
-        order.sort_by(|&a, &b| self.counts[b].total_cmp(&self.counts[a]).then(a.cmp(&b)));
+        let mut order: Vec<usize> = (0..self.layers.len() * n)
+            .filter(|&i| self.layers[i / n].is_some() && self.layer_eligible(i / n))
+            .collect();
+        order.sort_by(|&a, &b| self.weighted_count(b).total_cmp(&self.weighted_count(a)).then(a.cmp(&b)));
         // The experts that fit, read ahead in upload order.
         let mut room: Vec<usize> = self.pools.iter().map(|p| p.buf.len() / p.slot_bytes).collect();
         let order: Vec<usize> = order.into_iter().filter(|&i| { let r = &mut room[self.layers[i / n].as_ref().unwrap().pool]; *r > 0 && { *r -= 1; true } }).collect();
@@ -359,14 +389,14 @@ impl ExpertCache {
         let n = self.n_expert;
         for p in 0..self.pools.len() {
             let mut hot: Vec<usize> = (0..self.counts.len())
-                .filter(|&i| self.layers[i / n].as_ref().is_some_and(|l| l.pool == p && l.table[i % n] < 0)).collect();
-            smallest(&mut hot, max_swaps, |&a, &b| self.counts[b].total_cmp(&self.counts[a]));
+                .filter(|&i| self.layer_eligible(i / n) && self.layers[i / n].as_ref().is_some_and(|l| l.pool == p && l.table[i % n] < 0)).collect();
+            smallest(&mut hot, max_swaps, |&a, &b| self.weighted_count(b).total_cmp(&self.weighted_count(a)));
             let mut cold: Vec<usize> = (0..self.pools[p].owner.len()).collect();
-            let cnt = |s: usize, me: &Self| { let (il, e) = me.pools[p].owner[s]; me.counts[il * n + e] };
+            let cnt = |s: usize, me: &Self| { let (il, e) = me.pools[p].owner[s]; me.weighted_count(il * n + e) };
             smallest(&mut cold, max_swaps, |&a, &b| cnt(a, self).total_cmp(&cnt(b, self)));
             let mut touched = Vec::new();
             for (&h, &slot) in hot.iter().zip(&cold).take(max_swaps) {
-                if self.counts[h] < 1.5 * cnt(slot, self) + 2.0 { break; }
+                if self.weighted_count(h) < 1.5 * cnt(slot, self) + 2.0 { break; }
                 let (oil, oe) = self.pools[p].owner[slot];
                 self.layers[oil].as_mut().unwrap().table[oe] = -1;
                 self.pools[p].owner[slot] = (h / n, h % n);
@@ -445,7 +475,7 @@ mod tests {
             table_dev: Buf::new(0, 4 * n, ()),
         })).collect();
         let mut c = ExpertCache { pools: vec![pool], specs: vec![(128, layers * n)], full: (layers * n * 128, layers * n), layers: ls, n_expert: n, counts: vec![0.0; layers * n],
-            long: vec![0.0; layers * n], prompt: vec![0.0; layers * n], steady: 1.0, profile, recorded: false, swaps: 0 };
+            long: vec![0.0; layers * n], prompt: vec![0.0; layers * n], steady: 1.0, profile, recorded: false, trunk_layers: layers, mtp_weight: 1.0, swaps: 0 };
         for il in 0..layers {
             for e in 0..resident {
                 c.pools[0].owner.push((il, e));
@@ -522,5 +552,24 @@ mod tests {
         c.blend_prompt(true);
         let s: f32 = c.counts.iter().sum();
         assert!((s - 80.0).abs() < 1e-3 && c.counts[0] > 8.0 * c.counts[2] && c.counts[2] > 0.0, "{:?}", c.counts);
+    }
+
+    #[test]
+    fn mtp_expert_weight_controls_eligibility_and_priority() {
+        // 2 camadas do tronco (0, 1) + 1 camada MTP (2).
+        let mut c = fake(3, 4, 0, None);
+        c.trunk_layers = 2;
+        c.counts = vec![10.0; 12];
+
+        c.mtp_weight = 0.0;
+        assert!(c.layer_eligible(0) && c.layer_eligible(1));
+        assert!(!c.layer_eligible(2), "STRATA_MTP_EXPERT_WEIGHT=0 deve excluir a camada MTP da VRAM");
+        assert_eq!(c.weighted_count(0), 10.0);
+        assert_eq!(c.weighted_count(8), 0.0);
+
+        c.mtp_weight = 0.25;
+        assert!(c.layer_eligible(2));
+        assert_eq!(c.weighted_count(8), 2.5);
+        assert_eq!(c.weighted_count(4), 10.0);
     }
 }

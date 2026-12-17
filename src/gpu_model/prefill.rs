@@ -20,8 +20,18 @@ pub(super) struct HandOut {
     n: usize,
 }
 
-/// Experts staged per group when a layer routes to experts outside the cache. Staging holds three groups.
-const STAGE: usize = 16;
+/// Default number of experts staged per group when a layer routes to experts outside the cache.
+/// `STRATA_PF_STAGE` overrides this in `2..=32` (e.g. `4` or `6` on 4 GiB GPUs with PCIe 3.0 x4 to free VRAM for
+/// resident experts). Staging always holds `STAGE_GROUPS` (3) sections for the 2-step async copy/compute lag.
+const DEFAULT_STAGE: usize = 16;
+
+fn stage_per_group() -> usize {
+    std::env::var("STRATA_PF_STAGE")
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok())
+        .map(|v| v.clamp(2, 32))
+        .unwrap_or(DEFAULT_STAGE)
+}
 
 /// `STRATA_ZERO_COPY_EXPERTS=1`: the GEMMs of a missed expert read its weights in place, from the file pages
 /// `STRATA_MLOCK_EXPERTS` registered with the device (`Backend::host_ptr`, HIP only), instead of a staged copy.
@@ -81,8 +91,11 @@ fn pack_expert_rows(off: &[usize], cpu: &[usize]) -> Vec<std::ops::Range<usize>>
 }
 
 fn adjust_cpu_frac(frac: f64, cpu: std::time::Duration, gpu: std::time::Duration) -> f64 {
-    const STEP: f64 = 0.02;
-    (frac + if cpu > gpu { -STEP } else { STEP }).clamp(STEP, 1.0)
+    // Em links lentos (ex. PCIe 3.0 x4) onde o desbalanceamento inicial passa de 2x, converge 3x mais rápido
+    // nas primeiras camadas sem oscilar próximo ao equilíbrio.
+    let (lo, hi) = if cpu <= gpu { (cpu.as_secs_f64(), gpu.as_secs_f64()) } else { (gpu.as_secs_f64(), cpu.as_secs_f64()) };
+    let step = if lo > 0.0 && hi / lo >= 2.0 { 0.06 } else { 0.02 };
+    (frac + if cpu > gpu { -step } else { step }).clamp(0.02, 1.0)
 }
 
 /// Float offsets into the scratch slab (each region holds `chunk` rows). Mixer and FFN regions alias, and so do the
@@ -92,6 +105,7 @@ struct Lay { h: usize, a: usize, b: usize, c: usize, d: usize, e: usize, rl: usi
 
 pub(super) struct Scratch {
     pub chunk: usize,
+    stage: usize,
     lay: Lay,
     slab: Buf,
     /// `[chunk, 3 * n_embd]` hidden states captured before EAGLE3 `extract_layers`.
@@ -109,6 +123,7 @@ pub(super) struct Scratch {
 impl Scratch {
     pub fn new(m: &Model, gpu: &dyn Backend, chunk: usize) -> anyhow::Result<Scratch> {
         let c = &m.cfg;
+        let stage = stage_per_group();
         let mut stage_bytes = 0;
         let max_il = if c.n_nextn > 0 && c.eagle3.is_none() { c.n_layer + 1 } else { c.n_layer };
         for il in 0..max_il {
@@ -140,9 +155,20 @@ impl Scratch {
         let hr = if c.hadamard.as_ref().is_some_and(|r| r.dense) { total += ne * chunk; total - ne * chunk } else { hr };
         let (mut xn, mut lo, mut hg, mut pk, mut pq, mut pg, mut pn, mut pv, mut inj, mut mix, mut mo, mut emb) = Default::default();
         if c.hc_n > 0 {
+            // `ple()` e `hc_read()` nunca sobrepõem seus temporários entre si nem com mixer/FFN:
+            // - em `ple()`: hmv(key)->xn, gnorm(xn)->pk, gnorm(x)->pq (xn já morreu), hmv(val)->pv,
+            //   ple_gate(pk,pq,pv)->pg, gnorm(pg)->pn (pq já morreu), ple_conv(x,pg,pn)->x.
+            // - em `hc_read()`: gnorm->xn, down->lo, up(lo)->hg, hc_mix(xn,hg)->h.
+            // Portanto 3 slots de largura `hd` (+ `pv` de largura `ne`) cobrem ambos sem colisão,
+            // economizando 97 MiB @ chunk=1024 (194 MiB @ chunk=2048) em GPUs de 4 GiB.
             at = base;
             let mut take = |n: usize| { let o = at; at += n * chunk; o };
-            (xn, lo, hg, pk, pq, pg, pn, pv) = (take(hd), take(c.hc_rank), take(hd), take(hd), take(hd), take(hd), take(hd), take(ne));
+            let slot0 = take(hd);                 // xn | pq | pn
+            let slot1 = take(hd.max(c.hc_rank));  // pk | lo
+            let slot2 = take(hd);                 // pg | hg
+            let slot3 = take(ne);                 // pv
+            (xn, lo, hg) = (slot0, slot1, slot2);
+            (pk, pq, pg, pn, pv) = (slot1, slot0, slot2, slot0, slot3);
             at = at.max(total);
             let mut take = |n: usize| { let o = at; at += n * chunk; o };
             (inj, mix, mo, emb) = (take(c.hc_n), take(ne), take(ne), take(ne));
@@ -159,13 +185,13 @@ impl Scratch {
         }
         let n_tiles = 3 * (chunk * k / GEMM_BM + 2 * c.n_expert);
         Ok(Scratch {
-            chunk, lay: Lay { h, a, b, c: c2, d, e, rl, wts, ge, ye, shg, shy, sg, hr, xn, lo, hg, pk, pq, pg, pn, pv, inj, mix, mo, emb },
+            chunk, stage, lay: Lay { h, a, b, c: c2, d, e, rl, wts, ge, ye, shg, shy, sg, hr, xn, lo, hg, pk, pq, pg, pn, pv, inj, mix, mo, emb },
             slab: gpu.zeros::<f32>(total)?,
             feat: if c.eagle3.is_some() { Some(gpu.zeros::<f32>(3 * ne * chunk)?) } else { None },
             dflash_feat: c.dflash.as_ref().map(|dc| gpu.zeros::<f32>(dc.target_layer_ids.len() * ne * chunk)).transpose()?,
             dflash_mean: if c.dflash.is_some() && c.hc_n > 0 { Some(gpu.zeros::<f32>(ne * chunk)?) } else { None },
             ints: gpu.zeros::<i32>(3 * chunk * k)?, tiles: gpu.zeros::<u64>(2 * n_tiles)?,
-            staging: gpu.zeros::<u8>(if c.is_moe() { STAGE_GROUPS * STAGE * stage_bytes } else { 0 })?,
+            staging: gpu.zeros::<u8>(if c.is_moe() { STAGE_GROUPS * stage * stage_bytes } else { 0 })?,
         })
     }
 
@@ -623,16 +649,22 @@ impl GpuModel<'_> {
             Some(v) => v,
             None => {
                 let hcn = self.m.cfg.hc_n.max(1);
-                let pe = if self.ple_ring.is_some() { toks.iter().flat_map(|&tk| self.m.ple_embed(&mut self.ple_prev, tk)).collect() } else { vec![] };
-                // Rows dequantized (and un-rotated) on the rayon pool: one thread took ~300 ms a 4096-token chunk on
-                // the head part, outside its GPU work, and set the whole pipeline's pace.
+                // Resolve PLE e embeddings de token em paralelo na pool Rayon para reduzir o lead de prefill.
                 use rayon::prelude::*;
                 let (m, ne) = (&self.m, self.m.cfg.n_embd);
-                let mut e = vec![0f32; toks.len() * ne * hcn];
-                e.par_chunks_mut(ne * hcn).zip(toks.par_iter()).for_each(|(o, &tk)| {
-                    let x = m.embed(tk);
-                    for h in o.chunks_mut(ne) { h.copy_from_slice(&x); }
-                });
+                let ple_on = self.ple_ring.is_some();
+                let ple_prev = &mut self.ple_prev;
+                let (e, pe) = rayon::join(
+                    || {
+                        let mut e = vec![0f32; toks.len() * ne * hcn];
+                        e.par_chunks_mut(ne * hcn).zip(toks.par_iter()).for_each(|(o, &tk)| {
+                            let x = m.embed(tk);
+                            for h in o.chunks_mut(ne) { h.copy_from_slice(&x); }
+                        });
+                        e
+                    },
+                    || if ple_on { m.ple_embed_batch(ple_prev, toks) } else { vec![] },
+                );
                 owned = (e, pe);
                 (&owned.0, &owned.1)
             }
@@ -701,6 +733,7 @@ impl GpuModel<'_> {
         let mut ahead = None;
         let mut pending_timing: Option<(Box<dyn crate::backend::DeviceTimer>, std::time::Duration)> = None;
         let model = self.m;
+        let stage = pf.stage;
         let plan_early = |cache: &ExpertCache, il: usize, t: usize, frac: f64, utilization: f64, predicted: bool| {
             if !early_enabled || il >= c.n_layer || t * c.n_expert_used < 4 * c.n_expert {
                 return Vec::new();
@@ -708,7 +741,7 @@ impl GpuModel<'_> {
             if cache.layer(il).is_none() { return Vec::new(); }
             let mut cold: Vec<_> = if predicted { cache.cold_experts(il) }
                 else { (0..c.n_expert).filter(|&e| cache.slot(il, e) < 0).collect() };
-            let window = (STAGE_GROUPS * STAGE) as f64 * utilization;
+            let window = (STAGE_GROUPS * stage) as f64 * utilization;
             let gpu_share = cold.len() - (cold.len() as f64 * frac).round() as usize;
             cold.truncate(gpu_share.min(window.round() as usize));
             cold.sort_unstable();
@@ -717,13 +750,13 @@ impl GpuModel<'_> {
         let stage_early = |cache: &ExpertCache, il, experts: &[usize]| -> anyhow::Result<()> {
             let Some(lx) = cache.layer(il).filter(|_| !experts.is_empty()) else { return Ok(()); };
             g.copy_beside(&mut || {
-                for (j, grp) in experts.chunks(STAGE).enumerate() {
+                for (j, grp) in experts.chunks(stage).enumerate() {
                     for (name, mat) in MATS.iter().zip(&lx.mats) {
                         let w = model.w.layer(il, name)?;
                         let mut i = 0;
                         for run in grp.chunk_by(|a, b| *b == a + 1) {
                             let slice = &w.data[run[0] * mat.bytes..(run[0] + run.len()) * mat.bytes];
-                            g.htod(slice, &pf.staging, j * pf.staging.len() / STAGE_GROUPS + STAGE * mat.off + i * mat.bytes)?;
+                            g.htod(slice, &pf.staging, j * pf.staging.len() / STAGE_GROUPS + stage * mat.off + i * mat.bytes)?;
                             crate::weights::cold(slice);
                             i += run.len();
                         }
@@ -1106,7 +1139,7 @@ impl GpuModel<'_> {
                     drop(read);
                     let mut early_runs = Vec::new();
                     if !early.is_empty() {
-                        early_runs = early.chunks(STAGE).map(|grp| grp.iter().enumerate()
+                        early_runs = early.chunks(stage).map(|grp| grp.iter().enumerate()
                             .filter(|&(_, e)| missed.binary_search(e).is_ok())
                             .map(|(i, &e)| (e, i)).collect::<Vec<_>>()).collect();
                         let used = early_runs.iter().map(Vec::len).sum::<usize>();
@@ -1116,7 +1149,7 @@ impl GpuModel<'_> {
                     }
                     if let Some(pre) = &pre {
                         let w: Vec<_> = MATS.iter().map(|name| self.m.w.layer(il, name)).collect::<anyhow::Result<_>>()?;
-                        let mut rs: Vec<(usize, usize)> = missed.chunks(STAGE).flat_map(|grp| w.iter().zip(&lx.mats).flat_map(move |(w, mat)| grp.chunk_by(|a, b| *b == a + 1)
+                        let mut rs: Vec<(usize, usize)> = missed.chunks(stage).flat_map(|grp| w.iter().zip(&lx.mats).flat_map(move |(w, mat)| grp.chunk_by(|a, b| *b == a + 1)
                             .map(move |run| (w.data.as_ptr() as usize + run[0] * mat.bytes, run.len() * mat.bytes)))).collect();
                         // Overlap NVMe read-ahead for the next MoE layer's hottest cold experts behind this layer's GEMMs.
                         if let Some(next_il) = (il + 1..c.n_layer).find(|&j| cache.layer(j).is_some()) {
@@ -1125,7 +1158,7 @@ impl GpuModel<'_> {
                         rs.retain(|&(p, n)| !anon.iter().any(|&(a, len)| p >= a && p + n <= a + len));
                         if !rs.is_empty() { pre.send(rs); }
                     }
-                    // Staged groups of at most STAGE missed experts, group j in staging section j % STAGE_GROUPS. Staging holds
+                    // Staged groups of at most `stage` missed experts, group j in staging section j % STAGE_GROUPS. Staging holds
                     // each matrix in its own section (all gates, then ups, then downs), so experts with consecutive
                     // ids are contiguous there as in the weights and copy in one call.
                     let sp = pf.staging.addr();
@@ -1134,7 +1167,7 @@ impl GpuModel<'_> {
                     let npin: Option<Vec<u64>> = if *ZERO_COPY {
                         MATS.iter().map(|name| self.m.w.layer(il, name).ok().and_then(|w| g.host_ptr(w.data))).collect()
                     } else { None };
-                    let slot_at = |j: usize, i: usize| lx.mats.each_ref().map(|m| sp + (half(j) + STAGE * m.off + i * m.bytes) as u64);
+                    let slot_at = |j: usize, i: usize| lx.mats.each_ref().map(|m| sp + (half(j) + stage * m.off + i * m.bytes) as u64);
                     // A run's expert addresses: its weights in the registered file (STRATA_ZERO_COPY_EXPERTS) or its
                     // staging slot. Only experts missed at this layer read in place; the early (pre-staged) ones stay
                     // in their slots.
@@ -1146,7 +1179,7 @@ impl GpuModel<'_> {
                     };
                     let staged: Vec<Vec<(usize, [u64; 3])>> = early_runs.iter().enumerate()
                         .map(|(j, run)| run_at(j, run))
-                        .chain(missed.chunks(STAGE).enumerate()
+                        .chain(missed.chunks(stage).enumerate()
                             .map(|(jj, grp)| run_at(ne0 + jj, &grp.iter().enumerate().map(|(i, &e)| (e, i)).collect::<Vec<_>>())))
                         .collect();
                     // The resident experts split into one chunk per staged group, of about equal positions, so the
@@ -1221,7 +1254,7 @@ impl GpuModel<'_> {
                             for run in grp.chunk_by(|a, b| b.0 == a.0 + 1) {
                                 let e = run[0].0;
                                 let slice = &w.data[e * mat.bytes..(e + run.len()) * mat.bytes];
-                                g.htod(slice, &pf.staging, half(j) + STAGE * mat.off + i * mat.bytes)?;
+                                g.htod(slice, &pf.staging, half(j) + stage * mat.off + i * mat.bytes)?;
                                 // Release cold streamed prefill experts from OS page cache when the model exceeds RAM.
                                 crate::weights::cold(slice);
                                 i += run.len();
@@ -1747,5 +1780,69 @@ mod tests {
         assert_eq!(dec.len(), 2);
         assert_eq!(*gm.slot_pos(1), p1.len() + 1);
         assert_eq!(*gm.slot_pos(2), p2.len() + 1);
+    }
+
+    #[test]
+    fn adjust_cpu_frac_converges_faster_under_large_imbalance() {
+        use std::time::Duration;
+        let fast = super::adjust_cpu_frac(0.5, Duration::from_millis(5), Duration::from_millis(20));
+        assert!((fast - 0.56).abs() < 1e-9, "esperado passo 0.06 em desbalanceamento >=2x, veio {fast}");
+        let fine = super::adjust_cpu_frac(0.5, Duration::from_millis(10), Duration::from_millis(12));
+        assert!((fine - 0.52).abs() < 1e-9, "esperado passo 0.02 próximo ao equilíbrio, veio {fine}");
+        let down = super::adjust_cpu_frac(0.5, Duration::from_millis(30), Duration::from_millis(10));
+        assert!((down - 0.44).abs() < 1e-9, "esperado passo -0.06 quando CPU >= 2x GPU, veio {down}");
+    }
+
+    #[test]
+    fn hc_ple_scratch_aliasing_has_disjoint_live_intervals_and_saves_vram() {
+        let path = write_tiny_qwen3_gguf("hc_alias");
+        let gg = Gguf::open(&path.0).unwrap();
+        let mut m = Model::load(&gg).unwrap();
+        // Simula geometria Qwen4-35B-A3B (`hc_n = 4, hc_rank = 256, n_embd = 2048, n_head = 16, head_dim = 256`).
+        m.cfg.n_embd = 2048;
+        m.cfg.n_head = 16;
+        m.cfg.n_head_kv = 2;
+        m.cfg.head_dim = 256;
+        m.cfg.ssm_d_inner = 4096;
+        m.cfg.ssm_n_group = 16;
+        m.cfg.ssm_d_state = 128;
+        m.cfg.ssm_dt_rank = 32;
+        m.cfg.n_expert = 256;
+        m.cfg.n_expert_used = 8;
+        m.cfg.n_ff_exp = 512;
+        m.cfg.n_ff_shexp = 512;
+        m.cfg.hc_n = 4;
+        m.cfg.hc_rank = 256;
+        m.cfg.idx_top_k = 2048;
+
+        let chunk = 1024usize;
+        let hd = m.cfg.hc_n * m.cfg.n_embd;
+        let ne = m.cfg.n_embd;
+        let sc = super::Scratch::new(&m, &*StubBackend::new(), chunk).unwrap();
+        let l = &sc.lay;
+
+        let span = |o: usize, w: usize| (o, o + w * chunk);
+        let disjoint = |a: (usize, usize), b: (usize, usize)| a.1 <= b.0 || b.1 <= a.0;
+
+        // Em `ple()`: `xn` e `pk` vivem juntos em `gnorm(xn -> pk)`.
+        assert!(disjoint(span(l.xn, hd), span(l.pk, hd)));
+        // Em `ple_gate(pk, pq, pv -> pg)`: os quatro buffers precisam ser 100% disjuntos.
+        let gate_spans = [span(l.pk, hd), span(l.pq, hd), span(l.pv, ne), span(l.pg, hd)];
+        for i in 0..gate_spans.len() {
+            for j in i + 1..gate_spans.len() {
+                assert!(disjoint(gate_spans[i], gate_spans[j]), "colisão em ple_gate: {i} vs {j}");
+            }
+        }
+        // Em `gnorm(pg -> pn)` e `ple_conv(x, pg, pn)`: `pg` e `pn` devem ser disjuntos.
+        assert!(disjoint(span(l.pg, hd), span(l.pn, hd)));
+        // Em `hc_read()`: `xn`, `lo`, `hg` devem ser disjuntos entre si e com `inj`/`mix`/`mo`/`emb`.
+        let hc_spans = [span(l.xn, hd), span(l.lo, m.cfg.hc_rank), span(l.hg, hd), span(l.inj, m.cfg.hc_n), span(l.mix, ne), span(l.mo, ne), span(l.emb, ne)];
+        for i in 0..hc_spans.len() {
+            for j in i + 1..hc_spans.len() {
+                assert!(disjoint(hc_spans[i], hc_spans[j]), "colisão em hc_read/persistentes: {i} vs {j}");
+            }
+        }
+        // Economia real de VRAM: o slab sem aliasing ocuparia ~275 MiB em chunk=1024; com aliasing fica < 185 MiB.
+        assert!(sc.slab.len() < 185 << 20, "slab HC/PLE esperado < 185 MiB, veio {} MiB", sc.slab.len() >> 20);
     }
 }

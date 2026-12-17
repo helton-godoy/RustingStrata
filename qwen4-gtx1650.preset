@@ -1,0 +1,23 @@
+# Preset otimizado (100% lossless) para Qwen4-35B-A3B no RustingStrata 1.6.1
+# Hardware: i5-11300H (4C/8T Tiger Lake-H35, AVX-512VL+VNNI) + GTX 1650 Mobile/Max-Q 4 GiB (TU117M, PCIe 3.0 x4) + 32 GiB RAM
+#
+# Uso:
+#   /home/helton/git/RustingStrata-1.6.1/run-qwen4.sh serve /caminho/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf
+#   /home/helton/git/RustingStrata-1.6.1/run-qwen4.sh bench /caminho/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf --pp 512,4096 --tg 128 --reps 3
+#   /home/helton/git/RustingStrata-1.6.1/run-qwen4.sh calibrate /caminho/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf
+#
+# Notas importantes:
+# - NUNCA defina STRATA_AVX512=1 na 1.6.1: isso desativa `avx2::vl` (AVX-512VL+VNNI 256-bit), `rows_x8` e `dot2/dot3`.
+# - Para contexto 32K com mais experts residentes em VRAM: passe `--kv q4 --ctx 32768`.
+# - Para texto difícil / prosa onde a aceitação MTP ficar abaixo de ~60%: passe `--mtp 0`.
+# - Para testar threads na i5-11300H: faça A/B entre `--threads 4`, `--threads 6` e `--threads 8`.
+gpu = true
+backend = cuda
+device = 0
+kv = q8
+ctx = 16384
+chunk = 1024
+vram-margin = 380
+threads = 6
+mtp = 1
+prefill-cpu = true

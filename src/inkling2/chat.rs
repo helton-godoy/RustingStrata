@@ -69,9 +69,14 @@ const DONE: &str = "<|content_model_end_sampling|>";
 
 pub fn gpu_defaults() {
     crate::deepseek::chat::gpu_defaults();
-    if std::env::var_os("STRATA_DS_GPU_FRACTION").is_none() { unsafe { std::env::set_var("STRATA_DS_GPU_FRACTION", "0.6,0.9") } }
+    if std::env::var_os("STRATA_DS_GPU_FRACTION").is_none() {
+        let frac = if crate::deepseek::mat::dev_margin() > 0 { "0.95,0.95" } else { "0.6,0.9" };
+        unsafe { std::env::set_var("STRATA_DS_GPU_FRACTION", frac) }
+    }
     // Local patch: with several GPUs the plain weights stay on GPU 0, where the device decode state lives.
     if std::env::var_os("STRATA_DS_PLAIN_FIRST").is_none() { unsafe { std::env::set_var("STRATA_DS_PLAIN_FIRST", "1") } }
+    // Enable vocab shortlist for DSpark's LM-head drafting by default (target verify always uses full vocab).
+    if std::env::var_os("STRATA_INK_SHORTLIST").is_none() { unsafe { std::env::set_var("STRATA_INK_SHORTLIST", "1") } }
 }
 
 /// The template's `tojson(sort_keys=true, separators=(",", ":"))`.
@@ -387,7 +392,9 @@ pub fn generate_image_opts(
         let ids: Vec<u32> = seq.iter().map(|&(t, _)| t).collect();
         crate::say!("prompt tokens: {ids:?}");
     }
+    let t0 = std::time::Instant::now();
     let logits = m.prefill_embds(&seq);
+    let t1 = std::time::Instant::now();
     let (eos, mut out, mut shown) = (tok.eos_ids(), vec![], 0);
     let smp = &mut opts.sampler;
     let pure_greedy = smp.temp <= 0.0 && smp.repeat == 1.0 && smp.presence == 0.0 && smp.frequency == 0.0 && smp.dry_mult <= 0.0;
@@ -422,9 +429,20 @@ pub fn generate_image_opts(
             }
         }
     }
+    let (pp, tg) = ((t1 - t0).as_secs_f64(), t1.elapsed().as_secs_f64());
     if m.drafts.0 > 0 {
         crate::say!("\nspeculative drafts accepted {}/{} ({:.1}%)", m.drafts.1, m.drafts.0, 100.0 * m.drafts.1 as f64 / m.drafts.0 as f64);
     }
+    if std::env::var_os("STRATA_DS_PROF").is_some()
+        && let Some((hit, miss, moved, worker_ms)) = m.pool_summary()
+        && hit + miss > 0
+    {
+        crate::say!(
+            "PROF pool final: {hit} expert uses in VRAM, {miss} on the CPU, {moved} copied in ({:.1}% hit); CPU worker {worker_ms:.1} ms a token",
+            100.0 * hit as f64 / (hit + miss) as f64
+        );
+    }
+    crate::say!("\nprompt {} tok {:.2} tok/s | gen {} tok {:.2} tok/s", seq.len(), seq.len() as f64 / pp, out.len(), out.len() as f64 / tg);
     if trace { crate::say!("\noutput tokens: {out:?}"); }
     println!();
     Ok(())

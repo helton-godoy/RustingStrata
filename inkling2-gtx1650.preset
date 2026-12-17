@@ -1,0 +1,17 @@
+# Preset otimizado (100% lossless) para Inkling-2-Mini (UD-Q4_K_XL) no RustingStrata 1.6.1 portado
+# Hardware: i5-11300H (4C/8T Tiger Lake-H35) + GTX 1650 Mobile/Max-Q 4 GiB (TU117M)
+# Uso:
+#   /home/helton/git/RustingStrata-1.6.1/run-inkling2.sh serve
+#   /home/helton/git/RustingStrata-1.6.1/run-inkling2.sh chat
+#   /home/helton/git/RustingStrata-1.6.1/run-inkling2.sh bench --pp 512 --tg 64 --reps 3
+#
+# Para maior precisao de KV em contexto longo (usa ink_attn_128_q8 + Q8 shared prefill do 1.6.1): passe --kv q8 --ctx 12288.
+# Para sessoes longas multi-turno em `serve`: STRATA_INK_ADAPT=1 ja vem ativado pelo script.
+# Opt-in lossy (mais velocidade): --tail-skip 4 (nativo 1.6.1) ou STRATA_INK_MAX_CPU_MISS=2.
+gpu = true
+backend = cuda
+device = 0
+kv = q4
+ctx = 8192
+vram-margin = 64
+threads = 4

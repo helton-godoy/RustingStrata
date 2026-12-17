@@ -20,6 +20,12 @@ const LONG_KEEP: f32 = 0.9999;
 /// Slots past each pool's own for a prompt chunk's experts that are not in it (`stage`).
 pub(super) const STAGE: usize = 32;
 
+pub(super) fn stage_for(small: bool) -> usize {
+    let default = if small { 2 } else { STAGE };
+    let n = std::env::var("STRATA_INK_STAGE").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(default);
+    (n.clamp(0, 64)) & !1
+}
+
 /// Bytes the pool keeps free on GPU 0 after its own allocations: at least 512 MB (`--vram-margin`'s default, which
 /// the maintainer measured: the CUDA graph of the core layers needs that much), at least what this call allocated for
 /// the LUT and gate/bias slabs plus 64 MB, and at least what the K/V growth to the context and the decode and prefill
@@ -27,6 +33,17 @@ pub(super) const STAGE: usize = 32;
 /// comes from: a larger `--vram-margin` raises it, a smaller one cannot go below it.
 pub(super) fn pool_floor(f_res: usize, margin: usize, state: usize) -> usize {
     margin.max(512 << 20).max(f_res + (64 << 20)).max(state)
+}
+
+/// Small-VRAM-aware variant of `pool_floor`: when a card has < 6 GiB total VRAM and the caller passes an explicit
+/// `--vram-margin` below 512 MiB, honor the actual `state` + `margin` (with a 64 MiB floor for the single CUDA graph
+/// and driver allocator) instead of clamping to 512 MiB + 448 MiB.
+pub(super) fn pool_floor_for(f_res: usize, margin: usize, state: usize, small: bool) -> usize {
+    if small && margin > 0 && margin < (512 << 20) {
+        margin.max(64 << 20).max(state)
+    } else {
+        pool_floor(f_res, margin, state)
+    }
 }
 
 #[cfg(test)]
@@ -64,8 +81,8 @@ pub(super) struct PoolLayer {
     host: HostExperts,
 }
 
-/// `owner.len()` slots of `bytes`, then `STAGE` more for a prompt chunk.
-struct Slots { buf: Option<Arc<SlabBuf>>, bytes: usize, owner: Vec<Option<(usize, usize)>> }
+/// `owner.len()` slots of `bytes`, then `stage` more for a prompt chunk.
+struct Slots { buf: Option<Arc<SlabBuf>>, bytes: usize, owner: Vec<Option<(usize, usize)>>, stage: usize }
 
 pub(super) struct Pool {
     slots: Vec<Slots>,
@@ -81,20 +98,27 @@ pub(super) struct Pool {
     runs: Vec<(usize, usize)>,
     /// Since the last PROF line: expert uses found in a slot, uses on the CPU, experts copied in.
     pub stats: [usize; 3],
+    /// Cumulative stats across the model's lifetime for end-of-run reporting.
+    pub total_stats: [usize; 3],
     pub tokens: usize,
     /// No saved profile was found: this pool adapts its slots as it runs and saves the profile when it goes. A pool
     /// that loaded one keeps the placement it made at load, so a hit and a miss compute the same way on every run.
     learn: bool,
+    /// Whether online adaptation is allowed even after loading a profile (`STRATA_INK_ADAPT=1`).
+    adapt_online: bool,
+    /// Interval (in tokens) between swap passes once past initial warm-up (`STRATA_INK_ADAPT_EVERY`, default 8).
+    adapt_every: usize,
 }
 
 impl Pool {
     /// The pool for layers `need` with what the weight budget has left, or None when nothing fits or the backend
     /// has no pool kernels. `state` is what the forward still allocates after the pool up to the context (see
     /// `device::state_bytes`): the free floor is the larger of it and `--vram-margin`.
-    pub fn new(m: &Inkling2Model, d: &mut dev::Dev, need: &[usize], runs: Vec<(usize, usize)>, state: usize) -> Option<Pool> {
+    pub fn new(m: &Inkling2Model, d: &mut dev::Dev, need: &[usize], runs: Vec<(usize, usize)>, state: usize, small: bool) -> Option<Pool> {
         let (c, ne) = (&m.cfg, m.cfg.n_expert);
         if !d.parts[0].be.ink_pool() { return None; }
-        let (b_res, f_res) = (64 << 20, 384 << 20);
+        let (b_res, f_res) = if small { (16 << 20, 128 << 20) } else { (64 << 20, 384 << 20) };
+        let stage_n = stage_for(small);
         let bytes = |x: &[f32]| -> Vec<u8> { x.iter().flat_map(|v| v.to_le_bytes()).collect() };
         // Layout of a slot per layer, and the layers of each layout.
         let mut kinds: Vec<((GgmlType, usize, usize, GgmlType, usize, usize), usize, Vec<usize>)> = vec![];
@@ -146,43 +170,125 @@ impl Pool {
             }
             eprintln!("inkling2: pinned {gb:.2} GB of experts in {:.1} s", t0.elapsed().as_secs_f64());
         }
-        // Slots in proportion to each layout's experts, from what the budget and the card have left. The free floor is
-        // `pool_floor`: the 512 MB default (or a larger `--vram-margin`), at least what this call allocated, and what
-        // the K/V rows to the context and the decode and prefill buffers still need (`state`): those are allocated
-        // after the pool, out of this room.
-        let total: usize = kinds.iter().map(|k| k.1 * ne * k.2.len()).sum();
-        let floor = pool_floor(f_res, crate::deepseek::mat::dev_margin(), state);
-        let free = d.parts[0].be.mem_info().map_or(0, |m| m.0).saturating_sub(floor);
-        let room = d.budget_left().saturating_sub(b_res).min(free);
-        let frac = (room as f64 / total.max(1) as f64).min(1.0);
-        let mut slots = vec![];
-        for k in &kinds {
-            // A layout takes its share; when that does not fit (the floor was raised by a later allocation), the rest
-            // of the room, down to its staging slots alone: the Q8 layers' experts still get a pool, if a small one.
-            let want = ((frac * (ne * k.2.len()) as f64) as usize).saturating_sub(STAGE).min(ne * k.2.len());
-            let avail = d.parts[0].be.mem_info().map_or(0, |m| m.0).saturating_sub(floor).min(d.budget_left().saturating_sub(b_res));
-            let (n, buf) = match d.alloc_room((want + STAGE) * k.1, b_res, floor) {
-                Some(b) => (want, Some(b)),
-                None => {
-                    let fit = (avail / k.1).saturating_sub(STAGE).min(want);
-                    (fit, d.alloc_room((fit + STAGE) * k.1, b_res, floor))
-                }
-            };
-            let n = if buf.is_some() { n } else { 0 };
-            slots.push(Slots { buf, bytes: k.1, owner: vec![None; n] });
-        }
-        if std::env::var_os("STRATA_DS_PROF").is_some() {
-            let desc: Vec<String> = kinds.iter().zip(&slots).map(|(k, s)| format!("{:?} layers {:?}: {} of {} experts ({:.2} GB)",
-                k.0.0, k.2, s.owner.len(), ne * k.2.len(), (s.owner.len() * k.1) as f64 / 1e9)).collect();
-            eprintln!("inkling2: expert pool {}", desc.join("; "));
-        }
-        if slots.iter().all(|s| s.buf.is_none()) { return None; }
-        let worker = InkWorker::new(&*d.parts[0].be, c, runs.clone(), host).inspect_err(|e| eprintln!("inkling2: no CPU expert worker ({e:#})")).ok()?;
+        // Load saved usage profile upfront so `joint` ROI allocation can rank experts across mixed layouts
+        // (CPU bytes saved per VRAM byte == `long[ip * ne + e]`, independent of slot size).
         let profile = crate::expert_cache::cache_dir().join(format!("inkling2-profile-{}x{}-{}-{:?}.f32", c.n_layer, ne, c.n_embd, m.layers[0].gate_up.ty));
         let long: Vec<f32> = std::fs::read(&profile).ok().filter(|b| b.len() == 4 * c.n_layer * ne)
             .map(|b| b.chunks_exact(4).map(|x| f32::from_le_bytes(x.try_into().unwrap())).collect()).unwrap_or_default();
         let learn = long.is_empty();
-        let mut pool = Pool { slots, layers, counts: vec![0.0; c.n_layer * ne], long, profile, ne, worker, runs, stats: [0; 3], tokens: 0, learn };
+
+        // Slot allocation across expert layouts:
+        // - `joint` (default on tight VRAM when a profile exists): greedy knapsack across all layouts by
+        //   `long[ip * ne + e]` (= CPU bytes saved / VRAM byte), with 0 staging slots on secondary layouts
+        //   such as Q8_0 coda layers on <6 GiB cards.
+        // - `nvfp4-first` / `priority`: concentrates all slots on highest `avg_visits / slot_bytes` layout.
+        // - `proportional`: upstream proportional split across layouts.
+        let total: usize = kinds.iter().map(|k| k.1 * ne * k.2.len()).sum();
+        let floor = pool_floor_for(f_res, crate::deepseek::mat::dev_margin(), state, small);
+        let free = d.parts[0].be.mem_info().map_or(0, |m| m.0).saturating_sub(floor);
+        let room = d.budget_left().saturating_sub(b_res).min(free);
+        let policy = std::env::var("STRATA_INK_POOL_POLICY").ok();
+        let mode = match policy.as_deref() {
+            Some("proportional") => 0,
+            Some("priority" | "nvfp4-first") => 1,
+            Some("joint") => if !long.is_empty() { 2 } else { 1 },
+            _ if kinds.len() > 1 && room < total / 2 => if !long.is_empty() { 2 } else { 1 },
+            _ => 0,
+        };
+        let mut slots: Vec<Slots> = kinds.iter().map(|k| Slots { buf: None, bytes: k.1, owner: vec![], stage: 0 }).collect();
+        if mode == 2 {
+            let roi = |g: usize| -> f64 {
+                let k = &kinds[g];
+                let visits: usize = k.2.iter().map(|&ip| runs.iter().filter(|r| r.1 == ip).count()).sum();
+                (visits as f64 / k.2.len().max(1) as f64) / (k.1.max(1) as f64)
+            };
+            let primary = (0..kinds.len()).max_by(|&a, &b| roi(a).total_cmp(&roi(b))).unwrap_or(0);
+            let mut all_cands: Vec<(f32, usize)> = Vec::with_capacity(ne * need.len());
+            for (g, k) in kinds.iter().enumerate() {
+                for &ip in &k.2 {
+                    for e in 0..ne {
+                        all_cands.push((long[ip * ne + e], g));
+                    }
+                }
+            }
+            all_cands.sort_by(|a, b| b.0.total_cmp(&a.0));
+            let mut want = vec![0usize; kinds.len()];
+            let mut st_per = vec![0usize; kinds.len()];
+            let mut used = 0usize;
+            for &(_, g) in &all_cands {
+                let sb = kinds[g].1;
+                let st = if small && g != primary { 0 } else { stage_n };
+                let cost = if want[g] == 0 { (1 + st) * sb } else { sb };
+                if used + cost <= room {
+                    if want[g] == 0 { st_per[g] = st; }
+                    used += cost;
+                    want[g] += 1;
+                }
+            }
+            let mut order: Vec<usize> = (0..kinds.len()).collect();
+            order.sort_by(|&a, &b| roi(b).total_cmp(&roi(a)));
+            for g in order {
+                if want[g] == 0 { continue; }
+                let sb = kinds[g].1;
+                let st = st_per[g];
+                let avail = d.parts[0].be.mem_info().map_or(0, |m| m.0).saturating_sub(floor)
+                    .min(d.budget_left().saturating_sub(b_res));
+                let fit = want[g].min((avail / sb).saturating_sub(st));
+                if fit == 0 { continue; }
+                if let Some(buf) = d.alloc_room((fit + st) * sb, b_res, floor) {
+                    slots[g] = Slots { buf: Some(buf), bytes: sb, owner: vec![None; fit], stage: st };
+                }
+            }
+        } else if mode == 1 {
+            let mut order: Vec<usize> = (0..kinds.len()).collect();
+            let roi = |g: usize| -> f64 {
+                let k = &kinds[g];
+                let visits: usize = k.2.iter().map(|&ip| runs.iter().filter(|r| r.1 == ip).count()).sum();
+                let avg_visits = visits as f64 / k.2.len().max(1) as f64;
+                avg_visits / (k.1.max(1) as f64)
+            };
+            order.sort_by(|&a, &b| roi(b).total_cmp(&roi(a)));
+            for g in order {
+                let k = &kinds[g];
+                let avail = d.parts[0].be.mem_info().map_or(0, |m| m.0).saturating_sub(floor)
+                    .min(d.budget_left().saturating_sub(b_res));
+                let max_exps = ne * k.2.len();
+                let fit = (avail / k.1).saturating_sub(stage_n).min(max_exps);
+                if fit == 0 { continue; }
+                if let Some(buf) = d.alloc_room((fit + stage_n) * k.1, b_res, floor) {
+                    slots[g] = Slots { buf: Some(buf), bytes: k.1, owner: vec![None; fit], stage: stage_n };
+                }
+            }
+        } else {
+            let frac = (room as f64 / total.max(1) as f64).min(1.0);
+            for (g, k) in kinds.iter().enumerate() {
+                let want = ((frac * (ne * k.2.len()) as f64) as usize).saturating_sub(stage_n).min(ne * k.2.len());
+                let avail = d.parts[0].be.mem_info().map_or(0, |m| m.0).saturating_sub(floor)
+                    .min(d.budget_left().saturating_sub(b_res));
+                let (n, buf) = match d.alloc_room((want + stage_n) * k.1, b_res, floor) {
+                    Some(b) => (want, Some(b)),
+                    None => {
+                        let fit = (avail / k.1).saturating_sub(stage_n).min(want);
+                        (fit, d.alloc_room((fit + stage_n) * k.1, b_res, floor))
+                    }
+                };
+                let (n, st) = if buf.is_some() { (n, stage_n) } else { (0, 0) };
+                slots[g] = Slots { buf, bytes: k.1, owner: vec![None; n], stage: st };
+            }
+        }
+        if std::env::var_os("STRATA_DS_PROF").is_some() {
+            let desc: Vec<String> = kinds.iter().zip(&slots).map(|(k, s)| format!("{:?} layers {:?}: {} of {} experts ({:.2} GB, stage {})",
+                k.0.0, k.2, s.owner.len(), ne * k.2.len(), (s.owner.len() * k.1) as f64 / 1e9, s.stage)).collect();
+            eprintln!("inkling2: expert pool {}", desc.join("; "));
+        }
+        if slots.iter().all(|s| s.buf.is_none()) { return None; }
+        let worker = InkWorker::new(&*d.parts[0].be, c, runs.clone(), host).inspect_err(|e| eprintln!("inkling2: no CPU expert worker ({e:#})")).ok()?;
+        let adapt_online = std::env::var("STRATA_INK_ADAPT").is_ok_and(|v| v != "0");
+        let adapt_every = std::env::var("STRATA_INK_ADAPT_EVERY").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(8).max(1);
+        let mut pool = Pool {
+            slots, layers, counts: vec![0.0; c.n_layer * ne], long, profile, ne, worker, runs,
+            stats: [0; 3], total_stats: [0; 3], tokens: 0, learn, adapt_online, adapt_every,
+        };
         pool.fill(d).inspect_err(|e| eprintln!("inkling2: expert pool fill: {e:#}")).ok()?;
         Some(pool)
     }
@@ -246,9 +352,10 @@ impl Pool {
         Ok(at)
     }
 
-    /// Slot of expert `e` of layer `ip` (-1: not in the pool), and the first of the pool's `STAGE` staging slots.
+    /// Slot of expert `e` of layer `ip` (-1: not in the pool), and the first of the pool's staging slots.
     pub fn slot(&self, ip: usize, e: usize) -> i32 { self.layers[ip].as_ref().unwrap().table[e] }
     pub fn stage(&self, pl: &PoolLayer) -> usize { self.slots[pl.pool].owner.len() }
+    pub fn stage_count(&self, pl: &PoolLayer) -> usize { self.slots[pl.pool].stage }
     /// Whether layer `ip`'s pool got VRAM (its staging slots exist, so a prompt chunk can run there).
     pub fn has_room(&self, ip: usize) -> bool { self.layers[ip].as_ref().is_some_and(|pl| self.slots[pl.pool].buf.is_some()) }
 
@@ -257,14 +364,18 @@ impl Pool {
 
     /// After a token, with the queue idle: count its routing, copy the most used missed experts into free slots, and
     /// give a full pool's least used slot to a missed expert used more often (by more than one). Only while learning
-    /// (no saved profile): a pool placed from the profile only counts, because a slot that changes during a run
-    /// changes which experts the CPU computes, and with it the output of the next run on the same text.
+    /// (no saved profile) or when `STRATA_INK_ADAPT=1`: a pool placed from the profile keeps deterministic placement
+    /// by default, and swaps are paced by `adapt_every` to avoid per-token PCIe stalls.
     pub fn adapt(&mut self, d: &mut dev::Dev) -> Result<()> {
         let ne = self.ne;
         self.tokens += 1;
-        if !self.learn {
+        if !self.learn && !self.adapt_online {
             for &(il, _) in &self.runs {
-                for (_, s) in self.worker.routing(il) { self.stats[if s < 0 { 1 } else { 0 }] += 1; }
+                for (_, s) in self.worker.routing(il) {
+                    let idx = if s < 0 { 1 } else { 0 };
+                    self.stats[idx] += 1;
+                    self.total_stats[idx] += 1;
+                }
             }
             return Ok(());
         }
@@ -276,8 +387,18 @@ impl Pool {
                 if e >= ne { continue; }
                 self.counts[ip * ne + e] += 1.0;
                 self.long[ip * ne + e] += 1.0;
-                if s < 0 { missed.push((ip, e)); self.stats[1] += 1; } else { self.stats[0] += 1; }
+                if s < 0 {
+                    missed.push((ip, e));
+                    self.stats[1] += 1;
+                    self.total_stats[1] += 1;
+                } else {
+                    self.stats[0] += 1;
+                    self.total_stats[0] += 1;
+                }
             }
+        }
+        if self.tokens > 32 && self.tokens % self.adapt_every != 0 {
+            return Ok(());
         }
         missed.sort_by(|a, b| self.counts[b.0 * ne + b.1].total_cmp(&self.counts[a.0 * ne + a.1]));
         missed.dedup();
@@ -291,7 +412,7 @@ impl Pool {
                 None if swaps < SWAPS => {
                     let Some((s, (vip, ve))) = self.slots[g].owner.iter().enumerate().filter_map(|(s, o)| o.map(|o| (s, o)))
                         .min_by(|a, b| self.counts[a.1.0 * ne + a.1.1].total_cmp(&self.counts[b.1.0 * ne + b.1.1])) else { continue };
-                    if self.counts[ip * ne + e] <= self.counts[vip * ne + ve] + 1.0 { continue; }
+                    if self.counts[ip * ne + e] <= self.counts[vip * ne + ve] * 1.15 + 1.0 { continue; }
                     let vl = self.layers[vip].as_mut().unwrap();
                     vl.table[ve] = -1;
                     d.unpin(vl.host.gate_up.expert_host(ve, ne).data);
@@ -305,6 +426,7 @@ impl Pool {
             self.place(d, g, slot, ip, e)?;
             changed.push(ip);
             self.stats[2] += 1;
+            self.total_stats[2] += 1;
         }
         changed.sort_unstable();
         changed.dedup();
