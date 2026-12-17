@@ -2,6 +2,8 @@
 //! Ported from llama.cpp `ggml-quants.c` `dequantize_row_*` (MIT License, ggml authors).
 
 pub mod tables;
+mod requant;
+pub use requant::{quantize_row_iq4_nl, quantize_row_q4_0, quantize_row_q5_0, quantize_row_q8_0, quantize_tensor_to};
 pub mod tq_lut;
 
 use half::{bf16, f16};

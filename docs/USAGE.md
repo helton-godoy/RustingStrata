@@ -182,6 +182,9 @@ settings: ctx 32768, kv q8, chunk 2048 (calibration), mtp 1 (preset), short 32 (
 | `--ram-margin MB`, `--max-ram MB` | 512, 0 | Host RAM left free, or an absolute cap. See [LORA.md](LORA.md). |
 | `--cache-ram MB` | 4096 | Host memory for parked conversations. See [Prompt caching](#prompt-caching). |
 | `--arena` | off | Reads the model into RAM at load instead of mapping it, if it fits with 6 GB to spare. |
+| `--dense-requant FORMAT[+head]` | off | Re-encode eligible GPU weights as `q4_0`, `q5_0`, `q8_0` or `iq4_nl` during loading. |
+| `--head-host` | automatic on small CUDA MoE devices under VRAM pressure | Read the output projection from pinned host memory. |
+| `--strp-profile PATH` | off | Seed the GPU expert cache from a read-only STRP v1 ranking matching the model dimensions. |
 | `--tail-skip R` | 0 (off) | Skips low-ranked experts outside VRAM. Faster decode, other answers. |
 
 - `--ctx`: for Inkling 2, Hy4, GLM, DeepSeek, Kolibri and Gemma 4 it limits prompt plus reply. Their default is the
@@ -194,6 +197,15 @@ settings: ctx 32768, kv q8, chunk 2048 (calibration), mtp 1 (preset), short 32 (
   K/V room, so a given margin loads fewer experts than the same run without the flag. `--vram-margin 256` keeps more
   experts in VRAM on a GPU that drives no display (+1-2% prefill). 128 runs out of memory. The floor is untested on CUDA.
 - `--arena` drops the file from the page cache. Before a later run that maps the model, `cat` the file to `/dev/null`.
+- `--dense-requant` (`STRATA_DENSE_REQUANT`): applies to the main engine on GPU. Smaller dense weights leave room for
+  experts and scratch buffers. Requantization can change logits and takes extra time on load. `+head` includes a
+  separate output projection. The source GGUF is read-only.
+- `--head-host` (`STRATA_HEAD_HOST=1`): frees VRAM and adds PCIe traffic during generation. Set `STRATA_HEAD_HOST=0`
+  to keep the head in VRAM, including when automatic placement would use host memory.
+- `--strp-profile` (`STRATA_STRP_PROFILE`): preserves global ranking at load and allows in-session adaptation.
+  The supplied file is never written. Incompatible with `--fixed-experts`.
+- CUDA devices with up to 6 GiB use a smaller context stack, printf FIFO and device heap by default.
+  `STRATA_CUDA_TRIM_STACK=0` disables the adjustment. `STRATA_CUDA_STACK_BYTES` overrides the stack request.
 - `--tail-skip R`: a token ranks its picked experts from 0 by routed weight. An expert outside VRAM at rank R or lower
   is not computed. With Qwen3.6's 8 picks a token, `--tail-skip 6` drops at most the last two.
 - On a GTX 1660 SUPER with 1.7 GB of Qwen3.6-35B-A3B's experts in VRAM, `--tail-skip 6` decodes 6% faster and changes

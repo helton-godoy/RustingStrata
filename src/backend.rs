@@ -340,6 +340,9 @@ pub trait Backend: Send {
         Ok(gt.with_scale(t.scale))
     }
 
+    /// Upload a weight to mapped host memory when this backend supports device reads from it.
+    fn upload_host(&self, _t: &Tensor) -> anyhow::Result<Option<GpuTensor>> { Ok(None) }
+
     fn upload_raw(&self, t: &Tensor) -> anyhow::Result<GpuTensor> {
         let b = self.alloc(t.data.len())?;
         self.htod(t.data, &b, 0)?;

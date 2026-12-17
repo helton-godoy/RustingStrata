@@ -892,7 +892,61 @@ pub fn device_uuids() -> Vec<Option<[u8; 16]>> {
     }).collect()
 }
 
+fn trim_context_limits(ctx: &CudaContext) {
+    let enabled = std::env::var_os("STRATA_CUDA_TRIM_STACK")
+        .map_or_else(|| ctx.total_mem().is_ok_and(|n| n <= 6 << 30), |v| v != "0");
+    let stack = std::env::var("STRATA_CUDA_STACK_BYTES").ok().and_then(|v| v.parse().ok()).unwrap_or(512);
+    if !enabled || stack == 0 { return; }
+    use sys::CUlimit::*;
+    let limits = [
+        ("stack", CU_LIMIT_STACK_SIZE, stack),
+        ("printf", CU_LIMIT_PRINTF_FIFO_SIZE, 64 << 10),
+        ("heap", CU_LIMIT_MALLOC_HEAP_SIZE, 1 << 20),
+    ];
+    for (name, limit, bytes) in limits {
+        match ctx.set_limit(limit, bytes).and_then(|_| ctx.get_limit(limit)) {
+            Ok(actual) => crate::detail!("CUDA context {name} limit: {actual} bytes"),
+            Err(e) => crate::detail!("CUDA context {name} limit unchanged: {e}"),
+        }
+    }
+}
+
+struct MappedHost {
+    _mapping: memmap2::MmapMut,
+    host: usize,
+    ctx: std::sync::Arc<CudaContext>,
+}
+
+impl Drop for MappedHost {
+    fn drop(&mut self) {
+        if self.ctx.bind_to_thread().is_ok() {
+            unsafe { let _ = sys::cuMemHostUnregister(self.host as *mut _); }
+        }
+    }
+}
+
 impl Gpu {
+    fn mapped_host(&self, bytes: usize, fill: impl FnOnce(&mut [u8])) -> anyhow::Result<Buf> {
+        const HP: usize = 2 << 20;
+        let len = bytes.max(1).next_multiple_of(HP);
+        let mut mapping = memmap2::MmapMut::map_anon(len + HP)?;
+        #[cfg(target_os = "linux")]
+        let _ = mapping.advise(memmap2::Advice::HugePage);
+        let base = mapping.as_mut_ptr() as usize;
+        let host = base.next_multiple_of(HP);
+        let offset = host - base;
+        fill(&mut mapping[offset..offset + bytes]);
+        self.ctx.bind_to_thread()?;
+        unsafe {
+            sys::cuMemHostRegister_v2(host as *mut _, len, sys::CU_MEMHOSTREGISTER_DEVICEMAP | sys::CU_MEMHOSTREGISTER_PORTABLE)
+        }.result().context("cuMemHostRegister")?;
+        let owner = MappedHost { _mapping: mapping, host, ctx: self.ctx.clone() };
+        let mut device = 0;
+        unsafe { sys::cuMemHostGetDevicePointer_v2(&mut device, host as *mut _, 0) }.result().context("cuMemHostGetDevicePointer")?;
+        anyhow::ensure!(device == host as u64, "mapped host memory has a device address other than its host one (no UVA)");
+        Ok(Buf::new(device, bytes, owner))
+    }
+
     pub fn new(device: usize) -> anyhow::Result<Gpu> {
         let (kv_k_mode, kv_v_mode) = (kv_k_mode(), kv_v_mode());
         anyhow::ensure!(!((kv_k_mode > 0 || kv_v_mode > 0) && llama_numerics()), "--llama-numerics requires --kv f16 for both keys and values");
@@ -900,6 +954,7 @@ impl Gpu {
             return Err(anyhow::anyhow!(if cfg!(windows) { "no NVIDIA driver (nvcuda.dll)" } else { "no NVIDIA driver (libcuda.so)" })).context("CUDA init");
         }
         let ctx = CudaContext::new(device).context("CUDA init")?;
+        trim_context_limits(&ctx);
         unsafe { ctx.disable_event_tracking() };
         let (maj, min) = ctx.compute_capability()?;
         // "CUDA init" so that `backend::open` falls back to Vulkan (naming this error) and the tests skip the backend.
@@ -1956,29 +2011,26 @@ impl Backend for Gpu {
         Ok(())
     }
 
+    fn upload_host(&self, t: &crate::weights::Tensor) -> anyhow::Result<Option<crate::backend::GpuTensor>> {
+        let ty = crate::backend::upload_type(t.ty);
+        let buf = self.mapped_host(t.rows * ty.row_bytes(t.cols as u64), |out| {
+            if ty == t.ty {
+                out.copy_from_slice(t.data);
+            } else {
+                let mut values = vec![0f32; t.cols];
+                for (src, dst) in t.data.chunks_exact(t.row_bytes()).zip(out.chunks_exact_mut(4 * t.cols)) {
+                    crate::quant::dequant_row(t.ty, src, &mut values);
+                    for (v, b) in values.iter().zip(dst.chunks_exact_mut(4)) {
+                        b.copy_from_slice(&v.to_le_bytes());
+                    }
+                }
+            }
+        })?;
+        Ok(Some(crate::backend::GpuTensor::new(ty, t.rows, t.cols, buf).with_scale(t.scale)))
+    }
+
     fn alloc_host(&self, bytes: usize) -> anyhow::Result<Buf> {
-        // Anonymous memory on 2 MB huge pages (the CPU attention walks it all each token: 4 KB pages cost ~30% in
-        // TLB misses), then pinned and mapped into the device with cuMemHostRegister.
-        struct Reg(#[allow(dead_code)] memmap2::MmapMut, usize);
-        impl Drop for Reg { fn drop(&mut self) { unsafe { let _ = sys::cuMemHostUnregister(self.1 as *mut _); } } }
-        const HP: usize = 2 << 20;
-        let len = bytes.max(1).next_multiple_of(HP);
-        let mut m = memmap2::MmapMut::map_anon(len + HP)?;
-        #[cfg(target_os = "linux")]
-        let _ = m.advise(memmap2::Advice::HugePage);
-        let base = m.as_mut_ptr() as usize;
-        let h = base.next_multiple_of(HP);
-        unsafe { std::ptr::write_bytes(h as *mut u8, 0, len) };
-        self.ctx.bind_to_thread()?;
-        let r = unsafe { sys::cuMemHostRegister_v2(h as *mut _, len, sys::CU_MEMHOSTREGISTER_DEVICEMAP | sys::CU_MEMHOSTREGISTER_PORTABLE) };
-        anyhow::ensure!(r == sys::CUresult::CUDA_SUCCESS, "cuMemHostRegister: {r:?}");
-        // From here a failure drops `reg`, which unregisters the range before the mapping goes.
-        let reg = Reg(m, h);
-        let mut dev = 0;
-        let r = unsafe { sys::cuMemHostGetDevicePointer_v2(&mut dev, h as *mut _, 0) };
-        anyhow::ensure!(r == sys::CUresult::CUDA_SUCCESS, "cuMemHostGetDevicePointer: {r:?}");
-        anyhow::ensure!(dev == h as u64, "mapped host memory has a device address other than its host one (no UVA)");
-        let b = Buf::new(dev, bytes, reg);
+        let b = self.mapped_host(bytes, |data| data.fill(0))?;
         // The staging of `attn_host`, made here at load time: allocating inside a graph capture breaks it.
         let mut st = HA_STAGE.lock().unwrap();
         if st.is_none() {

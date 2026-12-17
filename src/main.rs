@@ -101,6 +101,16 @@ struct Engine {
     /// gives one per device in `--device` order, and `0:512,1:256` gives one per GPU index.
     #[arg(long, value_delimiter = ',')]
     vram_margin: Vec<String>,
+    /// Requantize eligible dense GPU weights at load time. Changes model numerics.
+    /// Formats: q4_0, q5_0, q8_0, iq4_nl. Add +head to include output.weight.
+    #[arg(long, value_name = "SPEC")]
+    dense_requant: Option<rusting_strata::gpu_model::DenseRequant>,
+    /// Keep the output projection in mapped host RAM on CUDA. Frees VRAM but reads the head over PCIe.
+    #[arg(long)]
+    head_host: bool,
+    /// Initialize GPU expert placement from a read-only STRP v1 ranking.
+    #[arg(long, value_name = "PATH", conflicts_with = "fixed_experts")]
+    strp_profile: Option<PathBuf>,
     /// Speculative decoding with the model's MTP draft head, N drafts per step (GPU; sampling keeps its distribution, greedy output can differ at a near tie)
     /// [default: calibrated, else 0].
     #[arg(long, value_name = "N", default_missing_value = "1", num_args = 0..=1)]
@@ -1011,7 +1021,25 @@ impl Engine {
         if self.fixed_experts { unsafe { std::env::set_var("STRATA_FIXED_EXPERTS", "1") } }  // read by ExpertCache::new
         // Before the first weight is uploaded: fail if a pipeline these weight types need does not fit the device's
         // shared memory (Vulkan; a no-op elsewhere). No pipeline or model buffer exists yet.
-        let mut types = rusting_strata::gpu_model::gpu_weight_types(&m.w.g);
+        let dense_requant = match self.dense_requant {
+            Some(req) => Some(req),
+            None => std::env::var("STRATA_DENSE_REQUANT").ok().filter(|s| !s.is_empty())
+                .map(|s| s.parse()).transpose().context("STRATA_DENSE_REQUANT")?,
+        };
+        let head_host = if self.head_host { Some(true) } else {
+            std::env::var_os("STRATA_HEAD_HOST").map(|s| s != "0")
+        };
+        let strp_path = self.strp_profile.clone().or_else(|| std::env::var_os("STRATA_STRP_PROFILE").filter(|p| !p.is_empty()).map(PathBuf::from));
+        anyhow::ensure!(strp_path.is_none() || std::env::var_os("STRATA_FIXED_EXPERTS").is_none(), "--strp-profile conflicts with fixed expert placement");
+        anyhow::ensure!(self.rpc.is_empty() || dense_requant.is_none() && strp_path.is_none(), "dense requant and STRP placement require local layers");
+        let strp = strp_path.as_deref().map(|path| {
+            anyhow::ensure!(m.cfg.is_moe(), "--strp-profile requires a model with routed experts");
+            let scores = rusting_strata::expert_cache::load_strp_profile(path, m.cfg.n_layer, m.cfg.n_expert)?;
+            say!("STRP expert profile: {}", path.display());
+            Ok::<_, anyhow::Error>(scores)
+        }).transpose()?;
+        let opts = rusting_strata::gpu_model::GpuLoadOptions { dense_requant, head_host, strp: strp.as_deref() };
+        let mut types = rusting_strata::gpu_model::gpu_weight_types_for(&m.w.g, Some(&m.cfg), dense_requant);
         if let Some(dm) = &m.draft_model {
             for t in rusting_strata::gpu_model::gpu_weight_types(&dm.w.g) {
                 if !types.contains(&t) {
@@ -1046,7 +1074,7 @@ impl Engine {
         let mut auto = auto_given.then(|| (auto_min_chunk(self.ctx), auto_max_chunk().max(auto_min_chunk(self.ctx))));
         let mut bk = Some(bk);
         let mut g = loop {
-            match GpuModel::load_split_from(m, bk.take().unwrap(), self.ctx, self.chunk(), &margins, split.as_deref(), k, ns, auto, start) {
+            match GpuModel::load_split_with(m, bk.take().unwrap(), self.ctx, self.chunk(), &margins, split.as_deref(), k, ns, auto, start, opts) {
                 // The prefill scratch grows with the chunk: when the default or calibrated chunk runs VRAM out or
                 // leaves it under the margin, halve it (down to 512) and load again on freshly opened devices.
                 Err(e) if auto_chunk && vram_short(&e) => {

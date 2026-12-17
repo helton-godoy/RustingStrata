@@ -50,6 +50,9 @@ use crate::backend::{att_gqa_min, ATT_SPLITS, Backend, Buf, GpuTensor};
 use crate::expert_cache::ExpertCache;
 use crate::model::Model;
 use crate::ops::Sampler;
+mod requant;
+pub use requant::{DenseRequant, GpuLoadOptions};
+use crate::weights::Tensor;
 use crate::quant::GgmlType;
 use anyhow::{bail, ensure, Context};
 use std::collections::HashMap;
@@ -131,14 +134,26 @@ fn f32_up(name: &str, ty: GgmlType) -> bool { ty == GgmlType::F16 && !name.conta
 /// `f32_up` tensors rewritten as `backend::upload_type` stores them, and tensors `load_part`'s gate rejects left out
 /// (the load itself then fails). Used by the Vulkan shared-memory preflight; no model is loaded.
 pub fn gpu_weight_types(g: &crate::gguf::Gguf) -> Vec<GgmlType> {
-    let mut v: Vec<GgmlType> = vec![];
+    gpu_weight_types_for(g, None, None)
+}
+
+pub fn gpu_weight_types_for(g: &crate::gguf::Gguf, c: Option<&crate::config::ModelConfig>, spec: Option<DenseRequant>) -> Vec<GgmlType> {
+    let mut v = vec![];
     for t in g.tensors.values() {
         if cpu_only(&t.name) { continue; }
-        let Ok(ty) = GgmlType::from_u32(t.ty) else { continue };  // load_part rejects the tensor
-        let ty = if f32_up(&t.name, ty) { crate::backend::upload_type(ty) } else { ty };
-        if ty.gpu("vulkan") && !v.contains(&ty) { v.push(ty); }  // F16 has no kernels: load_part rejects it
+        let Ok(ty) = GgmlType::from_u32(t.ty) else { continue; };
+        let ty = dense_upload_type(t, ty, c, spec);
+        if ty.gpu("vulkan") && !v.contains(&ty) { v.push(ty); }
     }
     v
+}
+
+fn dense_upload_type(t: &crate::gguf::TensorInfo, ty: GgmlType,
+    c: Option<&crate::config::ModelConfig>, spec: Option<DenseRequant>) -> GgmlType {
+    spec.zip(c).and_then(|(s, c)| {
+        let (&cols, rows) = t.dims.split_first()?;
+        s.target(&t.name, ty, cols as usize, rows.iter().product::<u64>() as usize, c)
+    }).unwrap_or_else(|| if f32_up(&t.name, ty) { crate::backend::upload_type(ty) } else { ty })
 }
 
 /// Scratch rows for `hc_read` and `ple`: the decode buffers (`GpuModel::hc_at`) or the prefill slab, where `gemm`
@@ -979,37 +994,35 @@ pub fn split_ends(share: &[f64], n: usize) -> Vec<usize> {
     ends
 }
 
-fn add_weight(total: &mut usize, t: anyhow::Result<crate::weights::Tensor<'_>>) {
-    if let Ok(t) = t { *total += t.data.len(); }
+fn upload_bytes(m: &Model<'_>, name: &str, t: &Tensor<'_>, req: Option<DenseRequant>) -> usize {
+    let ty = req.and_then(|r| r.target(name, t.ty, t.cols, t.rows, &m.cfg))
+        .unwrap_or_else(|| crate::backend::upload_type(t.ty));
+    t.rows * ty.row_bytes(t.cols as u64)
 }
 
-/// The weights `load_part` uploads for `range`, and the output head in the last part: every non-expert tensor of
-/// those layers' blocks, read off the file so that the list cannot drift from the load. A split part used to count
-/// the whole model's weights, so a card with room for two slots saw no room for a second one: two requests then ran
-/// one after the other instead of together. Routed experts (`_exps.`) live in the expert cache, not the weights; a
-/// looped model's virtual layers share their block's weights, which `lt` uploads once per part; and the draft head
-/// (`blk.{n_layer}`) is left out: `--parallel` turns MTP off (`resolve_flags`).
-fn part_weight_bytes(m: &Model<'_>, range: std::ops::Range<usize>, last: bool) -> usize {
+/// Dense weights of a model part after conversion, excluding a head that lives in host RAM.
+fn part_weight_bytes(m: &Model<'_>, range: std::ops::Range<usize>, last: bool, opts: GpuLoadOptions<'_>) -> usize {
     let c = &m.cfg;
     let mut layers: Vec<usize> = range.map(|il| c.phys_layer.get(il).copied().unwrap_or(il)).collect();
     layers.sort_unstable();
     layers.dedup();
-    let in_part = |name: &str| {
-        !name.contains("_exps.")
-            && name.strip_prefix("blk.").and_then(|r| r.split_once('.'))
-                .and_then(|(il, _)| il.parse::<usize>().ok())
-                .is_some_and(|il| layers.binary_search(&il).is_ok())
-    };
-    // `get` rather than the file's bytes: a repacked or LoRA-baked tensor is uploaded in its new size.
-    let mut total: usize = m.w.g.tensors.values().filter(|t| in_part(&t.name))
-        .filter_map(|t| m.w.get(&t.name).ok()).map(|t| t.data.len()).sum();
+    let size = |name: &str| m.w.get(name).ok().map_or(0, |t| upload_bytes(m, name, &t, opts.dense_requant));
+    let mut total = 0;
+    for t in m.w.g.tensors.values() {
+        if !t.name.contains("_exps.") && t.name.strip_prefix("blk.").and_then(|r| r.split_once('.'))
+            .and_then(|(il, _)| il.parse::<usize>().ok()).is_some_and(|il| layers.binary_search(&il).is_ok()) {
+            total += size(&t.name);
+        }
+    }
     if last {
         if c.hc_n > 0 {
-            for s in ["norm", "down", "up", "inject"] { add_weight(&mut total, m.w.get(&format!("output_hc_{s}.weight"))); }
+            for suffix in ["norm", "down", "up", "inject"] { total += size(&format!("output_hc_{suffix}.weight")); }
         } else {
-            add_weight(&mut total, m.w.get("output_norm.weight"));
+            total += size("output_norm.weight");
         }
-        add_weight(&mut total, m.w.get("output.weight").or_else(|_| m.w.get("token_embd.weight")));
+        if opts.head_host != Some(true) {
+            total += if m.w.get("output.weight").is_ok() { size("output.weight") } else { size("token_embd.weight") };
+        }
     }
     total
 }
@@ -1074,6 +1087,10 @@ impl<'a> GpuModel<'a> {
 
     /// `load_split_auto` of the layers `start..` only (the ones before run on `--rpc` workers).
     pub fn load_split_from(m: &'a Model<'a>, gpus: Vec<Box<dyn Backend>>, ctx: usize, chunk: usize, vram_margin: &[usize], split: Option<&[f64]>, k: usize, ns: usize, auto: Option<(usize, usize)>, start: usize) -> anyhow::Result<GpuModel<'a>> {
+        Self::load_split_with(m, gpus, ctx, chunk, vram_margin, split, k, ns, auto, start, GpuLoadOptions::default())
+    }
+
+    pub fn load_split_with(m: &'a Model<'a>, gpus: Vec<Box<dyn Backend>>, ctx: usize, chunk: usize, vram_margin: &[usize], split: Option<&[f64]>, k: usize, ns: usize, auto: Option<(usize, usize)>, start: usize, opts: GpuLoadOptions<'_>) -> anyhow::Result<GpuModel<'a>> {
         ensure!(vram_margin.len() == gpus.len(), "{} VRAM margin(s) for {} device(s)", vram_margin.len(), gpus.len());
         ensure!(split.is_none_or(|s| s.len() == gpus.len()), "{} layer share(s) for {} device(s)", split.map_or(0, |s| s.len()), gpus.len());
         let n = m.cfg.n_layer;
@@ -1081,7 +1098,7 @@ impl<'a> GpuModel<'a> {
             let g = gpus.into_iter().next().unwrap();
             let margin = vram_margin[0];
             let (kk, nn) = if ns > 1 { (0, ns) } else { (k, 1) };
-            return Self::load_part(m, g, ctx, chunk, margin, kk, start..n, nn, auto);
+            return Self::load_part_with(m, g, ctx, chunk, margin, kk, start..n, nn, auto, std::env::var_os("STRATA_SPEC_SNAP").is_some(), opts);
         }
         let rates = gpus.iter().map(|g| copy_rate(g.as_ref())).collect::<anyhow::Result<Vec<_>>>()?;
         let free = gpus.iter().map(|g| Ok(g.mem_info()?.0 as f64)).collect::<anyhow::Result<Vec<_>>>()?;
@@ -1100,7 +1117,7 @@ impl<'a> GpuModel<'a> {
             ensure!(!r.is_empty(), "device {i} gets no layers ({:.0}% of {n}, free VRAM {:.0} MB; see --split)", 100.0 * share[i] / total, free[i] / 1048576.0);
             ensure!(ple.iter().all(|il| r.contains(il)) || !ple.iter().any(|il| r.contains(il)), "the PLE layers would be split across devices");
             crate::say!("{} ({}): layers {}..{}, host-to-VRAM copy {:.0} MB/s", gpu.device(), gpu.name(), r.start, r.end, rates[i]);
-            parts.push(Self::load_part(m, gpu, ctx, chunk, vram_margin[i], k, r, ns, auto)?);
+            parts.push(Self::load_part_with(m, gpu, ctx, chunk, vram_margin[i], k, r, ns, auto, std::env::var_os("STRATA_SPEC_SNAP").is_some(), opts)?);
         }
         if auto.is_some() {
             // A part without its arena sized its prefill buffers for its fixed chunk, so it cannot grow with the
@@ -1134,6 +1151,10 @@ impl<'a> GpuModel<'a> {
     /// `load_part` with the verify snapshots of n-gram drafts on or off (`snap`) instead of `STRATA_SPEC_SNAP`.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn load_part_snap(m: &'a Model<'a>, gpu: Box<dyn Backend>, ctx: usize, chunk: usize, vram_margin: usize, k: usize, range: std::ops::Range<usize>, ns: usize, auto: Option<(usize, usize)>, snap: bool) -> anyhow::Result<GpuModel<'a>> {
+        Self::load_part_with(m, gpu, ctx, chunk, vram_margin, k, range, ns, auto, snap, GpuLoadOptions::default())
+    }
+
+    fn load_part_with(m: &'a Model<'a>, gpu: Box<dyn Backend>, ctx: usize, chunk: usize, vram_margin: usize, k: usize, range: std::ops::Range<usize>, ns: usize, auto: Option<(usize, usize)>, snap: bool, opts: GpuLoadOptions<'_>) -> anyhow::Result<GpuModel<'a>> {
         ensure!((1..=255).contains(&ns), "--parallel {ns}: 1 to 255 slots");
         if m.cfg.arch == "minicpm5_moe" {
             ensure!(gpu.name() == "cuda", "MiniCPM5 GPU execution currently requires CUDA");
@@ -1145,15 +1166,38 @@ impl<'a> GpuModel<'a> {
         // it would refuse the weights and scratch too, so it only sets the budget there, and the after-load check below skips.
         let floor_on = crate::backend::margin_floor() && gpu.mem_info().is_ok_and(|(_, total)| vram_margin < total);
         if floor_on { gpu.set_vram_margin(vram_margin); }
-        if let Some(t) = m.w.g.tensors.values().find(|t| !cpu_only(&t.name)
-            && GgmlType::from_u32(t.ty).is_ok_and(|ty| !ty.gpu(gpu.name()) && !f32_up(&t.name, ty))) {
-            anyhow::bail!("tensor {} has type {}, which the {} backend does not support yet", t.name, GgmlType::from_u32(t.ty)?.name(), gpu.name());
-        }
         let c = &m.cfg;
+        if let Some((t, ty)) = m.w.g.tensors.values().filter(|t| !cpu_only(&t.name)).find_map(|t| {
+            let ty = GgmlType::from_u32(t.ty).ok()?;
+            let ty = dense_upload_type(t, ty, Some(c), opts.dense_requant);
+            (!ty.gpu(gpu.name())).then_some((t, ty))
+        }) {
+            anyhow::bail!("tensor {} has type {}, which the {} backend does not support yet", t.name, ty.name(), gpu.name());
+        }
         // The dense weights come from 64 MiB chunks on HIP (2 MiB rounding; see `arena`). The chunks may drop after
         // the load: every view holds its chunk in the `Buf`'s keepalive.
         let arena = arena::WeightArena::new(&*gpu);
-        let up = |name: &str| -> anyhow::Result<GpuTensor> { arena.upload(&*gpu, &m.w.get(name)?) };
+        let requant_saved = std::cell::Cell::new(0);
+        let upload = |name: &str, t: Tensor<'_>, host: bool| -> anyhow::Result<GpuTensor> {
+            let ty = opts.dense_requant.and_then(|r| r.target(name, t.ty, t.cols, t.rows, c));
+            let converted = ty.map(|ty| crate::quant::quantize_tensor_to(&t, ty)).transpose()
+                .with_context(|| format!("requantize {name}"))?;
+            let weight = match (ty, &converted) {
+                (Some(ty), Some(data)) => Tensor { ty, data, ..t },
+                _ => t,
+            };
+            let result = if host {
+                gpu.upload_host(&weight)?.with_context(|| format!("{} does not support --head-host", gpu.name()))?
+            } else {
+                arena.upload(&*gpu, &weight)?
+            };
+            if converted.is_some() {
+                let old = t.rows * crate::backend::upload_type(t.ty).row_bytes(t.cols as u64);
+                requant_saved.set(requant_saved.get() + old - weight.data.len());
+            }
+            Ok(result)
+        };
+        let up = |name: &str| upload(name, m.w.get(name)?, false);
         let auto_min = auto.map_or(0, |(min, _)| min);
         let auto = auto.filter(|&(min, _)| chunk >= min && chunk > 0);
         let auto_given = auto.is_some();
@@ -1179,7 +1223,7 @@ impl<'a> GpuModel<'a> {
                     return Ok(cached.clone());
                 }
             }
-            let gt = arena.upload(&*gpu, &m.w.layer(il, s)?)?;
+            let gt = upload(s, m.w.layer(il, s)?, false)?;
             lt_cache.borrow_mut().insert((p, s.to_string()), gt.clone());
             Ok(gt)
         };
@@ -1227,7 +1271,7 @@ impl<'a> GpuModel<'a> {
         let ns = if ns > 1 {
             let lay = &c.layers[range.clone()];
             let per = |kv0: usize| lay.iter().map(|&k| if k == LayerKind::Delta { 4 * ((c.ssm_conv - 1) * channels + nv * c.ssm_dv() * dk) } else { 2 * (gpu.kv_words(kv0 * kv, c.head_dim) + gpu.kv_words_v(kv0 * kv, c.head_dim)) }).sum::<usize>();
-            let w = part_weight_bytes(m, range.clone(), last);
+            let w = part_weight_bytes(m, range.clone(), last, opts);
             let room = free0.saturating_sub(w + vram_margin + (1 << 29)) / if c.is_moe() { 2 } else { 1 };
             // Short of VRAM for every slot (a BF16 4B on 12 GB): start at KV_MIN positions, which holds a short chat.
             if grow && room / per(kv0).max(1) < ns { kv0 = KV_MIN; }
@@ -1330,7 +1374,32 @@ impl<'a> GpuModel<'a> {
         let ple_ring = if c.n_embd_ple > 0 {
             Some((0..ns).map(|_| Ok((gpu.zeros::<f32>(16 * hcn * c.n_embd)?, gpu.zeros::<f32>(16 * hcn * c.n_embd)?))).collect::<anyhow::Result<Vec<_>>>()?)
         } else { None };
-        let output = if last { Some(up("output.weight").or_else(|_| up("token_embd.weight"))?) } else { None };
+        let output = if last {
+            let (name, tensor) = match m.w.get("output.weight") {
+                Ok(t) => ("output.weight", t),
+                Err(e) if e.to_string().starts_with("missing tensor ") => ("token_embd.weight", m.w.get("token_embd.weight")?),
+                Err(e) => return Err(e),
+            };
+            let (free, total) = gpu.mem_info()?;
+            let small_cuda = gpu.name() == "cuda" && total <= 6 << 30;
+            let size = upload_bytes(m, name, &tensor, opts.dense_requant);
+            let auto_host = opts.head_host.is_none() && small_cuda && c.is_moe() && vram_margin < total
+                && free.saturating_sub(size + vram_margin) < 512 << 20;
+            let result = match upload(name, tensor, opts.head_host == Some(true) || auto_host) {
+                Ok(t) => {
+                    if opts.head_host == Some(true) || auto_host {
+                        crate::say!("output head: {} MiB in mapped host memory", t.bytes() >> 20);
+                    }
+                    t
+                }
+                Err(e) if auto_host => {
+                    crate::say!("mapped output head unavailable ({e:#}); trying VRAM");
+                    upload(name, tensor, false)?
+                }
+                Err(e) => return Err(e),
+            };
+            Some(result)
+        } else { None };
         let dflash = if k > 0 && last && ns == 1 {
             if let Some(dc) = c.dflash.clone() {
                 dflash_check(m, &dc, gpu.name())?;
@@ -1645,38 +1714,58 @@ impl<'a> GpuModel<'a> {
         let gpu_mrope = gpu.zeros::<i32>(8)?;
         let pf_min = chunk.min(ctx);
         let pf_slab_rest = prefill::Scratch::slab_bytes(m, pf_min);
-        let auto_cap = auto.map_or(ctx, |(_, cap)| if cap == 0 { ctx } else { cap.min(ctx) });
-        let qsa_rows = auto_cap.max(pf_min).next_multiple_of(64);
-        let qsa_reserve = if qsa_on {
-            4 * qsa_rows * (c.idx_top_k + QSA_POOL + 1) + 4 * qsa_rows * (ctx / QSA_POOL + 1).div_ceil(32)
-        } else { 0 };
-        let att_reserve = 2 * ctx * c.n_head_kv * c.head_dim * 2 + (768 << 20) + qsa_reserve + (384 << 20) + (384 << 20);
-        let pf_extras = prefill::Scratch::extra_bytes(m, auto_cap.min(ctx));
-        // Under an enforced margin the arena leaves room on top of it for the buffers made after it (a margin above
-        // `att_reserve` used to hide them there, and the check after the load then halved the chunk): the QSA scratch
-        // (`QsaBufs`: `sel` and `mask` are `qsa_reserve`, plus `score` and each slot's `ring` and `saved`), the int8
-        // activation scratch the first prompt grows at the largest chunk (`lazy_scratch`, two buffers) and the prefill
-        // buffers outside the slab (`pf_extras`, up to six). Each rounds up to a 2 MiB granule on HIP; on the other
-        // backends that over-reserves a few MB.
-        let post_arena = if floor_on {
-            let (qsa, qsa_bufs) = if qsa_on {
-                (qsa_reserve + 4 * QSA_ROWS.max(TMAX) * (ctx / QSA_POOL) + 2 * ns * 4 * c.n_layer * QSA_RING, 3 + 2 * ns)
-            } else { (0, 0) };
-            qsa + lazy_scratch(c, auto_cap) + ((qsa_bufs + 2 + 6) << 21)
-        } else { 0 };
-        let held = (vram_margin + post_arena).max(1536 << 20).max(att_reserve);
+        let (free_vram, total_vram) = gpu.mem_info()?;
+        let small_vram = total_vram <= 6 << 30;
+        let mut auto_cap = auto.map_or(ctx, |(_, cap)| if cap == 0 { ctx } else { cap.min(ctx) }).max(pf_min);
+        let kv_stage_sizes = if std::env::var_os("STRATA_HA_NO_STAGE").is_none() {
+            layers.iter().enumerate().filter(|(il, _)| crate::host_attn::on_host(range.start + il))
+                .filter_map(|(_, l)| match &l.mixer {
+                    Mixer::Attn { kc, vc, .. } => Some((kc.first()?.len(), vc.first()?.len())),
+                    _ => None,
+                }).max_by_key(|(k, v)| k + v)
+        } else { None };
+        let kv_stage_bytes = kv_stage_sizes.map_or(0, |(k, v)| k + v);
+        let reserves = |cap: usize| {
+            let qsa_rows = cap.next_multiple_of(64).max(TMAX);
+            let qsa_reserve = if qsa_on {
+                4 * qsa_rows * (c.idx_top_k + QSA_POOL + 1)
+                    + 4 * qsa_rows * (ctx / QSA_POOL + 1).div_ceil(32)
+            } else { 0 };
+            let pf_extras = prefill::Scratch::extra_bytes(m, &*gpu, cap);
+            let post_arena = if floor_on || small_vram {
+                let (qsa, qsa_bufs) = if qsa_on {
+                    (qsa_reserve + 4 * QSA_ROWS.max(TMAX) * (ctx / QSA_POOL) + 2 * ns * 4 * c.n_layer * QSA_RING, 3 + 2 * ns)
+                } else { (0, 0) };
+                qsa + lazy_scratch(c, cap) + ((qsa_bufs + 2 + 6) << 21)
+            } else { 0 };
+            let held = if small_vram {
+                let needed = vram_margin + post_arena + kv_stage_bytes + after_pools(&*gpu, m);
+                needed + (192 << 20).min((free_vram / 2).saturating_sub(needed))
+            } else {
+                (vram_margin + post_arena).max((1536 << 20) + kv_stage_bytes + qsa_reserve)
+            };
+            (held, pf_extras)
+        };
         let draft_reserve = m.draft_model.as_deref().map_or(0, |dm| {
             let d = &dm.cfg;
             let nattn = d.layers.iter().filter(|&&k| k == LayerKind::Attn).count();
             let dense: usize = dm.w.g.tensors.values().filter(|t| !t.name.contains("exps"))
                 .map(|t| dm.w.g.bytes(t).len()).sum();
-            dense + 2 * nattn * ctx * d.n_head_kv * d.head_dim * 2 + prefill::Scratch::bytes_for(dm, 4096.min(ctx))
+            dense + 2 * nattn * ctx * d.n_head_kv * d.head_dim * 2 + prefill::Scratch::bytes_for(dm, &*gpu, 4096.min(ctx))
         });
+        let mut held = 0;
         let arena_bytes = if auto.is_some() && c.is_moe() && m.loras.is_empty() {
-            (&*gpu).mem_info()?.0.saturating_sub(held).saturating_sub(pf_extras).saturating_sub(draft_reserve)
-        } else {
-            0
-        };
+            loop {
+                let (reserve, extras) = reserves(auto_cap);
+                held = reserve;
+                let room = free_vram.saturating_sub(reserve + extras + draft_reserve);
+                if !small_vram || auto_cap <= pf_min
+                    || room > pf_slab_rest + prefill::Scratch::slab_bytes(m, auto_cap).max(64 << 20) {
+                    break room;
+                }
+                auto_cap = (auto_cap / 2).max(pf_min);
+            }
+        } else { 0 };
         let pf_max = match auto {
             Some(_) if arena_bytes > pf_slab_rest + (64 << 20) => {
                 prefill::Scratch::fit_chunk(m, arena_bytes - pf_slab_rest, pf_min, auto_cap.max(pf_min))
@@ -1722,7 +1811,7 @@ impl<'a> GpuModel<'a> {
         }
         if arena_bytes > pf_slab_rest + (64 << 20) && !(want > 0 && evict == 0) {
             match gpu.zeros::<u8>(arena_bytes) {
-                Ok(a) => match ExpertCache::new_in(m, &*gpu, 0, vram_margin, range.start..range.end + (mtp && c.eagle3.is_none()) as usize, Some((&a, ((a.addr() + a.len() as u64 - pf_slab_rest as u64) & !15).saturating_sub(a.addr()) as usize))) {
+                Ok(a) => match ExpertCache::new_with_profile(m, &*gpu, 0, vram_margin, range.start..range.end + (mtp && c.eagle3.is_none()) as usize, Some((&a, ((a.addr() + a.len() as u64 - pf_slab_rest as u64) & !15).saturating_sub(a.addr()) as usize)), opts.strp) {
                     Ok(mut c) => {
                         c.uncap();
                         if evict > 0 && evict < want {
@@ -1826,11 +1915,10 @@ impl<'a> GpuModel<'a> {
         };
         // STRATA_KV_HOST: one layer's cache-sized VRAM buffer pair. Prefill copies a host layer's cache prefix into it
         // (a DMA copy, ~10x what the attention kernel reads from mapped memory) and runs the usual kernel on it.
-        let kv_stage = match layers.iter().enumerate().filter(|(il, _)| *il < c.n_layer && crate::host_attn::on_host(*il))
-            .filter_map(|(_, l)| match &l.mixer { Mixer::Attn { kc, .. } => kc.first().map(|b| b.len()), _ => None }).max() {
-            Some(b) if std::env::var_os("STRATA_HA_NO_STAGE").is_none() => match (gpu.alloc(b), gpu.alloc(b)) {
+        let kv_stage = match kv_stage_sizes {
+            Some((k, v)) => match (gpu.alloc(k), gpu.alloc(v)) {
                 (Ok(k), Ok(v)) => Some((k, v)),
-                _ => { crate::say!("host KV: no VRAM for the {} MB prefill staging, prefill reads the cache over PCIe", 2 * b >> 20); None }
+                _ => { crate::say!("host KV: no VRAM for the {} MB prefill staging, prefill reads the cache over PCIe", (k + v) >> 20); None }
             },
             _ => None,
         };
@@ -1876,7 +1964,7 @@ impl<'a> GpuModel<'a> {
                     free1.saturating_sub(vram_margin + lazy + slack).saturating_sub(after_pools(&*gpu, m))
                 }
             };
-            Some(ExpertCache::new(m, &*gpu, budget, vram_margin, range.start..range.end + (mtp && c.eagle3.is_none()) as usize)?)
+            Some(ExpertCache::new_with_profile(m, &*gpu, budget, vram_margin, range.start..range.end + (mtp && c.eagle3.is_none()) as usize, None, opts.strp)?)
         } else { None };
         // STRATA_MLOCK_EXPERTS has locked the experts' pages already; registering them with the device (`pin_host`)
         // lets a prompt's staging copies DMA from the mapped file instead of a host copy through the pinned ring, which
@@ -1962,6 +2050,9 @@ impl<'a> GpuModel<'a> {
         let pf_auto = pf.is_some().then_some(PfAuto { min: pf_min, max: pf_max }).filter(|_| auto.is_some() && pf_arena.is_some());
         let _ = &mut ext_draft;
         crate::weights::trim_working_set();
+        if let Some(r) = opts.dense_requant {
+            crate::say!("dense requant {}: {:.1} MiB smaller uploaded weights", r.ty.name(), requant_saved.get() as f64 / 1048576.0);
+        }
         Ok(GpuModel { m, gpu, layers, output_norm, output_hc, output, ple_ring, qsa, ple_prev: [-1, -1], saved_ple_prev: [-1, -1], ple_undo: ([-1, -1], vec![]), bufs, x, worker, logits, amax, ids, slots, step_buf, rope_buf, rope_offset: 0, hada, mrope: false, mrope_buf: gpu_mrope, pf_mrope: None, pf_mrope_buf: None, ctx, pos: 0, saved, saved_pos: 0, saved_ids: vec![], reply_base: vec![], reply_mark: 0, reply_kept: false, sys: None, parked: vec![], owner: 0, saved_owner: 0, sys_owner: 0, cache_ram: 0, cache, adapt_every, adapt_swaps, keep_decode_set, hits: 0, misses: 0, tokens: 0, mailbox_writes: Default::default(), mailbox_reads: Default::default(), pids, dense_pf, host_exp, hc_defer: Default::default(), hc_pend: Default::default(), hc_cnt, cpu_time: Duration::ZERO, resumed: Default::default(), lora_applied: Default::default(), lora_down, lora_tmp, lora_host, lora_host_deltas: lora_host || std::env::var_os("STRATA_LORA_HOST").is_some(), drafts: (0, 0), split_time: Default::default(), k, nsnap, short: 32, pf, pf_auto, pf_arena, prompt_cache_path: None, bt, mtp, dflash, ext_draft, ext_draft_pend: Vec::new(), drafts_off: None, mhc_ones, graph_tag: 0, ngram: None, first: range.start, next: None, rpc: Vec::new(), vram_margin,
                       cur: 0, seqs, kv_cap: if grow { vec![kv0; ns] } else { vec![] }, kv0,
                       kv_win: if grow { vec![0; ns] } else { vec![] }, kv_drop: if grow { vec![0; ns] } else { vec![] },
@@ -2719,7 +2810,7 @@ impl<'a> GpuModel<'a> {
             q.gpu.sync_freed()?;
             let slots0 = q.cache.as_ref().map_or(0, |c| c.slots());
             let before = q.cache.as_ref().map_or(0, |c| c.slot_bytes_total());
-            let mut budget = (before + q.gpu.mem_info()?.0).saturating_sub(q.vram_margin).saturating_sub(prefill::Scratch::bytes_for(q.m, chunk));
+            let mut budget = (before + q.gpu.mem_info()?.0).saturating_sub(q.vram_margin).saturating_sub(prefill::Scratch::bytes_for(q.m, &*q.gpu, chunk));
             let mut scratch = None;
             let mut err = None;
             for attempt in 0..2 {
@@ -2752,7 +2843,7 @@ impl<'a> GpuModel<'a> {
             q.pf = Some(s);
             q.gpu.graph_clear()?;
             crate::say!("prefill buffer: {chunk} tokens, {} MB; expert slots {slots0} -> {}; {} MB of VRAM free ({:.0} ms)",
-                prefill::Scratch::bytes_for(q.m, chunk) >> 20, q.cache.as_ref().map_or(0, |c| c.slots()),
+                prefill::Scratch::bytes_for(q.m, &*q.gpu, chunk) >> 20, q.cache.as_ref().map_or(0, |c| c.slots()),
                 q.gpu.mem_info()?.0 >> 20, t0.elapsed().as_secs_f64() * 1e3);
             part = q.next.as_deref_mut();
         }
@@ -5912,15 +6003,15 @@ mod tests {
         crate::testutil::make_qwen3(&path, 0);
         let g = Gguf::open(&path).unwrap();
         let m = Model::load(&g).unwrap();
-        let layers = super::part_weight_bytes(&m, 0..m.cfg.n_layer, false);
-        let head = super::part_weight_bytes(&m, 0..0, true);
-        let full = super::part_weight_bytes(&m, 0..m.cfg.n_layer, true);
+        let layers = super::part_weight_bytes(&m, 0..m.cfg.n_layer, false, super::GpuLoadOptions::default());
+        let head = super::part_weight_bytes(&m, 0..0, true, super::GpuLoadOptions::default());
+        let full = super::part_weight_bytes(&m, 0..m.cfg.n_layer, true, super::GpuLoadOptions::default());
         assert!(layers > 0 && head > 0);
         assert_eq!(full, layers + head);
-        assert_eq!(super::part_weight_bytes(&m, 0..0, false), 0);
+        assert_eq!(super::part_weight_bytes(&m, 0..0, false, super::GpuLoadOptions::default()), 0);
         // A range split in two adds up to the whole: no layer counted twice, none missed.
         let half = m.cfg.n_layer / 2;
-        assert_eq!(super::part_weight_bytes(&m, 0..half, false) + super::part_weight_bytes(&m, half..m.cfg.n_layer, true), full);
+        assert_eq!(super::part_weight_bytes(&m, 0..half, false, super::GpuLoadOptions::default()) + super::part_weight_bytes(&m, half..m.cfg.n_layer, true, super::GpuLoadOptions::default()), full);
         std::fs::remove_dir_all(&dir).ok();
     }
 

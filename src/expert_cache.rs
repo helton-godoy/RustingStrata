@@ -154,7 +154,9 @@ pub struct ExpertCache {
     prompt: Vec<f32>,
     /// Sum of one layer's `counts` in steady state (k experts per token, an adapt every 8 tokens).
     steady: f32,
-    /// None under `STRATA_FIXED_EXPERTS`: placement ignores and keeps the saved profile and never adapts.
+    /// Whether the cache learns from routing in this session.
+    adapt: bool,
+    /// An explicit STRP profile is read-only and does not persist learned routing.
     profile: Option<PathBuf>,
     /// Whether `record` ran since the load: a fully resident run records nothing and must not rewrite the profile.
     recorded: bool,
@@ -177,6 +179,31 @@ pub fn cache_dir() -> PathBuf {
 fn profile_path(m: &Model) -> PathBuf {
     let (c, n) = (&m.cfg, m.w.g.tensors.len());
     cache_dir().join(format!("profile-{}-{}x{}-{n}.f32", c.arch, c.n_layer, c.n_expert))
+}
+
+/// Read the STRP v1 placement order. The optional reverse index is unnecessary for placement.
+pub fn load_strp_profile(path: &std::path::Path, n_layer: usize, n_expert: usize) -> anyhow::Result<Vec<f32>> {
+    use anyhow::{Context, ensure};
+    let bytes = std::fs::read(path).with_context(|| format!("read STRP profile {}", path.display()))?;
+    ensure!(bytes.len() >= 24 && &bytes[..4] == b"STRP", "{}: missing STRP header", path.display());
+    let field = |at: usize| u32::from_le_bytes(bytes[at..at + 4].try_into().unwrap()) as usize;
+    ensure!(field(4) == 1, "{}: unsupported STRP version {}", path.display(), field(4));
+    ensure!((field(8), field(12)) == (n_layer, n_expert),
+        "{}: STRP dimensions {}x{}, expected {n_layer}x{n_expert}", path.display(), field(8), field(12));
+    let size = n_layer.checked_mul(n_expert).context("STRP expert count overflow")?;
+    let (slots, ranked) = (field(16), field(20));
+    ensure!(ranked <= slots && slots <= size && ranked <= (bytes.len() - 24) / 4,
+        "{}: invalid or truncated STRP ranking", path.display());
+    let mut scores = vec![0.0; size];
+    for (rank, pair) in bytes[24..24 + 4 * ranked].chunks_exact(4).enumerate() {
+        let layer = u16::from_le_bytes([pair[0], pair[1]]) as usize;
+        let expert = u16::from_le_bytes([pair[2], pair[3]]) as usize;
+        ensure!(layer < n_layer && expert < n_expert, "{}: invalid STRP pair ({layer}, {expert})", path.display());
+        let score = &mut scores[layer * n_expert + expert];
+        ensure!(*score == 0.0, "{}: duplicate STRP pair ({layer}, {expert})", path.display());
+        *score = 1.0 / (rank + 1) as f32;
+    }
+    Ok(scores)
 }
 
 /// `STRATA_MAP_EXPERTS=1`, for an integrated GPU (unified memory): register the expert tensors' pages of the mapped
@@ -268,6 +295,11 @@ impl ExpertCache {
 
     pub fn new_in(m: &Model, gpu: &dyn Backend, budget: usize, margin: usize, range: std::ops::Range<usize>, arena: Option<(&Buf, usize)>)
         -> anyhow::Result<ExpertCache> {
+        Self::new_with_profile(m, gpu, budget, margin, range, arena, None)
+    }
+
+    pub(crate) fn new_with_profile(m: &Model, gpu: &dyn Backend, budget: usize, margin: usize,
+        range: std::ops::Range<usize>, arena: Option<(&Buf, usize)>, strp: Option<&[f32]>) -> anyhow::Result<Self> {
         let n_layers = range.end;
         let c = &m.cfg;
         let n = c.n_expert;
@@ -295,20 +327,29 @@ impl ExpertCache {
         }
         let total: usize = pool_specs.iter().map(|(b, k)| b * k).sum();
         let frac = (budget as f64 / total.max(1) as f64).min(1.0);
-        let profile = std::env::var_os("STRATA_FIXED_EXPERTS").is_none().then(|| profile_path(m));
-        let counts = profile.as_ref().and_then(|p| std::fs::read(p).ok())
+        let adapt = std::env::var_os("STRATA_FIXED_EXPERTS").is_none();
+        let profile = (adapt && strp.is_none()).then(|| profile_path(m));
+        let mut long = profile.as_ref().and_then(|p| std::fs::read(p).ok())
             .filter(|b| b.len() >= 4 * c.n_layer * n)
             .map(|b| b.chunks_exact(4).map(|x| f32::from_le_bytes(x.try_into().unwrap())).collect::<Vec<_>>())
             .unwrap_or_default();
         if let Some(p) = profile.as_ref().filter(|_| frac < 1.0) {
-            crate::say!("expert profile: {}{}", p.display(), if counts.is_empty() { " (none yet: written when the run ends)" } else { "" });
+            crate::say!("expert profile: {}{}", p.display(), if long.is_empty() { " (none yet: written when the run ends)" } else { "" });
         }
-        let mut long = counts;
-        long.resize(n_layers * n, 0.0);
-        // `counts` start from the profile at the size routing gives them in steady state (k experts per token, an
-        // adapt every 8 tokens), so the first tokens of a run do not move the placement more than later ones.
         let steady = (c.n_expert_used * 8) as f32 / (1.0 - KEEP);
-        let counts: Vec<f32> = long.chunks(n.max(1)).flat_map(|l| { let s = l.iter().sum::<f32>(); l.iter().map(move |x| if s > 0.0 { x * steady / s } else { 0.0 }) }).collect();
+        long.resize(n_layers * n, 0.0);
+        let counts: Vec<f32> = match strp.filter(|_| adapt) {
+            Some(scores) => {
+                anyhow::ensure!(scores.len() == c.n_layer * n, "invalid STRP score count");
+                let sum: f32 = scores.iter().sum();
+                let factor = if sum > 0.0 { c.n_layer as f32 * steady / sum } else { 0.0 };
+                scores.iter().map(|v| v * factor).chain(std::iter::repeat(0.0)).take(long.len()).collect()
+            }
+            None => long.chunks(n.max(1)).flat_map(|l| {
+                let sum = l.iter().sum::<f32>();
+                l.iter().map(move |x| if sum > 0.0 { x * steady / sum } else { 0.0 })
+            }).collect(),
+        };
 
         let host = if map_wanted(m) { map_experts(m, gpu, &layers, crate::weights::fits_ram())? } else { None };
         let mapped = host.is_some();
@@ -345,7 +386,7 @@ impl ExpertCache {
             });
         }
         let prompt = vec![0.0; counts.len()];
-        let mut cache = ExpertCache { pools, specs: pool_specs, margin, full: (0, 0), layers: out, n_expert: n, evict: None, counts, long, prompt, steady, profile, recorded: false, swaps: 0, mapped,
+        let mut cache = ExpertCache { pools, specs: pool_specs, margin, full: (0, 0), layers: out, n_expert: n, evict: None, counts, long, prompt, steady, adapt, profile, recorded: false, swaps: 0, mapped,
             arena: arena.is_some() && !mapped };
         if mapped { return Ok(cache); }
         cache.fill(m, gpu, true)?;
@@ -665,7 +706,7 @@ impl ExpertCache {
     pub fn settle(&mut self, m: &Model, gpu: &dyn Backend, keep_decode: bool) -> anyhow::Result<()> {
         if self.mapped { self.prompt.fill(0.0); return Ok(()); }
         let mode = std::env::var("STRATA_PREFILL_PROTECT").unwrap_or_default();
-        if self.profile.is_some() && !mode.eq_ignore_ascii_case("strict") {
+        if self.adapt && !mode.eq_ignore_ascii_case("strict") {
             let protect = if mode.is_empty() { keep_decode } else { mode != "0" };
             let kept = keep_decode.then(|| self.counts.clone());
             self.blend_prompt(protect);
@@ -730,7 +771,7 @@ impl ExpertCache {
     /// Decay counts, then per pool swap up to `max_swaps` cold residents for clearly hotter missed experts.
     pub fn adapt(&mut self, m: &Model, gpu: &dyn Backend, max_swaps: usize) -> anyhow::Result<()> {
         if self.mapped { return Ok(()); }
-        if self.profile.is_none() { return Ok(()); }
+        if !self.adapt { return Ok(()); }
         for c in &mut self.counts { *c *= KEEP; }
         for c in &mut self.long { *c *= LONG_KEEP; }
         self.swap(m, gpu, max_swaps)
@@ -1031,7 +1072,7 @@ pub(crate) mod tests {
             host: None,
         })).collect();
         let mut c = ExpertCache { pools: vec![pool], specs: vec![(128, layers * n)], margin: 0, full: (layers * n * 128, layers * n), layers: ls, n_expert: n, evict: None, counts: vec![0.0; layers * n],
-            long: vec![0.0; layers * n], prompt: vec![0.0; layers * n], steady: 1.0, profile, recorded: false, swaps: 0, mapped: false, arena: false };
+            long: vec![0.0; layers * n], prompt: vec![0.0; layers * n], steady: 1.0, adapt: true, profile, recorded: false, swaps: 0, mapped: false, arena: false };
         for il in 0..layers {
             for e in 0..resident {
                 c.pools[0].owner.push((il, e));
@@ -1065,7 +1106,7 @@ pub(crate) mod tests {
         })).collect();
         let mut c = ExpertCache {
             pools: vec![], specs: vec![], margin: 0, full: (0, 0), layers, n_expert: 4, counts: vec![0.0; 8], long: vec![0.0; 8],
-            prompt: vec![0.0; 8], steady: 1.0, profile: None, recorded: false, swaps: 0, mapped: true, evict: None, arena: false,
+            prompt: vec![0.0; 8], steady: 1.0, adapt: true, profile: None, recorded: false, swaps: 0, mapped: true, evict: None, arena: false,
         };
         assert!(c.mapped());
         assert!(c.fully_resident());
@@ -1159,4 +1200,16 @@ pub(crate) mod tests {
         let s: f32 = c.counts.iter().sum();
         assert!((s - 80.0).abs() < 1e-3 && c.counts[0] > 8.0 * c.counts[2] && c.counts[2] > 0.0, "{:?}", c.counts);
     }
+}
+
+
+#[test]
+fn strp_keeps_global_order() {
+    let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../Strata/terminal/data/qwen4_strp_ranks.bin");
+    if !fixture.is_file() { return; }
+    let scores = load_strp_profile(&fixture, 40, 256).unwrap();
+    let mut order: Vec<_> = (0..scores.len()).collect();
+    order.sort_by(|&a, &b| scores[b].total_cmp(&scores[a]));
+    assert_eq!(&order[..3], &[3 * 256 + 246, 13 * 256 + 5, 23 * 256 + 10]);
+    assert!(load_strp_profile(&fixture, 4, 16).is_err());
 }
