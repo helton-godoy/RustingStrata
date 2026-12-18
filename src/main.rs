@@ -1,3 +1,5 @@
+mod agent;
+
 use clap::{Args, Parser, Subcommand};
 use anyhow::Context;
 use rusting_strata::memory;
@@ -2388,6 +2390,7 @@ enum Cmd {
         models_dir: Option<PathBuf>,
     },
     /// Text generation (the GGUF's general.sampling defaults, greedy if it has none or with --temp 0).
+    /// Generate text (the GGUF's general.sampling defaults, greedy if it has none or with --temp 0).
     Generate {
         #[arg(long)]
         model: PathBuf,
@@ -2407,6 +2410,8 @@ enum Cmd {
         #[command(flatten)]
         engine: Engine,
     },
+    /// Run a resumable local coding agent session against a RustingStrata server.
+    Agent(agent::Args),
 }
 
 /// `rustingstrata calibrate spec …`: sweep speculative-decoding settings per task.
@@ -2751,6 +2756,13 @@ fn verbose_is_known_before_loading_a_model() {
     assert!(!verbose_requested(&cli_command().try_get_matches_from(["rustingstrata", "serve"]).unwrap()));
 }
 
+#[test]
+fn device_guard_handles_commands_without_device_flag() {
+    let m = cli_command().try_get_matches_from(["rustingstrata", "info", "--model", "unused.gguf"]).unwrap();
+    let (_, sm) = m.subcommand().unwrap();
+    assert!(!sm.try_contains_id("device").unwrap_or(false));
+}
+
 fn start() -> anyhow::Result<()> {
     let (args, router) = expand_router(std::env::args_os().collect())?;
     if let Some(r) = router { let _ = ROUTER.set(r); }
@@ -2763,7 +2775,8 @@ fn start() -> anyhow::Result<()> {
         && sm.value_source("ctx") == Some(clap::parser::ValueSource::CommandLine) {
         rusting_strata::CTX.store(n, std::sync::atomic::Ordering::Relaxed);
     }
-    if let Some((_, sm)) = m.subcommand() && sm.value_source("device") == Some(clap::parser::ValueSource::CommandLine) {
+    if let Some((_, sm)) = m.subcommand() && sm.try_contains_id("device").unwrap_or(false)
+        && sm.value_source("device") == Some(clap::parser::ValueSource::CommandLine) {
         DEVICE_GIVEN.store(true, std::sync::atomic::Ordering::Relaxed);
     }
     // Read by `Gguf::open`, which every command calls before it looks at its engine flags.
@@ -2796,6 +2809,7 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
                    RUSTFLAGS=\"-C target-cpu=native\" (or x86-64-v3), or use a release binary.");
     }
     match cmd {
+        Cmd::Agent(args) => agent::run(args)?,
         Cmd::Stats => {
             let f = usage_file();
             let u = serve::Usage::load(&f)?;
@@ -5682,7 +5696,7 @@ impl Serving {
     fn wants_model(&self, q: &anyhow::Result<serve::Request>) -> bool {
         let Ok(r) = q else { return false };
         let keys = self.keys.read().unwrap();
-        r.method == "POST" && r.json && matches!(r.path.split('?').next(), Some("/v1/chat/completions" | "/v1/messages" | "/v1/messages/count_tokens"))
+        r.method == "POST" && r.json && matches!(r.path.split('?').next(), Some("/v1/chat/completions" | "/v1/chat/count_tokens" | "/v1/messages" | "/v1/messages/count_tokens"))
             && (keys.any() || serve::host_ok(&r.host, &self.addr, &self.allowed_hosts)) && keys.who(&r.auth).is_some()
     }
     /// SIGTERM came and the requests accepted before it are answered: `serve` returns None, so the expert profile
@@ -6506,6 +6520,14 @@ fn llama_timings(l: &serve::Last) -> serde_json::Value {
     serve::timings(l.prompt_tokens, l.cached_tokens, l.completion_tokens, l.prefill_ms, l.decode_ms)
 }
 
+/// Shared rendering path for token counting and generation, including assistant continuations.
+fn rendered_input(jinja: Option<&Jinja>, tpl: Template, req: &serve::ChatRequest, think: bool, preserve: bool) -> anyhow::Result<(String, usize)> {
+    let open = tpl.prompt_open(jinja, &req.messages, &req.tools, think, preserve)?;
+    let n_hist = req.messages.len() - open.is_some() as usize;
+    let prompt = match open { Some(p) => p, None => tpl.prompt(jinja, &req.messages, &req.tools, think, preserve, true)? };
+    Ok((prompt, n_hist))
+}
+
 /// The chat page, served by the connection threads of `strata serve`.
 use rusting_strata::serve::PAGE;
 
@@ -6587,8 +6609,8 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, l: Option<&mut Lo
     let Some(who) = keys.who(&auth) else { return send(&mut w, "401 Unauthorized", json!({"error": {"message": "missing or wrong API key", "type": "invalid_api_key"}})) };
     // Customer keys may not load models, download files or read the server's stats. `/slots` is read-only slot
     // state (busy, cached tokens, owner), so it is allowed here too.
-    if !who.admin && !matches!(route, "/v1/chat/completions" | "/v1/messages" | "/v1/messages/count_tokens" | "/v1/models" | "/tokenize" | "/detokenize" | "/slots") {
-        return send(&mut w, "403 Forbidden", json!({"error": {"message": "this key may use only /v1/chat/completions, /v1/messages (and count_tokens), /v1/models, /slots, /tokenize and /detokenize", "type": "permission_error"}}));
+    if !who.admin && !matches!(route, "/v1/chat/completions" | "/v1/chat/count_tokens" | "/v1/messages" | "/v1/messages/count_tokens" | "/v1/models" | "/tokenize" | "/detokenize" | "/slots") {
+        return send(&mut w, "403 Forbidden", json!({"error": {"message": "this key may use only /v1/chat/completions, /v1/chat/count_tokens, /v1/messages (and count_tokens), /v1/models, /slots, /tokenize and /detokenize", "type": "permission_error"}}));
     }
     match (method.as_str(), route) {
         ("GET", "/api/models") => {
@@ -6778,14 +6800,18 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, l: Option<&mut Lo
             }
         }
         // The prompt's tokens as the model would see them, template and tools included.
-        ("POST", "/v1/messages/count_tokens") => {
+        ("POST", p @ ("/v1/messages/count_tokens" | "/v1/chat/count_tokens")) => {
+            let anth = p == "/v1/messages/count_tokens";
             let Some(l) = l else { return send(&mut w, "503 Service Unavailable", json!({"error": {"message": "no model loaded", "type": "server_error"}})) };
-            if anthropic_refused(&mut w, &l.r) { return Ok(()); }
+            if !anth && matches!(l.r, Runner::Own(_)) {
+                return send(&mut w, "400 Bad Request", json!({"error": {"message": "preflight requires the main engine", "type": "invalid_request_error"}}));
+            }
+            if anth && anthropic_refused(&mut w, &l.r) { return Ok(()); }
             // An image the server cannot use (no projector, a URL that is not an image) gets a 400 like a malformed body.
-            let n = serve::messages_body(&body).and_then(|b| serve::chat_request(&b)).and_then(|mut req| {
+            let n = if anth { serve::messages_body(&body).and_then(|b| serve::chat_request(&b)) } else { serve::chat_request(&body) }.and_then(|mut req| {
                 req.default_effort(e.reasoning_effort.as_deref());
                 let (tpl, think) = l.tpl.with_effort(req.reasoning_effort.as_deref(), req.think);
-                let prompt = tpl.prompt(l.jinja, &req.messages, &req.tools, think.unwrap_or(e.think_default), req.preserve_thinking.unwrap_or(e.preserve_thinking), true)?;
+                let (prompt, _) = rendered_input(l.jinja, tpl, &req, think.unwrap_or(e.think_default), req.preserve_thinking.unwrap_or(e.preserve_thinking))?;
                 let images: Vec<String> = req.messages.iter().flat_map(|m| m.images.iter().cloned()).collect();
                 Ok(if images.is_empty() { l.tok.encode(&prompt)?.len() } else {
                     let mmproj = e.mmproj_for(&l.path);
@@ -6796,6 +6822,7 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, l: Option<&mut Lo
                 })
             });
             match n {
+                Ok(n) if !anth => send(&mut w, "200 OK", json!({"input_tokens": n, "context_length": e.ctx})),
                 Ok(n) => send(&mut w, "200 OK", json!({"input_tokens": n})),
                 Err(err) => {
                     let sent = send(&mut w, "400 Bad Request", json!({"error": {"message": format!("{err:#}"), "type": "invalid_request_error"}}));
@@ -6873,12 +6900,10 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, l: Option<&mut Lo
             // An assistant message at the end is continued, not answered: the prompt stops inside it.
             let think = req.think.unwrap_or(e.think_default);
             // A Jinja template can refuse a conversation (`raise_exception`): that is a bad request.
-            let (open, prompt) = match tpl.prompt_open(jinja, &req.messages, &req.tools, think, preserve)
-                .and_then(|o| Ok((o.is_some(), match o { Some(p) => p, None => tpl.prompt(jinja, &req.messages, &req.tools, think, preserve, true)? }))) {
+            let (prompt, n_hist) = match rendered_input(jinja, tpl, &req, think, preserve) {
                 Ok(x) => x,
                 Err(err) => return send(&mut w, "400 Bad Request", json!({"error": {"message": format!("{err:#}"), "type": "invalid_request_error"}})),
             };
-            let n_hist = req.messages.len() - open as usize;
             // The system and tools block, which compacted or rewritten conversations keep. These two only find cached
             // tokens to reuse: a template that refuses the shorter conversation gives nothing to reuse.
             let n_sys = req.messages.iter().take_while(|m| m.role == "system").count();
@@ -7250,6 +7275,26 @@ fn qwen4_tool_stream_flushes_pending_text() {
 #[cfg(test)]
 mod messages_api_tests {
     use super::*;
+
+    #[test]
+    fn preflight_qwen4_includes_effort_and_respects_continuations() {
+        let tools_json = json!([{"type":"function","function":{"name":"read_file","description":"Read lines","parameters":{"type":"object","properties":{"path":{"type":"string"}},"required":["path"]}}}]);
+        for last in ["user", "assistant"] {
+            let body = json!({
+                "reasoning_effort": "off",
+                "tools": tools_json,
+                "messages": [{"role": "user", "content": "Fix it"}, {"role": last, "content": "ação"}],
+                "response_format": {"type": "json_object"}
+            });
+            let req = serve::chat_request(&serde_json::to_vec(&body).unwrap()).unwrap();
+            let (tpl, think) = Template::Qwen4 { effort: None }.with_effort(req.reasoning_effort.as_deref(), req.think);
+            let (s, n) = rendered_input(None, tpl, &req, think.unwrap(), false).unwrap();
+            assert!(s.contains("Reasoning effort is set to off."));
+            assert!(s.contains("read_file"));
+            assert_eq!(n, if last == "assistant" { 1 } else { 2 });
+            assert_eq!(s.ends_with("ação"), last == "assistant");
+        }
+    }
 
     /// The events a Messages API stream wrote, one line each.
     fn events(out: &[u8]) -> Vec<String> {
