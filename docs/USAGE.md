@@ -500,6 +500,11 @@ source, the target architecture and the NVRTC tag (toolkit version plus `STRATA_
 only for the same triple, and the NVRTC version/architecture guards still apply. Writes are published by
 rename, so parallel processes cannot read a partial cubin.
 
+The automatic expert placement profile is keyed by the GGUF shard headers and sizes. Models with the same MoE
+shape can keep independent routing histories. Old profiles named only by model shape stay on disk. On the first run
+with the new key, expert placement starts with a fresh profile because the old file may contain counts from another
+model. Explicit `--strp-profile` files still use the same format.
+
 ## Server API
 
 ```bash
