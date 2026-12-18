@@ -112,26 +112,39 @@ Hardware alvo: **i5-11300H** (4C/8T AVX-512), **GTX 1650 Mobile 4 GiB**, **Intel
 
 ## 4. Fluxos de uso rápido
 
-### 4.1 Auditoria e ajuste do sistema
+### 4.1 Auditoria, build e ajuste do sistema
 
 ```sh
-bench/gtx1650/scripts/tune_system_qwen4.sh --check
-eval "$(bench/gtx1650/scripts/tune_system_qwen4.sh --apply-user)"
-sudo bench/gtx1650/scripts/tune_system_qwen4.sh --apply-root   # opcional, reversível com --revert
+# Auditoria somente leitura e recomendações via launcher unificado (ou direto via tune_system_qwen4.sh):
+bench/gtx1650/scripts/run-qwen4-optimized.sh check
+eval "$(bench/gtx1650/scripts/run-qwen4-optimized.sh tune --apply-user)"
+sudo bench/gtx1650/scripts/run-qwen4-optimized.sh tune --apply-root   # opcional, reversível com --revert
+
+# Compilar binários release com economia de espaço no NVMe:
+bench/gtx1650/scripts/run-qwen4-optimized.sh build --clean-debug
 ```
 
-### 4.2 Iniciar o servidor local para agente
+O `run-qwen4-optimized.sh` exporta automaticamente as variáveis validadas de runtime (`CUDA_DEVICE_ORDER=PCI_BUS_ID`, `STRATA_PREFILL_PROTECT=1`, `STRATA_DIRECT_ROWS=0`, `STRATA_SSD_KEEPALIVE=100`, `STRATA_CUDA_TRIM_STACK=1`, `STRATA_CUBIN_CACHE_DIR`) e ativa `--long-ctx` automaticamente sempre que `--ctx > 16384` (salvo `--no-auto-long-ctx`).
+
+### 4.2 Iniciar o servidor local para agente e calibrar
 
 ```sh
-# Via launcher otimizado GTX 1650 (com --dense-requant q4_0+head padrão; adicione --quality se desejar):
-MODEL=/caminho/Qwen4-35B-A3B-00001-of-00002.gguf \
-  bench/gtx1650/scripts/run-qwen4-optimized.sh serve --agent-serve
+# Perfil padrão de coding contínuo com checkpoint Swift no NVMe (use --model CAMINHO.gguf se preferir):
+bench/gtx1650/scripts/run-qwen4-optimized.sh serve --swift --coding
 
-# Ou via preset dedicado GTX 1650 sem requantização densa:
-./target/release/rustingstrata serve \
-  --preset examples/opencode/rustingstrata-gtx1650.toml \
-  --model /caminho/Qwen4-35B-A3B-00001-of-00002.gguf
+# Perfil de fidelidade máxima para patches (sem requantização densa, paridade OpenCode):
+bench/gtx1650/scripts/run-qwen4-optimized.sh serve --swift --coding-quality
+
+# Janelas estendidas em RAM (ativam STRATA_KV_HOST=all + --kv f16 + --kv-block-cache-mib 64):
+bench/gtx1650/scripts/run-qwen4-optimized.sh serve --swift --coding --ctx-24k
+bench/gtx1650/scripts/run-qwen4-optimized.sh serve --swift --coding --ctx-32k
+
+# Calibração focada em código (chunk/mtp/short/threads) e especulação N-gram + MTP:
+bench/gtx1650/scripts/run-qwen4-optimized.sh calibrate --swift --calibrate-coding --ctx 16384
+bench/gtx1650/scripts/run-qwen4-optimized.sh calibrate spec --swift --ctx 16384
 ```
+
+*(Para compatibilidade com setups manuais, `MODEL=/caminho/Qwen4-...gguf bench/gtx1650/scripts/run-qwen4-optimized.sh serve --agent-serve` e `./target/release/rustingstrata serve --preset examples/opencode/rustingstrata-gtx1650.toml --model ...` seguem idênticos.)*
 
 ### 4.3 Executar e retomar o agente autônomo em Rust
 
@@ -158,17 +171,14 @@ bench/gtx1650/scripts/run-qwen4-optimized.sh agent \
   --allow-write --allow-run --interactive
 ```
 
-### 4.4 Sweep controlado de janela de contexto (`8K` → `32K`)
+### 4.4 Probe rápido e sweep controlado de janela (`8K` → `32K`)
 
 ```sh
-# Compile os binários release:
-cargo build --offline --locked --release --bin rustingstrata --example agent_probe
+# Probe rápido contra o servidor ativo em 127.0.0.1:8080:
+bench/gtx1650/scripts/run-qwen4-optimized.sh probe --ctx 16384
 
-# Execute o sweep na GTX 1650 (<=16K em VRAM; >16K alterna automaticamente para --long-ctx):
-tools/agent-context-sweep.sh --budget-probe \
-  /caminho/Qwen4-35B-A3B-00001-of-00002.gguf \
-  /tmp/qwen4-ctx-sweep \
-  8192 16384 24576 32768
+# Sweep completo na GTX 1650 via launcher (<=16K em VRAM; >16K alterna para --long-ctx):
+bench/gtx1650/scripts/run-qwen4-optimized.sh sweep --swift 8192 16384 24576 32768
 ```
 
 ---

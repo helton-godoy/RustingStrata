@@ -73,30 +73,43 @@ são as pareadas de cada campanha. Detalhes e ressalvas estão em
 ## Uso rápido
 
 ```sh
-# compilar o binário release (o build nativo usa AVX-512 nesta máquina)
-cargo build --release --locked
+# compilar os binários release (rustingstrata + agent_probe, nativo AVX-512 e offline)
+bench/gtx1650/scripts/run-qwen4-optimized.sh build
 
-# servir com os defaults de produção da GTX 1650 (informe o GGUF)
+# servir com os defaults de produção da GTX 1650 (informe o GGUF ou use --swift/--ud)
 MODEL=/caminho/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf \
   bench/gtx1650/scripts/run-qwen4-optimized.sh
 
-# benchmark pareado com o mesmo launcher
+# perfis de agente autônomo / código contínuo e calibração
+bench/gtx1650/scripts/run-qwen4-optimized.sh serve --swift --coding
+bench/gtx1650/scripts/run-qwen4-optimized.sh serve --swift --coding-quality
+bench/gtx1650/scripts/run-qwen4-optimized.sh calibrate --swift --calibrate-coding
+bench/gtx1650/scripts/run-qwen4-optimized.sh calibrate spec --swift
+
+# benchmark pareado, probe rápido, sweep 8K..32K e auditoria do sistema
 MODEL=/caminho/Qwen4-...gguf bench/gtx1650/scripts/run-qwen4-optimized.sh \
   bench --pp 512,2048 --tg 64 --reps 3
+bench/gtx1650/scripts/run-qwen4-optimized.sh check
+bench/gtx1650/scripts/run-qwen4-optimized.sh sweep --swift 8192 16384 24576 32768
 
-# contexto longo (KV na RAM + cache de blocos), ou qualidade máxima
+# contexto longo (auto >16384 ou via --long-ctx / --ctx-24k / --ctx-32k), qualidade ou economia de RAM
 bench/gtx1650/scripts/run-qwen4-optimized.sh --long-ctx
 bench/gtx1650/scripts/run-qwen4-optimized.sh --quality
+bench/gtx1650/scripts/run-qwen4-optimized.sh --low-ram
 
-# conferir a configuração sem executar
+# conferir ambiente e comando sem executar
 MODEL=/caminho/Qwen4-...gguf bench/gtx1650/scripts/run-qwen4-optimized.sh --dry-run
 ```
 
 O launcher aplica por padrão: `--gpu --backend cuda --device 0`,
 `--pin-mode physical-all`, `--ple-cache-mib 256`, `--prefill-cpu`,
 `--vram-margin 384`, `--dense-requant q4_0+head`, `--ctx 16384`, `--kv q5`,
-`--chunk 512`, `--mtp 0`, `--short 32` e `--threads 4`. O caminho do modelo não
-tem valor padrão portátil: use `--model` ou a variável `MODEL`.
+`--chunk 512`, `--mtp 0`, `--short 32` e `--threads 4`, além de exportar
+`CUDA_DEVICE_ORDER=PCI_BUS_ID`, `STRATA_PREFILL_PROTECT=1`,
+`STRATA_DIRECT_ROWS=0`, `STRATA_SSD_KEEPALIVE=100`, `STRATA_CUDA_TRIM_STACK=1`
+e promover janelas `> 16384` automaticamente para `--long-ctx`. O caminho do
+modelo não tem valor padrão portátil: use `--model`, `MODEL`, `--swift`, `--ud`
+ou `--auto-model`.
 
 ## Escopo e limitações
 

@@ -48,19 +48,28 @@ Substitui o launcher legado. Aplica por padrão:
 --ctx 16384 --kv q5 --chunk 512 --mtp 0 --short 32 --threads 4
 ```
 
+Na revisão `2.0`, também exporta automaticamente as variáveis de runtime
+(`CUDA_DEVICE_ORDER=PCI_BUS_ID`, `STRATA_PREFILL_PROTECT=1`,
+`STRATA_DIRECT_ROWS=0`, `STRATA_SSD_KEEPALIVE=100`, `STRATA_CUDA_TRIM_STACK=1`,
+`STRATA_CUBIN_CACHE_DIR`) e promove janelas `--ctx > 16384` para `--long-ctx`
+(`--no-auto-long-ctx` desativa).
+
 O binário é `target/release/rustingstrata` na raiz do checkout (ou `BIN`), e o
-modelo deve ser informado por `--model CAMINHO.gguf` ou `MODEL` — não há caminho
-padrão. Opções próprias: `--long-ctx` (`STRATA_KV_HOST=all`, `--kv f16`,
-`--kv-block-cache-mib 64`), `--quality` (sem requantização, `--kv q8`),
-`--calibrated`, `--no-requant`, `--requant[=SPEC]`, `--fast`, `--dry-run`,
-`--version` e `--log`. Também aceita `--host`, `--port`, `--addr`, `--ctx`,
-`--kv`, `--chunk`, `--threads`, `--vram-margin`, `--ple-cache-mib`,
-`--pin-mode`, `--backend`, `--device` e variáveis equivalentes (veja
-`--help`). A calibração do modelo é lida, não sobrescrita; o script avisa
-quando uma flag explícita substitui um valor calibrado.
+modelo continua sem caminho padrão portátil — informe por `--model CAMINHO.gguf`,
+`MODEL`, ou pelos atalhos `--swift` / `--ud` / `--auto-model`.
+
+Modos suportados: `serve` (padrão), `agent`, `calibrate`, `calibrate spec`
+(`calibrate-spec`), `bench`, `sweep`, `probe`, `tune`, `check`, `build`, `chat`,
+`generate`, `score` e `info`. Perfis de trabalho: `--coding`,
+`--coding-quality` (`--opencode`), `--agent-serve`, `--long-ctx` (`--ctx-24k`,
+`--ctx-32k`), `--quality`, `--low-ram`, `--calibrated`, `--fast`,
+`--calibrate-coding`, `--calibrate-quick`, `--no-requant`, `--requant[=SPEC]`,
+`--dry-run`, `--version` e `--log`. A calibração do modelo é lida, não
+sobrescrita; o script avisa quando uma flag explícita substitui um valor
+calibrado.
 
 ```sh
-cargo build --release --locked
+bench/gtx1650/scripts/run-qwen4-optimized.sh build
 
 MODEL=/caminho/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf \
   bench/gtx1650/scripts/run-qwen4-optimized.sh --dry-run
@@ -68,11 +77,14 @@ MODEL=/caminho/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf \
 MODEL=/caminho/Qwen4-...gguf bench/gtx1650/scripts/run-qwen4-optimized.sh
 MODEL=/caminho/Qwen4-...gguf bench/gtx1650/scripts/run-qwen4-optimized.sh --long-ctx
 MODEL=/caminho/Qwen4-...gguf bench/gtx1650/scripts/run-qwen4-optimized.sh --quality
+bench/gtx1650/scripts/run-qwen4-optimized.sh serve --swift --coding-quality
+bench/gtx1650/scripts/run-qwen4-optimized.sh calibrate --swift --calibrate-coding
 ```
 
 `--dense-requant q4_0+head` é *lossy* (PPL +1,88% em 1020 tokens reais); use
-`--quality` quando precisar de fidelidade. O script tenta elevar `ulimit -l` e
-aplicar `nice`/`ionice` quando permitido.
+`--quality` ou `--coding-quality` quando precisar de fidelidade. O script
+tenta elevar `ulimit -l` e aplicar `nice`/`ionice` (testando `nice -15` / `-5`
+sem falso positivo) quando permitido.
 
 ### `measure_baseline.py` — harness de uma medição (protocolo M1)
 
