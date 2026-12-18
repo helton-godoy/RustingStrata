@@ -9156,3 +9156,188 @@ extern "C" __global__ void ha_wait(const unsigned int* mb, const unsigned int* s
     }
     __threadfence_system();
 }
+
+// QSA host-RAM KV block cache in VRAM (32-way set-associative CLOCK over 4-position QSA blocks, F16 host KV).
+// Complete blocks (`blk < step[0] / 4`) are cached in `ent_*`; partial/active/verify blocks (`blk >= step[0] / 4`)
+// and per-step conflict overflows go to `bypass` slots (`>= cap_slots`) and are never inserted into `ent_tag`.
+__device__ __forceinline__ int hk_set_of(int blk, int n_sets) {
+    unsigned h = (unsigned)blk * 2654435761u;
+    h ^= h >> 16;
+    return (int)(h & (unsigned)(n_sets - 1));
+}
+
+extern "C" __global__ void hk_reset_cache(int* ent_tag, unsigned* ent_pin, int* ent_used, int* clock_hand,
+                                            int* meta, int cap_slots, int n_sets) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < cap_slots) {
+        ent_tag[i] = -1;
+        ent_pin[i] = 0u;
+        ent_used[i] = 0;
+    }
+    if (i < n_sets) clock_hand[i] = 0;
+    if (i < 4) meta[i] = 0;
+}
+
+extern "C" __global__ void hk_probe_resolve(const int* sel, int* sel_vram, int* ent_tag, unsigned* ent_pin,
+                                              int* ent_used, int* clock_hand, int* meta, int* miss_blks,
+                                              int* miss_slots, const int* step, int nt, int sst, int n_sets,
+                                              int cap_slots, int bypass_cap) {
+    __shared__ int bp_blk[1024];
+    int tid = threadIdx.x;
+    unsigned cur_gen = (unsigned)meta[0] + 1u;
+    if (cur_gen == 0u) {
+        cur_gen = 1u;
+        for (int i = tid; i < cap_slots; i += 32) ent_pin[i] = 0u;
+    }
+    __syncwarp();
+    int tail_blk_lo = step[0] >> 2;
+    int miss_cnt = 0;
+    int bypass_cnt = 0;
+    int bp_lim = bypass_cap < 1024 ? bypass_cap : 1024;
+
+    for (int r = 0; r < nt; r++) {
+        const int* sr = sel + (size_t)r * sst;
+        int* svr = sel_vram + (size_t)r * sst;
+        int cnt = sr[0];
+        if (tid == 0) svr[0] = cnt;
+        if (cnt <= 0) continue;
+
+        int last_blk = -1;
+        int last_slot = 0;
+        for (int i = 0; i < cnt; i++) {
+            int c = sr[1 + i];
+            int blk = c >> 2;
+            int slot = last_slot;
+            if (blk != last_blk) {
+                int route_bypass = (blk >= tail_blk_lo);
+                if (!route_bypass) {
+                    int set = hk_set_of(blk, n_sets);
+                    int base = set << 5;
+                    int tag = ent_tag[base + tid];
+                    unsigned hit_mask = __ballot_sync(0xffffffff, tag == blk);
+                    if (hit_mask) {
+                        int way = __ffs(hit_mask) - 1;
+                        slot = base + way;
+                        if (tid == way) {
+                            ent_used[slot] = 1;
+                            ent_pin[slot] = cur_gen;
+                        }
+                    } else {
+                        unsigned empty_mask = __ballot_sync(0xffffffff, tag < 0);
+                        int chosen = -1;
+                        if (empty_mask) {
+                            chosen = __ffs(empty_mask) - 1;
+                        } else {
+                            unsigned pin = ent_pin[base + tid];
+                            unsigned unpinned = __ballot_sync(0xffffffff, pin != cur_gen);
+                            if (unpinned) {
+                                int u = ent_used[base + tid];
+                                unsigned used_mask = __ballot_sync(0xffffffff, u != 0);
+                                int hand = clock_hand[set] & 31;
+                                unsigned cand0 = unpinned & ~used_mask;
+                                if (cand0) {
+                                    unsigned rot = (hand == 0) ? cand0 : ((cand0 >> hand) | (cand0 << (32 - hand)));
+                                    chosen = (hand + __ffs(rot) - 1) & 31;
+                                    int dist = (chosen - hand) & 31;
+                                    unsigned step_mask = (dist == 0) ? 0u : ((1u << dist) - 1u);
+                                    unsigned clear_mask = (hand == 0) ? step_mask : ((step_mask << hand) | (step_mask >> (32 - hand)));
+                                    if (((clear_mask & unpinned) >> tid) & 1u) ent_used[base + tid] = 0;
+                                } else {
+                                    if ((unpinned >> tid) & 1u) ent_used[base + tid] = 0;
+                                    unsigned rot = (hand == 0) ? unpinned : ((unpinned >> hand) | (unpinned << (32 - hand)));
+                                    chosen = (hand + __ffs(rot) - 1) & 31;
+                                }
+                                if (tid == 0) clock_hand[set] = (chosen + 1) & 31;
+                            }
+                        }
+                        if (chosen >= 0) {
+                            slot = base + chosen;
+                            if (tid == chosen) {
+                                ent_tag[slot] = blk;
+                                ent_used[slot] = 1;
+                                ent_pin[slot] = cur_gen;
+                            }
+                            if (tid == 0) {
+                                miss_blks[miss_cnt] = blk;
+                                miss_slots[miss_cnt] = slot;
+                            }
+                            miss_cnt++;
+                        } else {
+                            route_bypass = 1;
+                        }
+                    }
+                }
+                if (route_bypass) {
+                    int found = -1;
+                    for (int base_bp = 0; base_bp < bypass_cnt; base_bp += 32) {
+                        int idx = base_bp + tid;
+                        bool eq = (idx < bypass_cnt) && (bp_blk[idx] == blk);
+                        unsigned m = __ballot_sync(0xffffffff, eq);
+                        if (m) {
+                            found = base_bp + __ffs(m) - 1;
+                            break;
+                        }
+                    }
+                    if (found >= 0) {
+                        slot = cap_slots + found;
+                    } else if (bypass_cnt < bp_lim) {
+                        int bp_idx = bypass_cnt++;
+                        slot = cap_slots + bp_idx;
+                        if (tid == 0) {
+                            bp_blk[bp_idx] = blk;
+                            miss_blks[miss_cnt] = blk;
+                            miss_slots[miss_cnt] = slot;
+                        }
+                        miss_cnt++;
+                    }
+                }
+                __syncwarp();
+                last_blk = blk;
+                last_slot = slot;
+            }
+            if (tid == 0) svr[1 + i] = (slot << 2) | (c & 3);
+        }
+    }
+    if (tid == 0) {
+        meta[0] = (int)cur_gen;
+        meta[1] = miss_cnt;
+        meta[2] = bypass_cnt;
+    }
+}
+
+extern "C" __global__ void __launch_bounds__(256) hk_fill(
+    const u16* host_kc, const u16* host_vc, u16* vram_kc, u16* vram_vc,
+    const int* miss_blks, const int* miss_slots, const int* meta,
+    const int* step, int nt, int kv_row_u16s
+) {
+    int n_miss = meta[1];
+    int end_pos = step[0] + nt;
+    for (int m = blockIdx.x; m < n_miss; m += gridDim.x) {
+        int blk = miss_blks[m];
+        int slot = miss_slots[m];
+        int valid_cells = end_pos - blk * 4;
+        if (valid_cells <= 0) continue;
+        if (valid_cells > 4) valid_cells = 4;
+        int elems = valid_cells * kv_row_u16s;
+        size_t src_off = (size_t)blk * 4 * kv_row_u16s;
+        size_t dst_off = (size_t)slot * 4 * kv_row_u16s;
+        if ((kv_row_u16s & 7) == 0
+            && ((((u64)(host_kc + src_off)) | ((u64)(vram_kc + dst_off))
+                 | ((u64)(host_vc + src_off)) | ((u64)(vram_vc + dst_off))) & 15u) == 0u) {
+            int vecs = elems >> 3;
+            const uint4* sk = (const uint4*)(host_kc + src_off);
+            const uint4* sv = (const uint4*)(host_vc + src_off);
+            uint4* dk = (uint4*)(vram_kc + dst_off);
+            uint4* dv = (uint4*)(vram_vc + dst_off);
+            for (int i = threadIdx.x; i < vecs; i += blockDim.x) {
+                dk[i] = sk[i];
+                dv[i] = sv[i];
+            }
+        } else {
+            for (int i = threadIdx.x; i < elems; i += blockDim.x) {
+                vram_kc[dst_off + i] = host_kc[src_off + i];
+                vram_vc[dst_off + i] = host_vc[src_off + i];
+            }
+        }
+    }
+}

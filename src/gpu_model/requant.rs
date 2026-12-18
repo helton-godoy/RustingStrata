@@ -51,4 +51,6 @@ pub struct GpuLoadOptions<'a> {
     /// None selects the automatic placement on a CUDA card with little room for experts.
     pub head_host: Option<bool>,
     pub strp: Option<&'a [f32]>,
+    /// VRAM budget in MiB for caching host-RAM QSA KV blocks on CUDA (`0` disables).
+    pub kv_block_cache_mib: usize,
 }

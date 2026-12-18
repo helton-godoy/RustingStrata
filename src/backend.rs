@@ -779,6 +779,17 @@ pub trait Backend: Send {
     /// Positions from which a decode or verify step whose rows select may pass `par` to `qsa_select`.
     /// `usize::MAX`: never (the backend has only the one-block kernel).
     fn qsa_par_min(&self) -> usize { usize::MAX }
+    /// Whether this backend supports the VRAM block cache for F16 host-RAM QSA KV (`STRATA_KV_HOST`).
+    fn qsa_hk_supported(&self) -> bool { false }
+    fn qsa_hk_reset(&self, _ent_tag: u64, _ent_pin: u64, _ent_used: u64, _clock_hand: u64, _meta: u64, _cap_slots: usize, _n_sets: usize) -> anyhow::Result<()> {
+        anyhow::bail!("{}: QSA host-KV block cache not implemented", self.name())
+    }
+    fn qsa_hk_probe_resolve(&self, _sel: u64, _sel_vram: u64, _ent_tag: u64, _ent_pin: u64, _ent_used: u64, _clock_hand: u64, _meta: u64, _miss_blks: u64, _miss_slots: u64, _step: u64, _nt: usize, _sst: usize, _n_sets: usize, _cap_slots: usize, _bypass_cap: usize) -> anyhow::Result<()> {
+        anyhow::bail!("{}: QSA host-KV block cache not implemented", self.name())
+    }
+    fn qsa_hk_fill(&self, _host_kc: u64, _host_vc: u64, _vram_kc: u64, _vram_vc: u64, _miss_blks: u64, _miss_slots: u64, _meta: u64, _step: u64, _nt: usize, _kv_row_u16s: usize) -> anyhow::Result<()> {
+        anyhow::bail!("{}: QSA host-KV block cache not implemented", self.name())
+    }
     fn moe_combine_seq(&self, x: u64, ye: u64, wts: u64, inv: u64, k: usize, sh: u64, sg: u64, n: usize, t: usize) -> anyhow::Result<()>;
     fn norm_gate(&self, o: u64, w: u64, z: u64, n: usize, heads: usize, eps: f32) -> anyhow::Result<()>;
     /// `norm_gate`, then either returns 0, or also writes o (all heads of a token as one row) quantized as `quant_xq`

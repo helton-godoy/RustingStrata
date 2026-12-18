@@ -176,16 +176,26 @@ impl BusMakespanRouter {
         if n == 0 {
             return Vec::new();
         }
-        let rows = |e: usize| off[e + 1] - off[e];
-        missed.sort_unstable_by_key(|&e| (early_ids.binary_search(&e).is_ok(), rows(e), std::cmp::Reverse(e)));
-
         let Some(t_cpu_bus) = self.baseline.cpu_bus_ns(self.expert_bytes) else {
-            return if probe_if_empty { missed.drain(..1).collect() } else { Vec::new() };
+            if !probe_if_empty {
+                missed.sort_unstable();
+                return Vec::new();
+            }
+            let rows = |e: usize| off[e + 1] - off[e];
+            missed.sort_unstable_by_key(|&e| (early_ids.binary_search(&e).is_ok(), rows(e), std::cmp::Reverse(e)));
+            let mut cpu: Vec<_> = missed.drain(..1).collect();
+            cpu.sort_unstable();
+            missed.sort_unstable();
+            return cpu;
         };
         let eff_one = self.cpu_one_ns.max(t_cpu_bus);
         if !self.baseline.aggregate_throughput_gain(self.expert_bytes, self.resident_ns_base, eff_one) && !probe_if_empty {
+            missed.sort_unstable();
             return Vec::new();
         }
+
+        let rows = |e: usize| off[e + 1] - off[e];
+        missed.sort_unstable_by_key(|&e| (early_ids.binary_search(&e).is_ok(), rows(e), std::cmp::Reverse(e)));
 
         let t_dma_u = self.expert_bytes / self.baseline.dma_bpns;
         let t_dma_c = self.expert_bytes / self.baseline.dma_cont_bpns;
@@ -235,6 +245,13 @@ mod tests {
         let picked = router.pick_cpu_experts(&mut missed, &off, &[], false);
         assert!(picked.is_empty());
         assert_eq!(missed.len(), 4);
+        assert!(missed.windows(2).all(|w| w[0] < w[1]), "missed must stay sorted when suppressed: {missed:?}");
+
+        let mut missed_probe = vec![0, 1, 2, 3];
+        let off_probe = [0, 20, 22, 30, 40];
+        let picked_probe = router.pick_cpu_experts(&mut missed_probe, &off_probe, &[], true);
+        assert_eq!(picked_probe.len(), 1);
+        assert!(missed_probe.windows(2).all(|w| w[0] < w[1]), "missed must stay sorted when probing: {missed_probe:?}");
     }
 
     #[test]

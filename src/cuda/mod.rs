@@ -20,13 +20,14 @@ pub(crate) const QTYPES: [GgmlType; 30] = {
     use GgmlType::*;
     [F32, BF16, F8E4M3, Q8_0, Q2K, Q3K, Q4K, Q5K, Q6K, IQ1S, IQ1M, IQ2XXS, IQ2XS, IQ2S, IQ3XXS, IQ3S, IQ4XS, IQ4NL, Q2_0, TQ1_0, PTQ1_0, TQ2_0, TQ2T, TQK6, TQK7, Q4_1, Q5_1, Q4_0, Q5_0, NVFP4]
 };
-pub(crate) const KERNELS: [&str; 100] = [
+pub(crate) const KERNELS: [&str; 103] = [
     "lora_a", "lora_b", "ds_rope", "rope_freq", "rope_cs", "qsa_pool", "qsa_score", "qsa_score_s", "qsa_select", "rms_norm", "quant_xq", "argmax_part", "argmax_rows", "topk_part", "topk_rows", "l2_norm", "rope_neox", "rms_norm_rope", "add", "swiglu", "swiglu_clamp", "situ", "situ_q", "softcap", "swiglu_q", "ssm_gates", "conv_silu", "deltanet_seq", "norm_gate",
     "hc_mix_q", "hc_write_norm", "kv_store", "kv_store_turbo", "attn_merge", "ha_post", "ha_wait", "router_topk", "moe_combine", "moe_route", "conv_seq", "conv_state",
     "moe_combine_seq", "moe_prefetch", "attn_prefill_64", "attn_prefill_128", "attn_prefill_256", "attn_prefill_gather", "quant_q8", "gemm_splitk_sum", "x_to_f16",
     "hc_silu", "hc_mix", "hc_write", "ple_gate", "ple_conv", "dflash_capture", "dflash2_conv", "hadamard",
     "ink_mix", "ink_ctrl_gate", "ink_ctrl_out", "ink_ctrl_gate_b", "ink_ctrl_out_b", "ink_conv", "ink_conv_batch", "ink_clip", "ink_attn", "ink_attn_128", "ink_attn_128_g3", "ink_attn_128_q4", "ink_attn_128_q5", "ink_attn_merge", "ink_attn_merge_ws",
     "ink_attn_prefill_32", "ink_attn_prefill_64", "ink_attn_prefill_128", "ink_attn_prefill_128_old", "ink_attn_prefill_128_kp", "ink_attn_prefill_128_kp16", "ink_attn_prefill_128_tc", "ink_attn_prefill_128_wm", "ink_attn_prefill_sh_32", "ink_attn_prefill_sh_64", "ink_attn_prefill_sh_128", "ink_ffn_sum", "ink_ffn_sum_mb", "ink_slots", "ink_route", "attn_sel", "mla_attn", "mla_attn_tc", "mla_combine", "idx_score", "idx_score_dec", "vit_attn", "vit_norm", "vit_bias", "vit_rope", "vit_attn_tc_80", "vit_attn_tc_128",
+    "hk_reset_cache", "hk_probe_resolve", "hk_fill",
 ];
 
 pub use crate::backend::{ATT_GQA_MIN, ATT_SPLITS, GEMM_BM, GpuTensor};
@@ -2697,6 +2698,24 @@ impl Backend for Gpu {
         self.qsa_score_launch(!*QSA_SCORE_OLD && rows >= 16, q, pool, score, step, r0, rows, nbs, top)?;
         if prof { self.wait()?; crate::gpu_model::pf_prof::add_score(t0.elapsed().as_secs_f64()); }
         launch!(self, "qsa_select", cfg((rows as u32, 1), 1024, 0), score, sel, mask, step, r0 as i32, nbs as i32, top as i32, sst as i32, mw as i32, win as i32);
+        Ok(())
+    }
+
+    fn qsa_hk_supported(&self) -> bool { self.kv_k_mode == 0 && self.kv_v_mode == 0 }
+
+    fn qsa_hk_reset(&self, ent_tag: u64, ent_pin: u64, ent_used: u64, clock_hand: u64, meta: u64, cap_slots: usize, n_sets: usize) -> anyhow::Result<()> {
+        let n = cap_slots.max(n_sets).max(4);
+        launch!(self, "hk_reset_cache", cfg((n.div_ceil(256) as u32, 1), 256, 0), ent_tag, ent_pin, ent_used, clock_hand, meta, cap_slots as i32, n_sets as i32);
+        Ok(())
+    }
+
+    fn qsa_hk_probe_resolve(&self, sel: u64, sel_vram: u64, ent_tag: u64, ent_pin: u64, ent_used: u64, clock_hand: u64, meta: u64, miss_blks: u64, miss_slots: u64, step: u64, nt: usize, sst: usize, n_sets: usize, cap_slots: usize, bypass_cap: usize) -> anyhow::Result<()> {
+        launch!(self, "hk_probe_resolve", cfg((1, 1), 32, 0), sel, sel_vram, ent_tag, ent_pin, ent_used, clock_hand, meta, miss_blks, miss_slots, step, nt as i32, sst as i32, n_sets as i32, cap_slots as i32, bypass_cap as i32);
+        Ok(())
+    }
+
+    fn qsa_hk_fill(&self, host_kc: u64, host_vc: u64, vram_kc: u64, vram_vc: u64, miss_blks: u64, miss_slots: u64, meta: u64, step: u64, nt: usize, kv_row_u16s: usize) -> anyhow::Result<()> {
+        launch!(self, "hk_fill", cfg((64, 1), 256, 0), host_kc, host_vc, vram_kc, vram_vc, miss_blks, miss_slots, meta, step, nt as i32, kv_row_u16s as i32);
         Ok(())
     }
 

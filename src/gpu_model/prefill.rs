@@ -291,10 +291,19 @@ impl GpuModel<'_> {
         // so the later chunks run with the placement the first ones showed (0 = off, the default; untested on real hardware).
         let every = std::env::var("STRATA_PF_ADAPT").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(0);
         let nchunks = tokens.len().div_ceil(chunk);
+        let ple_pf = (nchunks > 1 && self.ple_ring.is_some()).then(|| self.m.ple_prefetcher()).flatten();
         if self.pipe_ok(every, nchunks) {
-            self.prefill_pipelined(tokens, chunk)?;
+            self.prefill_pipelined(tokens, chunk, ple_pf.as_ref())?;
         } else {
-            for (i, ch) in tokens.chunks(chunk).enumerate() {
+            let mut ple_scan = self.ple_prev;
+            let chunks: Vec<&[u32]> = tokens.chunks(chunk).collect();
+            for (i, &ch) in chunks.iter().enumerate() {
+                if i == 0 && ple_pf.is_some() {
+                    let _ = self.m.ple_preview_rows(&mut ple_scan, ch);
+                }
+                if let (Some(pf), Some(&next_ch)) = (ple_pf.as_ref(), chunks.get(i + 1)) {
+                    pf.send(self.m.ple_preview_rows(&mut ple_scan, next_ch));
+                }
                 if i > 0 { let cur = self.cur; between(self)?; self.use_slot(cur); }
                 self.kv_room(ch.len())?;
                 self.prefill_chunk(ch, None, None)?;
@@ -331,7 +340,7 @@ impl GpuModel<'_> {
     /// as soon as it has handed chunk k to the next part, so the devices compute different chunks at the same time
     /// instead of taking turns. Each part reads only its own layers' state (KV, recurrent state) from the chunks
     /// before, and it takes the chunks in order, so the result is the same as the sequential loop's.
-    fn prefill_pipelined(&mut self, tokens: &[u32], chunk: usize) -> anyhow::Result<()> {
+    fn prefill_pipelined(&mut self, tokens: &[u32], chunk: usize, ple_pf: Option<&crate::io_uring_direct::PlePrefetcher>) -> anyhow::Result<()> {
         use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
         type Hand = (usize, HandOut);
         type Pool = Box<dyn crate::backend::SharedHost>;
@@ -414,7 +423,15 @@ impl GpuModel<'_> {
                 }));
             }
             let mut r = Ok(());
-            for (ci, ch) in tokens.chunks(chunk).enumerate() {
+            let mut ple_scan = self.ple_prev;
+            let chunks: Vec<&[u32]> = tokens.chunks(chunk).collect();
+            for (ci, &ch) in chunks.iter().enumerate() {
+                if ci == 0 && ple_pf.is_some() {
+                    let _ = self.m.ple_preview_rows(&mut ple_scan, ch);
+                }
+                if let (Some(pf), Some(&next_ch)) = (ple_pf, chunks.get(ci + 1)) {
+                    pf.send(self.m.ple_preview_rows(&mut ple_scan, next_ch));
+                }
                 match send_chunk(|out| self.prefill_chunk_to(ch, None, None, Some(out)), ci, head_free.as_ref(), &head_tx) {
                     Err(e) => { r = Err(e); break; }
                     Ok(false) => break,

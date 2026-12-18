@@ -91,6 +91,12 @@ struct Engine {
     /// Persistent `"TMAC\x00\x01"` mmap cache file for T-MAC packed cold CPU experts.
     #[arg(long, value_name = "PATH")]
     cold_lut_cache: Option<PathBuf>,
+    /// Compressed-row CLOCK cache budget in MiB for `per_layer_token_embd.weight` (`0` disables).
+    #[arg(long, default_value_t = 256, value_name = "N")]
+    ple_cache_mib: usize,
+    /// VRAM budget in MiB for caching host-RAM QSA KV blocks under `STRATA_KV_HOST` (`0` disables).
+    #[arg(long, default_value_t = 0, value_name = "N")]
+    kv_block_cache_mib: usize,
     /// Compute some experts missing from VRAM on the CPU during prompt prefill. Can change prompt numerics.
     #[arg(long)]
     prefill_cpu: bool,
@@ -695,7 +701,7 @@ impl Engine {
         let g = Gguf::open_with_moe_options(path, rusting_strata::gguf::MoeOptions {
             arena: self.arena, pin: self.pin, pin_mode: self.pin_mode, prefill_cpu: self.prefill_cpu,
             cpu_frac: self.cpu_frac, host_share: self.host_share, no_fused: self.no_fused,
-            defer_preload,
+            ple_cache_mib: self.ple_cache_mib, defer_preload,
         })?;
         if !self.rpc.is_empty() && g.get("general.architecture").ok().and_then(|v| v.as_str()).is_some_and(|a| rusting_strata::config::OWN_ARCHS.contains(&a)) {
             anyhow::bail!("--rpc needs a Qwen-family model");
@@ -1053,7 +1059,7 @@ impl Engine {
             say!("STRP expert profile: {}", path.display());
             Ok::<_, anyhow::Error>(scores)
         }).transpose()?;
-        let opts = rusting_strata::gpu_model::GpuLoadOptions { dense_requant, head_host, strp: strp.as_deref() };
+        let opts = rusting_strata::gpu_model::GpuLoadOptions { dense_requant, head_host, strp: strp.as_deref(), kv_block_cache_mib: self.kv_block_cache_mib };
         let mut types = rusting_strata::gpu_model::gpu_weight_types_for(m.w.g, Some(&m.cfg), dense_requant);
         if let Some(dm) = &m.draft_model {
             for t in rusting_strata::gpu_model::gpu_weight_types(dm.w.g) {
