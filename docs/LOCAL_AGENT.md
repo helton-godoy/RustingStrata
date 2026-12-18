@@ -170,3 +170,36 @@ tools/agent-context-sweep.sh --budget-probe \
   /tmp/qwen4-ctx-sweep \
   8192 16384 24576 32768
 ```
+
+---
+
+## 5. Validação em hardware real (GTX 1650 + Qwen4-35B-A3B-UD-IQ4_XS)
+
+Executada em 18/12/2026 com o desktop gráfico ativo (`i5-11300H`, `GTX 1650 4 GiB` inicialmente com `4090 MiB` livres, `31 GiB` RAM úteis, `Qwen4-35B-A3B-UD-IQ4_XS` em dois shards de `20G + 11G`).
+
+### 5.1 Sweep real de contexto (`tools/agent-context-sweep.sh --mode auto --reps 2 --fill 70 --budget-probe`)
+
+| Janela | Modo | Pass | Cold TTFT (s) | Warm TTFT (s) | Cache Reuse (%) | Pico VRAM (MiB) | Max Swap `si+so` | Budget | Esp. GPU |
+|---:|---|---:|---:|---:|---:|---:|---:|---|---:|
+| **8.192** | `vram` (`--kv q5`) | **2/2** | 40,43 | 3,00 (1,38–4,61) | 98,5% | 3.453 | 16.240 | `400-ok` | 910/10.240 |
+| **16.384** | `vram` (`--kv q5`) | **2/2** | 75,32 | 3,43 (2,29–4,57) | 99,2% | 3.453 | 209.604 | `400-ok` | 870/10.240 |
+| **24.576** | `long-ctx` (`--kv f16`, host) | **2/2** | 146,59 | 7,42 (6,69–8,16) | 99,5% | 3.421 | 251.844 | `400-ok` | 860/10.240 |
+| **32.768** | `long-ctx` (`--kv f16`, host) | **2/2** | 145,00 | 5,03 (1,85–8,21) | 99,6% | 3.453 | 622.616 | `400-ok` | 850/10.240 |
+
+Observações medidas na campanha:
+- **Acurácia e contrato HTTP 100% em todas as janelas:** todas acertaram 2/2 na recuperação distante (70% da janela) + edição JSON quente e na rejeição HTTP 400 do `--budget-probe` (`8125`, `16164`, `24367` e `32516` tokens com `--min-output-tokens 3072`), mantendo pico de VRAM estável entre `3.421` e `3.453 MiB` (`<= 3.750 MiB`).
+- **Pressão de RAM/swap em sessão multi-app:** nenhuma janela zerou `Max Swap si+so` nesta sessão com ambiente gráfico completo (`10–14 GiB` em uso prévio e `2,6–4,0 GiB` em swap), com salto nítido em `32.768` (`622.616`), confirmando **`16.384`** como padrão operacional mais equilibrado e **`32.768`** como teto prático em máquina com pouca folga anônima.
+
+### 5.2 Teste autônomo ponta a ponta (`rustingstrata agent` com `--ctx 16384 --worktree fix-overflow`)
+
+Sobre um repositório Rust temporário (`safe_math`, com bug `a + b` em `add_bounded` e apenas `clamps_on_overflow`):
+- **Execução e isolamento:** concluiu em **7 turnos (`exit code 0`)** dentro do worktree isolado (`strata/fix-overflow`), mantendo o checkout principal (`main`) sem alterações não rastreadas.
+- **Fluxo autônomo:** `list_dir` + `memory_search` (T1, `effort=high`) → `read_file` (T2, `high`) → `plan_update` (T3, `high`) → `edit_file` (T4, `low`) → `run_cmd` `cargo test` (T5, `low`) → `plan_update` (T6, `low`) → `finish` (T7, `high`).
+- **Resultado verificado:** `add_bounded` corrigido para `a.saturating_add(b)`, novo teste `sums_without_overflow` (`add_bounded(100, 50) == 150`) adicionado e suíte `cargo test` aprovada (`2 passed; 0 failed`).
+- **Telemetria KV (`usage.jsonl`):** turno 1 frio em `2542` tokens (`prefill 91,5 s`); turnos 2 e 3 preservaram `2393` tokens de prefixo cacheado (`system + tools`), caindo para `8,9–12,1 s`; no turno 4, a troca `effort=high → low` alterou o cabeçalho `Reasoning effort is set to ...` no template Qwen4 e zerou o prefixo (`cached_tokens=0`, `41,5 s`), voltando a cachear `2393` tokens nos turnos 5–7 (`12,1–15,3 s`).
+
+### 5.3 Inventário de armazenamento e tuning ativo no host
+
+- **Armazenamento dos modelos:** os shards `UD-IQ4_XS` utilizados nesta validação ficam no SSD SATA **`KINGSTON SUV400S37240G`** (`/dev/sda1`, `/media/helton/arquivos`), enquanto os shards `Swift-Qwen4-35B-A3B-IQ4_XS` e o repositório residem no NVMe **`UMIS RPJTJ256MEE1OWX`** (`/dev/nvme0n1`).
+- **Ajustes já ativos no sistema operacional:** `/etc/sysctl.d/99-rustingstrata-llm.conf` (`vm.swappiness = 1`, `vm.vfs_cache_pressure = 50`, `vm.compaction_proactiveness = 0`, `vm.watermark_boost_factor = 0`, `vm.page-cluster = 0`, `vm.dirty_background_ratio = 5`, `vm.dirty_ratio = 20`, `kernel.sched_autogroup_enabled = 0`) e `/etc/security/limits.d/99-rustingstrata-llm.conf` (`nice -15`, `memlock unlimited` para `helton`).
+

@@ -121,6 +121,8 @@ fi
 mkdir -p -- "$(dirname -- "$out_raw")"
 mkdir -- "$out_raw"
 out=$(realpath -- "$out_raw")
+CUBIN_DIR="${STRATA_CUBIN_CACHE_DIR:-${XDG_CACHE_HOME:-$HOME/.cache}/rusting_strata}"
+ANY_FAIL=0
 
 pids=()
 cleanup() {
@@ -171,7 +173,7 @@ for size in "${sizes[@]}"; do
     unset "$name"
   done
   export XDG_CACHE_HOME="$dir/cache"
-  export STRATA_CUBIN_CACHE_DIR="$out/cubins"
+  export STRATA_CUBIN_CACHE_DIR="$CUBIN_DIR"
   export STRATA_PREFILL_PROTECT=1
   export STRATA_DIRECT_ROWS=0
   export STRATA_NO_UPDATE_CHECK=1
@@ -261,14 +263,24 @@ for size in "${sizes[@]}"; do
   pids+=("$server")
 
   deadline=$((SECONDS + 1200))
+  server_failed=0
   until curl --noproxy '*' -fs --max-time 2 "http://127.0.0.1:$PORT/health" >/dev/null; do
     if ! kill -0 "$server" 2>/dev/null || (( SECONDS > deadline )); then
       echo "Server failed to become healthy for ctx=$size:" >&2
       tail -n 30 "$dir/server.log" >&2 || true
-      exit 1
+      server_failed=1
+      break
     fi
     sleep 1
   done
+
+  if (( server_failed == 1 )); then
+    printf 'server_failed\n' >"$dir/status.txt"
+    ANY_FAIL=1
+    cleanup
+    echo "Skipped remaining checks for ctx=$size after server failure."
+    continue
+  fi
 
   probe_flags=(
     --port "$PORT"
@@ -282,9 +294,16 @@ for size in "${sizes[@]}"; do
   (( BUDGET_PROBE == 1 )) && probe_flags+=(--budget-probe)
   (( ALLOW_WRONG == 1 )) && probe_flags+=(--allow-wrong-answer)
 
-  "$probe" "${probe_flags[@]}" | tee "$dir/probe.jsonl"
+  probe_rc=0
+  "$probe" "${probe_flags[@]}" | tee "$dir/probe.jsonl" || probe_rc=$?
+  if (( probe_rc == 0 )); then
+    printf 'ok\n' >"$dir/status.txt"
+  else
+    printf 'probe_failed:%d\n' "$probe_rc" >"$dir/status.txt"
+    ANY_FAIL=1
+  fi
   cleanup
-  echo "Completed ctx=$size ($eff_mode)."
+  echo "Completed ctx=$size ($eff_mode, status=$(cat "$dir/status.txt"))."
 done
 
 if command -v python3 >/dev/null 2>&1; then
@@ -305,8 +324,8 @@ ctx_dirs = sorted(
 lines = [
     "# Agent Context Sweep Summary",
     "",
-    "| Window | Mode | Pass | Cold TTFT (s) | Warm TTFT (s) | Cache Reuse (%) | Peak VRAM (MiB) | Max Swap si+so |",
-    "|---:|---|---:|---:|---:|---:|---:|---:|",
+    "| Window | Mode | Pass | Cold TTFT (s) | Warm TTFT (s) | Cache Reuse (%) | Peak VRAM (MiB) | Max Swap si+so | Budget |",
+    "|---:|---|---:|---:|---:|---:|---:|---:|---|",
 ]
 
 recommended = None
@@ -314,8 +333,11 @@ for d in ctx_dirs:
     ctx = int(os.path.basename(d).split("-", 1)[1])
     mode_path = os.path.join(d, "mode.txt")
     mode = open(mode_path, encoding="utf-8").read().strip() if os.path.isfile(mode_path) else "?"
+    status_path = os.path.join(d, "status.txt")
+    status = open(status_path, encoding="utf-8").read().strip() if os.path.isfile(status_path) else ""
 
     trials = []
+    budget_recs = []
     probe_path = os.path.join(d, "probe.jsonl")
     if os.path.isfile(probe_path):
         with open(probe_path, encoding="utf-8") as fh:
@@ -326,9 +348,12 @@ for d in ctx_dirs:
                 rec = json.loads(raw)
                 if rec.get("kind") == "trial":
                     trials.append(rec)
+                elif rec.get("kind") == "budget_probe":
+                    budget_recs.append(rec)
 
     passed = sum(1 for t in trials if t.get("pass") is True)
     total = len(trials)
+    pass_s = "server-fail" if status == "server_failed" else f"{passed}/{total}"
     cold_ttfts = [t["first"]["ttft_s"] for t in trials if isinstance((t.get("first") or {}).get("ttft_s"), (int, float))]
     warm_ttfts = [t["followup"]["ttft_s"] for t in trials if isinstance((t.get("followup") or {}).get("ttft_s"), (int, float))]
     reuses = [t["prompt_cache_reuse_pct"] for t in trials if isinstance(t.get("prompt_cache_reuse_pct"), (int, float))]
@@ -336,6 +361,15 @@ for d in ctx_dirs:
     cold_s = f"{statistics.median(cold_ttfts):.2f}" if cold_ttfts else "-"
     warm_s = f"{statistics.median(warm_ttfts):.2f}" if warm_ttfts else "-"
     reuse_s = f"{statistics.median(reuses):.1f}%" if reuses else "-"
+
+    if budget_recs:
+        b = budget_recs[-1]
+        if b.get("ok") is True:
+            budget_s = "400-ok" if b.get("rejected_with_400") else "200-ok"
+        else:
+            budget_s = "fail"
+    else:
+        budget_s = "-"
 
     peak_vram = None
     gpu_csv = os.path.join(d, "gpu.csv")
@@ -371,12 +405,12 @@ for d in ctx_dirs:
                         pass
     swap_s = str(max_swap) if max_swap is not None else "-"
 
-    lines.append(f"| {ctx} | {mode} | {passed}/{total} | {cold_s} | {warm_s} | {reuse_s} | {vram_s} | {swap_s} |")
+    lines.append(f"| {ctx} | {mode} | {pass_s} | {cold_s} | {warm_s} | {reuse_s} | {vram_s} | {swap_s} | {budget_s} |")
 
     reuse_ok = bool(reuses) and statistics.median(reuses) >= 80.0
     swap_ok = max_swap in (None, 0)
     vram_ok = peak_vram is None or peak_vram <= 3750.0
-    if total > 0 and passed == total and reuse_ok and swap_ok and vram_ok:
+    if status != "server_failed" and total > 0 and passed == total and reuse_ok and swap_ok and vram_ok:
         recommended = ctx
 
 lines.append("")
@@ -385,8 +419,9 @@ lines.append("- Promote a window only if **Pass = 100%**, median warm **Cache Re
 if recommended is not None:
     lines.append(f"- Highest gated window in this sweep: **{recommended}**.")
 else:
-    lines.append("- No window passed all strict accuracy/resource gates in this run (normal for synthetic random weights with `--allow-wrong-answer`).")
+    lines.append("- No window passed all strict accuracy/resource gates in this run.")
 
 print("\n".join(lines))
 PY
 fi
+exit "$ANY_FAIL"
