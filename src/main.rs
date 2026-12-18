@@ -473,6 +473,10 @@ struct Hosting {
     /// leaves].
     #[arg(long)]
     max_tokens: Option<usize>,
+    /// Reject requests if fewer than this many requested output tokens fit in the context.
+    /// Applies to the main inference engine. [default: disabled]
+    #[arg(long)]
+    min_output_tokens: Option<usize>,
     /// Largest HTTP request body in MiB. Saved chats (`/api/chat`, 256 MiB) and sandbox files
     /// (`/api/sandbox/file`, 48 MiB) keep at least their own limits.
     #[arg(long, value_name = "MIB", default_value_t = serve::MAX_BODY >> 20)]
@@ -3887,7 +3891,7 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
                     let _ = tx.send((c, q, i, hold));
                 });
             });
-            let s = Serving { rx: rx.into(), waiting, stop, addr, allowed_hosts, keys, usage, max_tokens: host.max_tokens.unwrap_or(usize::MAX), dir, model: model.clone(), extra,
+            let s = Serving { rx: rx.into(), waiting, stop, addr, allowed_hosts, keys, usage, max_tokens: host.max_tokens.unwrap_or(usize::MAX), min_output_tokens: host.min_output_tokens.unwrap_or(0), dir, model: model.clone(), extra,
                 dl: Default::default(), stats, opts: Default::default(), idle: host.auto_unload.map(Duration::from_secs).into(), asleep: Default::default(), parked: Default::default(), alias: host.alias,
                 slot_dir: host.slot_save_path, routed, base: engine.clone() };
             // The model to load next and the /api/load request waiting for the outcome (none for --model).
@@ -5575,6 +5579,7 @@ struct Serving {
     keys: std::sync::Arc<std::sync::RwLock<serve::Keys>>,
     usage: Option<std::sync::Mutex<std::fs::File>>,
     max_tokens: usize,
+    min_output_tokens: usize,
     dir: PathBuf,
     /// The --model, offered beside the models folder.
     /// `--alias`.
@@ -6948,8 +6953,17 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, l: Option<&mut Lo
                 Ok(c) => c,
                 Err(err) => return send(&mut w, "400 Bad Request", json!({"error": {"message": format!("{err:#}"), "type": "invalid_request_error"}})),
             };
-            let n = room(e, ids.len(), req.max_tokens.unwrap_or(usize::MAX).min(s.max_tokens));
+            let requested = req.max_tokens.unwrap_or(s.max_tokens);
+            let n = room(e, ids.len(), requested.min(s.max_tokens));
+            say!("budget {i}: context={} prompt={} requested={} server_max={} effective={}",
+                e.ctx, ids.len(), requested, s.max_tokens, n);
             if n == 0 { return send(&mut w, "400 Bad Request", json!({"error": {"message": serve::too_long(ids.len(), e.ctx), "type": "invalid_request_error"}})); }
+            let minimum = s.min_output_tokens.min(requested.min(s.max_tokens));
+            if n < minimum {
+                let message = format!("prompt is too long: {} tokens, context size {}, only {n} output tokens available; at least {minimum} required. Reduce the prompt or compact the session.", ids.len(), e.ctx);
+                say!("budget {i}: rejected, minimum_output={minimum}");
+                return send(&mut w, "400 Bad Request", json!({"error": {"message": message, "type": "invalid_request_error"}}));
+            }
             let id = format!("chatcmpl-{i}");
             let chunk = |delta: serde_json::Value, finish: Option<&str>| json!({"id": id, "object": "chat.completion.chunk", "created": created, "model": name,
                 "choices": [{"index": 0, "delta": delta, "finish_reason": finish}]});
@@ -7116,6 +7130,16 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, l: Option<&mut Lo
             let called = calls.is_some() && (whole || stop);
             last.completion_tokens = out.len();
             last.finish = if called { "tool_calls" } else if stop { "stop" } else { "length" }.into();
+            if !called && !stop {
+                let limit = if n == e.ctx.saturating_sub(ids.len()) {
+                    "context"
+                } else if n == s.max_tokens {
+                    "server"
+                } else {
+                    "request"
+                };
+                say!("budget {i}: finish=length limit={limit} generated={}", out.len());
+            }
             let timings = llama_timings(&last);
             log(&last, &experts, &drafts);
             s.stats.lock().unwrap().record(last);
