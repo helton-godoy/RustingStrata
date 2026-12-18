@@ -140,6 +140,7 @@ usable GPU, use `--fast-cpu`. DeepSeek, GLM, Hy4 and Inkling 2 open the GPU by t
 ## Docs
 
 - [USAGE.md](docs/USAGE.md): every command and flag, the chat page, the server API, prompt caching, several GPUs.
+- [OpenCode com Qwen4 em PT-BR](examples/opencode/README.md): perfil local para software e DevOps e testes de streaming e ferramentas.
 - [MODELS.md](docs/MODELS.md): supported models and GGUF types, and the notes for each model.
 - [HOSTING.md](docs/HOSTING.md): running a server for other people.
 - [RPC.md](docs/RPC.md): running the first layers on a GPU in another machine.
