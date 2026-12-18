@@ -68,6 +68,7 @@ são as pareadas de cada campanha. Detalhes e ressalvas estão em
 | [`bench/gtx1650/README.md`](../../bench/gtx1650/README.md) | Scripts, dados brutos, manifests e como reproduzir. |
 | [`docs/swift-qwen4-iq4-xs.md`](../swift-qwen4-iq4-xs.md) | Shards Swift IQ4_XS fixados por SHA-256 e baseline CUDA. |
 | [`examples/opencode/README.md`](../../examples/opencode/README.md) | Perfil OpenCode em PT-BR, reserva de saída e continuidade. |
+| [`docs/LOCAL_AGENT.md`](../LOCAL_AGENT.md) | Agente autônomo nativo em Rust, análise prática da janela de contexto, sweep e tuning Debian/Deepin/Ubuntu. |
 
 ## Uso rápido
 

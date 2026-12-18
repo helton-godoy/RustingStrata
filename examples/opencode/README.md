@@ -77,13 +77,20 @@ STRATA_E2E_OPENCODE=1 python3 tests/opencode_e2e.py -v
 
 O teste inicia o OpenCode num diretório temporário, carrega o perfil, verifica a execução da ferramenta `read` e confere se a resposta reproduziu a linha com um código criado para aquela execução.
 
-## Alternativa em máquinas com pouca memória
+## Agente nativo em Rust (`rustingstrata agent`)
 
-O Swift-Qwen4-35B-A3B `IQ4_XS` usa o mesmo perfil OpenCode e o mesmo alias. Aponte `MODELO_GGUF` para o primeiro shard do Swift. Para reproduzir as condições de hardware e memória documentadas para a GTX 1650 de 4 GiB, use os seguintes ajustes e defina `limit.context` como `16384` no OpenCode.
+Como alternativa mais leve em memória e sem dependências Node.js externas, o binário inclui o subcomando nativo `rustingstrata agent` (ver [`docs/LOCAL_AGENT.md`](../../docs/LOCAL_AGENT.md)). Ele compartilha automaticamente `.opencode/continuity.md` (lendo notas ao iniciar/compactar e espelhando progresso nos marcos de planejamento), usa o mesmo orçamento `--ctx 16384 --max-tokens 3072` e o mesmo servidor `rustingstrata serve --preset examples/opencode/rustingstrata-gtx1650.toml` (ou `bench/gtx1650/scripts/run-qwen4-optimized.sh serve --agent-serve`). Use apenas **um controlador por sessão** no mesmo diretório de trabalho: `opencode` + `opencode_continuity.py` **ou** `rustingstrata agent`.
+
+## Alternativa em máquinas com pouca memória (GTX 1650 4 GiB)
+
+O Swift-Qwen4-35B-A3B `IQ4_XS` e o UD-IQ4_XS usam o mesmo perfil OpenCode e o mesmo alias. Aponte `MODELO_GGUF` para o primeiro shard. Com desktop ativo em 4 GiB de VRAM, `--vram-margin 256` falhou por OOM (`CUDA_ERROR_OUT_OF_MEMORY`) em cargas reais; use **margem de 384 MiB** pelo preset validado [`rustingstrata-gtx1650.toml`](rustingstrata-gtx1650.toml) ou pelo launcher com `--agent-serve`, mantendo `limit.context` em `16384`:
 
 ```sh
-rustingstrata serve --preset examples/opencode/rustingstrata.toml --model "$MODELO_GGUF" \
-  --backend cuda --ctx 16384 --kv q5 --chunk 512 --vram-margin 256 --prefill-cpu --threads 4
+# Opção A: preset dedicado à GTX 1650 (preserva precisão sem requantização densa)
+rustingstrata serve --preset examples/opencode/rustingstrata-gtx1650.toml --model "$MODELO_GGUF"
+
+# Opção B: launcher GTX 1650 com modo agente (--dense-requant q4_0+head padrão; use --quality para desligar)
+MODEL="$MODELO_GGUF" bench/gtx1650/scripts/run-qwen4-optimized.sh serve --agent-serve
 ```
 
-O [benchmark local do Swift](../../docs/swift-qwen4-iq4-xs.md) mede desempenho com prompts de até 2048 tokens. Para decidir qual checkpoint usar como padrão, compare os dois com as mesmas tarefas em PT-BR, ferramentas e orçamento de contexto. Registre acerto do patch, verificações executadas, chamadas válidas e tempo total por tarefa.
+O [benchmark local do Swift](../../docs/swift-qwen4-iq4-xs.md) mede desempenho com prompts de até 2048 tokens e [`docs/LOCAL_AGENT.md`](../../docs/LOCAL_AGENT.md) documenta a análise de janela de contexto e o sweep em `tools/agent-context-sweep.sh`. Para decidir qual checkpoint usar como padrão, compare os dois com as mesmas tarefas em PT-BR, ferramentas e orçamento de contexto. Registre acerto do patch, verificações executadas, chamadas válidas e tempo total por tarefa.

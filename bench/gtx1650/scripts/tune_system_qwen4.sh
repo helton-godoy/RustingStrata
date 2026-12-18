@@ -39,7 +39,20 @@ check_sys() {
     echo "  kernel.io_uring_disabled: $(cat /proc/sys/kernel/io_uring_disabled 2>/dev/null || echo ?)"
     free -h
 
-    echo "=== NVMe ($NVME_DEV) ==="
+    echo "=== Swap & ZRAM ==="
+    if command -v swapon >/dev/null 2>&1; then
+        swapon --show 2>/dev/null || echo "  (none)"
+    fi
+    if command -v zramctl >/dev/null 2>&1; then
+        zramctl 2>/dev/null || true
+    fi
+    local swap_used_mb
+    swap_used_mb=$(awk '/^SwapTotal:/ {t=$2} /^SwapFree:/ {f=$2} END {printf "%d", (t-f)/1024}' /proc/meminfo 2>/dev/null || echo 0)
+    if [ "$swap_used_mb" -gt 512 ] 2>/dev/null; then
+        echo "  [WARN] Swap em uso=${swap_used_mb} MiB; com modelo ~31,7 GB evite pressao de RAM antes de subir o servidor."
+    fi
+
+    echo "=== NVMe ($NVME_DEV & Workspace) ==="
     if [ -d "/sys/block/$NVME_DEV/queue" ]; then
         echo "  scheduler: $(cat "/sys/block/$NVME_DEV/queue/scheduler" 2>/dev/null || echo ?)"
         echo "  nr_requests: $(cat "/sys/block/$NVME_DEV/queue/nr_requests" 2>/dev/null || echo ?)"
@@ -51,10 +64,23 @@ check_sys() {
     if [ -r /sys/module/nvme_core/parameters/default_ps_max_latency_us ]; then
         echo "  nvme_core.default_ps_max_latency_us: $(cat /sys/module/nvme_core/parameters/default_ps_max_latency_us)"
     fi
+    df -h . | sed 's/^/  /'
+    local avail_gb used_pct
+    avail_gb=$(df -BG --output=avail . 2>/dev/null | awk 'NR==2 {gsub(/[^0-9]/,""); print $1}' || echo 0)
+    used_pct=$(df --output=pcent . 2>/dev/null | awk 'NR==2 {gsub(/[^0-9]/,""); print $1}' || echo 0)
+    if [ "${avail_gb:-0}" -lt 30 ] || [ "${used_pct:-0}" -gt 80 ]; then
+        echo "  [WARN] Espaco livre no NVMe baixo (${avail_gb} GiB livres, ${used_pct}% usado); compile testes com CARGO_PROFILE_DEV_DEBUG=0 e limpe target/debug se preciso."
+    fi
 
     echo "=== GPUs ==="
     if command -v nvidia-smi >/dev/null 2>&1; then
-        nvidia-smi --query-gpu=name,persistence_mode,power.limit,clocks.max.sm,clocks.max.memory,memory.used,memory.total,pcie.link.gen.current,pcie.link.width.current --format=csv
+        nvidia-smi --query-gpu=name,persistence_mode,power.limit,clocks.max.sm,clocks.max.memory,memory.used,memory.free,memory.total,pcie.link.gen.current,pcie.link.width.current --format=csv
+        local vram_free_mb
+        vram_free_mb=$(nvidia-smi --query-gpu=memory.free --format=csv,noheader,nounits -i 0 2>/dev/null | head -n1 | tr -d ' ' || echo 4096)
+        if [ "${vram_free_mb:-4096}" -lt 3500 ] 2>/dev/null; then
+            echo "  [WARN] VRAM livre na GTX 1650=${vram_free_mb} MiB (<3500 MiB). Mantenha compositor/browser/IDE na Intel Iris Xe!"
+            nvidia-smi --query-compute-apps=pid,process_name,used_memory --format=csv 2>/dev/null || nvidia-smi 2>/dev/null || true
+        fi
     fi
     if [ -r /sys/class/drm/card0/gt_cur_freq_mhz ]; then
         echo "  Intel Iris Xe gt_cur=$(cat /sys/class/drm/card0/gt_cur_freq_mhz) MHz max=$(cat /sys/class/drm/card0/gt_max_freq_mhz 2>/dev/null || echo ?) MHz boost=$(cat /sys/class/drm/card0/gt_boost_freq_mhz 2>/dev/null || echo ?) MHz"
@@ -67,18 +93,24 @@ check_sys() {
         echo "  [INFO] read_ahead_kb=$ra; for mmap random PLE reads, --apply-root sets 8 KB (not needed when O_DIRECT/io_uring is active)."
     fi
     echo "  [INFO] If NVMe APST causes wakeup spikes when idle >250ms, boot param nvme_core.default_ps_max_latency_us=0 (or engine STRATA_SSD_KEEPALIVE=100) avoids PS3/PS4 latency."
+    echo "  [INFO] Debian/Deepin/Ubuntu persistent config:"
+    echo "    /etc/security/limits.d/99-rustingstrata.conf -> '* soft memlock unlimited' e '* hard memlock unlimited'"
+    echo "    /etc/sysctl.d/99-rustingstrata.conf          -> 'vm.swappiness = 1'"
 }
 
 apply_user() {
     echo "=== Applying Non-Root User Recommendations ==="
     ulimit -l unlimited 2>/dev/null || true
     cat <<'EOF'
-# Source or export these in your inference shell:
+# Source or export these in your inference shell (alinhado ao run-qwen4-optimized.sh):
 export CUDA_DEVICE_ORDER=PCI_BUS_ID
-export STRATA_KV_HOST=all
-export STRATA_DIRECT_ROWS=1
+export STRATA_PREFILL_PROTECT=1
+export STRATA_DIRECT_ROWS=0
+export STRATA_NO_UPDATE_CHECK=1
 export STRATA_SSD_KEEPALIVE=100
 export STRATA_CUDA_TRIM_STACK=1
+# Opt-in apenas para --long-ctx (> 16384 tokens, KV F16 em RAM):
+# export STRATA_KV_HOST=all
 EOF
     echo "User memlock limit: $(ulimit -l)"
 }
