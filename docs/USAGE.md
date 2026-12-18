@@ -368,8 +368,10 @@ flags work with the Qwen-family models only.
 - `--chunk dynamic`: one arena holds the expert pools from its start and the prompt's buffer at its top, so the VRAM a
   prompt does not use stays with the experts (6180 slots resident against 6060 with `--chunk 2048` on a 16 GB card). A
   prompt longer than the buffer hands the coldest experts to a host buffer, page-locked where the backend registers it
-  for writes, and the pools take that VRAM back after it. The buffer costs up to a quarter of the RAM, and that cap is
-  also how far the chunk grows (`STRATA_CHUNK_MIN`/`STRATA_CHUNK_MAX` bound it). A fixed chunk reserves its scratch at
+  for writes, and the pools take that VRAM back after it. The buffer grows into at most a sixteenth of the expert
+  pool, and its host copy costs up to a quarter of the RAM: both caps bound how far the chunk grows
+  (`STRATA_CHUNK_MIN`/`STRATA_CHUNK_MAX` bound it too), so a long prompt does not park most of the resident experts.
+  A fixed chunk reserves its scratch at
   the load and keeps no host copy. With `--vram-margin` set, the arena leaves the margin plus the scratch made after it
   free (QSA buffers, the int8 activation rows of the largest chunk), on every backend. A dense model, a LoRA, `--parallel` above 1, a multi-stream model,
   `STRATA_MAP_EXPERTS`, `STRATA_KV_GROW_MOE` other than `0`, and a load with no RAM for that host buffer keep a fixed

@@ -11,6 +11,16 @@ pub fn step_rows_max() -> usize {
     static N: std::sync::LazyLock<usize> = std::sync::LazyLock::new(|| std::env::var("STRATA_STEP_ROWS").ok().and_then(|v| v.parse().ok()).unwrap_or(STEP_ROWS).clamp(1, TMAX - 1));
     *N
 }
+/// Largest prefill slab a dynamic load may grow to: the resting slab plus a sixteenth of the expert pool in the
+/// arena. A larger prompt buffer parks so many resident experts in host RAM, and stages them back after each
+/// prompt, that bigger chunks lose more than they save (full-mixed on a 4 GiB GTX 1650, built without AVX2: a
+/// 2048-token slab grew 464 MB, parked 267 of 780 slots and prefilled pp2048 at 155 tok/s; a 512-token slab grew
+/// 66 MB, parked 35 and reached 273-277. An eighth of the pool let the cap reach 931 tokens, three 768-token passes
+/// for pp2048, and lost 55 tok/s against the resting slab's doubling).
+fn dynamic_prefill_slab_budget(arena_bytes: usize, rest: usize) -> Option<usize> {
+    (arena_bytes > rest + (64 << 20)).then(|| (rest + (arena_bytes - rest) / 16).min(arena_bytes - rest))
+}
+
 /// Lazily grown scratch that does not depend on the model's shapes: the CUDA gemmd slot (16 MiB) and split-K slot (16 MiB).
 const LAZY_FIXED: usize = 32 << 20;
 
@@ -1716,7 +1726,7 @@ impl<'a> GpuModel<'a> {
         let pf_slab_rest = prefill::Scratch::slab_bytes(m, pf_min);
         let (free_vram, total_vram) = gpu.mem_info()?;
         let small_vram = total_vram <= 6 << 30;
-        let mut auto_cap = auto.map_or(ctx, |(_, cap)| if cap == 0 { ctx } else { cap.min(ctx) }).max(pf_min);
+        let user_cap = auto.map_or(ctx, |(_, cap)| if cap == 0 { ctx } else { cap.min(ctx) }).max(pf_min);
         let kv_stage_sizes = if std::env::var_os("STRATA_HA_NO_STAGE").is_none() {
             layers.iter().enumerate().filter(|(il, _)| crate::host_attn::on_host(range.start + il))
                 .filter_map(|(_, l)| match &l.mixer {
@@ -1754,23 +1764,35 @@ impl<'a> GpuModel<'a> {
             dense + 2 * nattn * ctx * d.n_head_kv * d.head_dim * 2 + prefill::Scratch::bytes_for(dm, &*gpu, 4096.min(ctx))
         });
         let mut held = 0;
+        let pf_max;
         let arena_bytes = if auto.is_some() && c.is_moe() && m.loras.is_empty() {
-            loop {
-                let (reserve, extras) = reserves(auto_cap);
-                held = reserve;
-                let room = free_vram.saturating_sub(reserve + extras + draft_reserve);
-                if !small_vram || auto_cap <= pf_min
-                    || room > pf_slab_rest + prefill::Scratch::slab_bytes(m, auto_cap).max(64 << 20) {
-                    break room;
+            let eval = |cap: usize| {
+                let (reserve, extras) = reserves(cap);
+                (free_vram.saturating_sub(reserve + extras + draft_reserve), reserve)
+            };
+            // Largest chunk whose slab fits the growth budget at the reserves that chunk itself needs. More chunk
+            // needs both a bigger slab and more scratch (leaving less room), so feasibility is monotone and a binary
+            // search finds the largest such chunk instead of the old halving loop that sized reserves for the user cap.
+            let (mut lo, mut hi, mut best) = (pf_min, user_cap, pf_min);
+            while lo <= hi {
+                let mid = lo + (hi - lo) / 2;
+                let (room, _) = eval(mid);
+                let fits = dynamic_prefill_slab_budget(room, pf_slab_rest)
+                    .is_some_and(|budget| prefill::Scratch::slab_bytes(m, mid) <= budget);
+                if fits {
+                    best = mid;
+                    lo = mid + 1;
+                } else {
+                    hi = mid.saturating_sub(1);
                 }
-                auto_cap = (auto_cap / 2).max(pf_min);
             }
-        } else { 0 };
-        let pf_max = match auto {
-            Some(_) if arena_bytes > pf_slab_rest + (64 << 20) => {
-                prefill::Scratch::fit_chunk(m, arena_bytes - pf_slab_rest, pf_min, auto_cap.max(pf_min))
-            }
-            _ => pf_min,
+            let (room, reserve) = eval(best);
+            held = reserve;
+            pf_max = best;
+            room
+        } else {
+            pf_max = pf_min;
+            0
         };
         // Hyper-connection prefill scratch is ~4x larger a token, so a large chunk leaves fewer expert slots: qwen4exp at
         // 943 tokens (warm) prefills 447 tok/s with 1024, 347 with 4096. Long prompts gain (each chunk restages the experts
@@ -5990,6 +6012,17 @@ mod tests {
         assert_eq!(split_ends(&[12.0, 28.0], 40), [0, 12, 40]);
         assert_eq!(split_ends(&[7.0, 13.0, 21.0], 41), [0, 7, 20, 41]);
         assert_eq!(split_ends(&[30.0, 70.0], 48), [0, 14, 48]);
+    }
+
+    /// A dynamic prefill buffer may grow only into a sixteenth of the expert pool, so a long prompt cannot park
+    /// most of the resident experts in host RAM (the 2048-token regression on a 4 GiB card).
+    #[test]
+    fn dynamic_prefill_growth_takes_at_most_a_sixteenth_of_the_pool() {
+        let rest = 66 << 20;
+        assert_eq!(super::dynamic_prefill_slab_budget(rest + (64 << 20), rest), None);
+        let arena = 1395 << 20;
+        let budget = super::dynamic_prefill_slab_budget(arena, rest).unwrap();
+        assert_eq!(budget, rest + (arena - rest) / 16);
     }
 
     /// A split part pays for its own layers; only the last part pays for the output head. Counting the whole model
