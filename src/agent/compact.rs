@@ -1,4 +1,3 @@
-#![allow(dead_code)]
 //! Four-stage KV-cache-friendly compaction and seamless handoff signaling.
 //! Keeps the fixed prefix byte-identical between compactions so server KV prefix cache hits stay high,
 //! prunes stale verbose tool outputs before touching dialogue turns, uses plan-anchored LLM summarization

@@ -1,4 +1,3 @@
-#![allow(dead_code)]
 //! Three-tier pure-Rust memory engine with code-aware BM25 retrieval,
 //! file-fingerprint stale invalidation, atomic persistence, and OpenCode continuity bridging.
 
@@ -341,7 +340,11 @@ impl MemoryStore {
         let mut docs = Vec::new();
         for f in &self.project.entries {
             let fresh = f.check_freshness(root);
-            let stale_tag = if fresh { "" } else { " [stale: file changed]" };
+            let stale_tag = if fresh {
+                String::new()
+            } else {
+                format!(" [stale: file changed] ({})", f.stale_files(root).join(", "))
+            };
             let raw = format!("{} {} {}{}", f.key, f.category, f.text, stale_tag);
             let tokens = tokenize_code(&format!("{} {} {}", f.key, f.category, f.text));
             let mut tf = HashMap::new();
@@ -589,9 +592,12 @@ pub fn create_private_dir(path: &Path) -> Result<()> {
 }
 
 pub fn write_atomic_private(path: &Path, bytes: &[u8]) -> Result<()> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
     let parent = path.parent().context("missing parent dir")?;
+    let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
     let tmp = parent.join(format!(
-        ".tmp-{}-{}.json",
+        ".tmp-{}-{}-{seq}.json",
         std::process::id(),
         now_unix()
     ));

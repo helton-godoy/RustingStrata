@@ -1,4 +1,3 @@
-#![allow(dead_code)]
 //! Dependency-aware DAG task planner with Plan-Anchored Compaction digests,
 //! Reflexion failure tracking, phase-driven reasoning effort routing, and post-edit verification gates.
 
