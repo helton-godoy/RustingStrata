@@ -8,3 +8,10 @@
 /docs/LOOP_LOG.md
 /docs/superpowers/
 /DeepSeekAndGLMOptimizePlan.md
+
+# Caches e artefatos locais das otimizações Qwen4/GTX 1650
+__pycache__/
+*.pyc
+.bench_cache/
+bench/gtx1650/runs/
+bench/gtx1650/scripts/hw_ceiling_probe

@@ -1,0 +1,18 @@
+{
+  "host": {
+    "rows": 287,
+    "vocab": 4096,
+    "top1_matches": 287,
+    "max_abs_logprob": 0,
+    "mse_logprob": 0.0,
+    "mean_kl_nats": 0.0
+  },
+  "requant": {
+    "rows": 287,
+    "vocab": 4096,
+    "top1_matches": 104,
+    "max_abs_logprob": 0.3733880954023334,
+    "mse_logprob": 0.0025382870866897,
+    "mean_kl_nats": 0.0012687174916493997
+  }
+}

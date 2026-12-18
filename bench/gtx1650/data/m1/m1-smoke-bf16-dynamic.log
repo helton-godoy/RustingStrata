@@ -1,0 +1,24 @@
+[19:05:20] warning: this binary was built without AVX2 but this CPU has it: CPU work is about 10x slower. Rebuild with RUSTFLAGS="-C target-cpu=native" (or x86-64-v3), or use a release binary.
+[19:05:20] reading 22717 MB of full-bench-00001-of-00002.gguf into the page cache in the background
+[19:05:21] cuda device 0: NVIDIA GeForce GTX 1650, sm_75 (Turing, CUDA-core FMA)
+[19:05:21] note: not calibrated on this machine, the defaults are used. Run `rustingstrata calibrate --model /home/helton/git/inference_engine/.bench_cache/full-bench-00001-of-00002.gguf` once to tune them.
+[19:05:21] STRP expert profile: /home/helton/git/inference_engine/Strata/terminal/data/qwen4_strp_ranks.bin
+[19:05:26] prefill host cache: 993 MB of RAM reserved, page-locked (0.5 s)
+[19:05:26] --chunk dynamic: arena 1394 MB of VRAM (expert pool 1316 MB; 599 MB kept outside it for the attention buffers of a deep pass), host cache 993 MB of RAM reserved; VRAM 638 MB free
+[19:05:26] GPU memory: 3071 MB for weights and state (KV 110 MB for 16384 tokens, prefill 107 MB); plus 780 of 10240 experts on the GPU in 1316 MB
+[19:05:26] dense requant Q4_0: 3092.8 MiB smaller uploaded weights
+[19:05:26] prefill chunk: dynamic, 256 tokens at rest and up to 4096 for a prompt (STRATA_CHUNK_MIN/MAX bound it)
+[19:05:26] settings: ctx 16384, kv q5, chunk 256 (flag), mtp 0 (flag), short 32 (default), threads 4 (flag), cache-ram 4096 MB
+[19:05:26] expert slots for the prefill buffer: 33 out (the slab is covered) at 3.3 GB/s, 0 back (the pool strip is full) at 0.0 GB/s; 55 of 993 MB of host copies in use; pools end 1 MB below the slab
+[19:05:26] prefill buffer: 512 tokens, 132 MB at 0x3b4b74270; expert slots 747; VRAM 561 MB free (21 ms)
+[19:05:30] expert slots for the prefill buffer: 0 out (the slab is covered) at 0.0 GB/s, 33 back (no host copy for that pool) at 3.1 GB/s; 0 of 993 MB of host copies in use; pools end 11 MB below the slab
+[19:05:30] prefill buffer: 256 tokens, 66 MB at 0x3b8db5270; expert slots 780; VRAM 554 MB free (20 ms)
+pp    512: prefill 136.4 (136.4-136.4) tok/s | tg 64: decode 37.5 (37.5-37.5) tok/s
+[19:05:32] expert traffic: 540.0 MB/token -> 21.2 GB/s at 37.5 tok/s
+[19:05:32] expert slots for the prefill buffer: 268 out (the slab is covered) at 3.1 GB/s, 0 back (the pool strip is full) at 0.0 GB/s; 452 of 993 MB of host copies in use; pools end 0 MB below the slab
+[19:05:32] prefill buffer: 2048 tokens, 530 MB at 0x39bdee270; expert slots 512; VRAM 543 MB free (158 ms)
+[19:05:37] expert slots for the prefill buffer: 0 out (the slab is covered) at 0.0 GB/s, 268 back (no host copy for that pool) at 3.1 GB/s; 0 of 993 MB of host copies in use; pools end 11 MB below the slab
+[19:05:37] prefill buffer: 256 tokens, 66 MB at 0x3b8db5270; expert slots 780; VRAM 522 MB free (156 ms)
+pp   2048: prefill 349.2 (349.2-349.2) tok/s | tg 64: decode 39.9 (39.9-39.9) tok/s
+[19:05:39] expert traffic: 540.0 MB/token -> 22.6 GB/s at 39.9 tok/s
+[19:05:39] expert hit rate 97.9% (845 misses), cache swaps 569

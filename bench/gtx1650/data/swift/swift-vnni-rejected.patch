@@ -1,0 +1,71 @@
+diff --git a/src/cpu_moe.rs b/src/cpu_moe.rs
+index a2f38138..679649ce 100644
+--- a/src/cpu_moe.rs
++++ b/src/cpu_moe.rs
+@@ -1165,6 +1165,15 @@ mod avx2 {
+         out
+     }
+ 
++    // VNNI's non-saturating word dot preserves the AVX2 lane sums and their FMA order.
++    #[inline(always)]
++    unsafe fn iq4xs_accumulate(sum: __m256i, pairs: __m256i, scales: __m256i) -> __m256i {
++        #[cfg(all(target_feature = "avx512vnni", target_feature = "avx512vl"))]
++        unsafe { _mm256_dpwssd_epi32(sum, pairs, scales) }
++        #[cfg(not(all(target_feature = "avx512vnni", target_feature = "avx512vl")))]
++        unsafe { _mm256_add_epi32(sum, _mm256_madd_epi16(pairs, scales)) }
++    }
++
+     #[inline(always)]
+     pub(crate) fn dot_iq4xs_packed(row: &[u8], xq: &[Iq4XsQ8]) -> f32 {
+         unsafe {
+@@ -1185,8 +1194,8 @@ mod avx2 {
+                     let p16_lo = _mm256_maddubs_epi16(_mm256_abs_epi8(w_lo), _mm256_sign_epi8(q_lo, w_lo));
+                     let p16_hi = _mm256_maddubs_epi16(_mm256_abs_epi8(w_hi), _mm256_sign_epi8(q_hi, w_hi));
+                     let sc = _mm256_shuffle_epi8(sc_all, pm[p]);
+-                    sumi_lo = _mm256_add_epi32(sumi_lo, _mm256_madd_epi16(p16_lo, sc));
+-                    sumi_hi = _mm256_add_epi32(sumi_hi, _mm256_madd_epi16(p16_hi, sc));
++                    sumi_lo = iq4xs_accumulate(sumi_lo, p16_lo, sc);
++                    sumi_hi = iq4xs_accumulate(sumi_hi, p16_hi, sc);
+                 }
+                 let sumi = iq4xs_merge_lanes(sumi_lo, sumi_hi);
+                 acc = _mm256_fmadd_ps(ds(b, y.d), _mm256_cvtepi32_ps(sumi), acc);
+@@ -1229,8 +1238,8 @@ mod avx2 {
+                     let p0_lo = _mm256_maddubs_epi16(_mm256_abs_epi8(w0_lo), _mm256_sign_epi8(q_lo, w0_lo));
+                     let p0_hi = _mm256_maddubs_epi16(_mm256_abs_epi8(w0_hi), _mm256_sign_epi8(q_hi, w0_hi));
+                     let sc0 = _mm256_shuffle_epi8(sc0_all, mask);
+-                    sumi0_lo = _mm256_add_epi32(sumi0_lo, _mm256_madd_epi16(p0_lo, sc0));
+-                    sumi0_hi = _mm256_add_epi32(sumi0_hi, _mm256_madd_epi16(p0_hi, sc0));
++                    sumi0_lo = iq4xs_accumulate(sumi0_lo, p0_lo, sc0);
++                    sumi0_hi = iq4xs_accumulate(sumi0_hi, p0_hi, sc0);
+ 
+                     let bits1 = _mm256_loadu_si256(b1.as_ptr().add(8 + 32 * p) as *const __m256i);
+                     let w1_lo = _mm256_shuffle_epi8(values, _mm256_and_si256(bits1, m4));
+@@ -1238,8 +1247,8 @@ mod avx2 {
+                     let p1_lo = _mm256_maddubs_epi16(_mm256_abs_epi8(w1_lo), _mm256_sign_epi8(q_lo, w1_lo));
+                     let p1_hi = _mm256_maddubs_epi16(_mm256_abs_epi8(w1_hi), _mm256_sign_epi8(q_hi, w1_hi));
+                     let sc1 = _mm256_shuffle_epi8(sc1_all, mask);
+-                    sumi1_lo = _mm256_add_epi32(sumi1_lo, _mm256_madd_epi16(p1_lo, sc1));
+-                    sumi1_hi = _mm256_add_epi32(sumi1_hi, _mm256_madd_epi16(p1_hi, sc1));
++                    sumi1_lo = iq4xs_accumulate(sumi1_lo, p1_lo, sc1);
++                    sumi1_hi = iq4xs_accumulate(sumi1_hi, p1_hi, sc1);
+                 }
+                 acc0 = _mm256_fmadd_ps(ds(b0, y.d), _mm256_cvtepi32_ps(iq4xs_merge_lanes(sumi0_lo, sumi0_hi)), acc0);
+                 acc1 = _mm256_fmadd_ps(ds(b1, y.d), _mm256_cvtepi32_ps(iq4xs_merge_lanes(sumi1_lo, sumi1_hi)), acc1);
+@@ -1280,7 +1289,7 @@ mod avx2 {
+                         for k in 0..T {
+                             let q0 = _mm256_loadu_si256(xq[k].get_unchecked(i).qs.as_ptr().add(64 * p) as *const __m256i);
+                             let p16 = _mm256_maddubs_epi16(aw0, _mm256_sign_epi8(q0, w0));
+-                            sumi[k] = _mm256_add_epi32(sumi[k], _mm256_madd_epi16(p16, sc0));
++                            sumi[k] = iq4xs_accumulate(sumi[k], p16, sc0);
+                         }
+                     }
+                     {
+@@ -1289,7 +1298,7 @@ mod avx2 {
+                         for k in 0..T {
+                             let q1 = _mm256_loadu_si256(xq[k].get_unchecked(i).qs.as_ptr().add(64 * p + 32) as *const __m256i);
+                             let p16 = _mm256_maddubs_epi16(aw1, _mm256_sign_epi8(q1, w1));
+-                            sumi[k] = _mm256_add_epi32(sumi[k], _mm256_madd_epi16(p16, sc1));
++                            sumi[k] = iq4xs_accumulate(sumi[k], p16, sc1);
+                         }
+                     }
+                 }

@@ -1,0 +1,19 @@
+[09:22:40] reading 19565 MB of Swift-Qwen4-35B-A3B-IQ4_XS-00001-of-00002.gguf into the page cache in the background
+[09:22:41] cuda device 0: NVIDIA GeForce GTX 1650, sm_75 (Turing, CUDA-core FMA)
+[09:22:41] note: not calibrated on this machine, the defaults are used. Run `rustingstrata calibrate --model /home/helton/git/inference_engine/.bench_cache/Swift-Qwen4-660ec6cb/IQ4_XS/Swift-Qwen4-35B-A3B-IQ4_XS-00001-of-00002.gguf` once to tune them.
+[09:22:42] expert profile: /home/helton/git/inference_engine/.bench_cache/runs/swift-cache-candidate-cold-dynamic-5/rusting_strata/profile-qwen4exp-40x256-37f742a3e57f0f66.f32 (none yet: written when the run ends)
+[09:22:42] prefill host cache: 47 MB of RAM reserved, page-locked (0.0 s)
+[09:22:42] --chunk dynamic: arena 820 MB of VRAM (expert pool 747 MB; 519 MB kept outside it for the attention buffers of a deep pass), host cache 47 MB of RAM reserved; VRAM 569 MB free
+[09:22:42] bus probe: DMA 2.59 GB/s alone, 1.52 GB/s contended, 35.22 GB/s joint (DMA||CPU)
+[09:22:42] GPU memory: 3120 MB for weights and state (KV 110 MB for 16384 tokens, prefill 116 MB); plus 460 of 10240 experts on the GPU in 748 MB
+[09:22:42] prefill chunk: dynamic, 256 tokens at rest and up to 438 for a prompt (STRATA_CHUNK_MIN/MAX bound it)
+[09:22:42] settings: ctx 16384, kv q5, chunk 256 (flag), mtp 0 (flag), short 32 (default), threads 4 (flag), cache-ram 4096 MB
+pp    512: prefill 141.5 (141.5-141.5) tok/s | tg 64: decode 30.4 (30.4-30.4) tok/s
+[09:22:48] expert traffic: 520.0 MB/token -> 16.6 GB/s at 30.4 tok/s
+[09:22:48] expert slots for the prefill buffer: 25 out (the slab is covered) at 3.1 GB/s, 0 back (the pool strip is full) at 0.0 GB/s; 40 of 47 MB of host copies in use; pools end 0 MB below the slab
+[09:22:48] prefill buffer: 438 tokens, 113 MB at 0x3ba70bb00; expert slots 435; VRAM 499 MB free (18 ms)
+[09:22:57] expert slots for the prefill buffer: 0 out (the slab is covered) at 0.0 GB/s, 25 back (no host copy for that pool) at 3.0 GB/s; 0 of 47 MB of host copies in use; pools end 7 MB below the slab
+[09:22:57] prefill buffer: 256 tokens, 66 MB at 0x3bd625e60; expert slots 460; VRAM 497 MB free (16 ms)
+pp   2048: prefill 219.8 (219.8-219.8) tok/s | tg 64: decode 31.3 (31.3-31.3) tok/s
+[09:23:00] expert traffic: 520.0 MB/token -> 17.1 GB/s at 31.3 tok/s
+[09:23:00] expert hit rate 47.5% (21494 misses), cache swaps 585

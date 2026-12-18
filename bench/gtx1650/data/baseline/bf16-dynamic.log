@@ -1,0 +1,18 @@
+[18:54:31] warning: this binary was built without AVX2 but this CPU has it: CPU work is about 10x slower. Rebuild with RUSTFLAGS="-C target-cpu=native" (or x86-64-v3), or use a release binary.
+[18:54:31] reading 22717 MB of full-bench-00001-of-00002.gguf into the page cache in the background
+[18:54:31] cuda device 0: NVIDIA GeForce GTX 1650, sm_75 (Turing, CUDA-core FMA)
+[18:54:31] note: not calibrated on this machine, the defaults are used. Run `rustingstrata calibrate --model /home/helton/git/inference_engine/.bench_cache/full-bench-00001-of-00002.gguf` once to tune them.
+[18:54:32] VRAM: a 16 MiB buffer uses part of the 256 MiB --vram-margin (264 MiB free)
+[18:54:33] prefill buffer for 16384 tokens leaves too little VRAM, loading again with 8192 (STRATA_CHUNK_MAX bounds it): out of memory: 32 MiB requested with 131 MiB of VRAM free would cut into the 256 MiB --vram-margin
+[18:54:33] cuda device 0: NVIDIA GeForce GTX 1650, sm_75 (Turing, CUDA-core FMA)
+[18:54:34] prefill buffer for 8192 tokens leaves too little VRAM, loading again with 4096 (STRATA_CHUNK_MAX bounds it): out of memory: 32 MiB requested with 131 MiB of VRAM free would cut into the 256 MiB --vram-margin
+[18:54:34] cuda device 0: NVIDIA GeForce GTX 1650, sm_75 (Turing, CUDA-core FMA)
+[18:54:36] prefill buffer for 4096 tokens leaves too little VRAM, loading again with 2048 (STRATA_CHUNK_MAX bounds it): out of memory: 32 MiB requested with 131 MiB of VRAM free would cut into the 256 MiB --vram-margin
+[18:54:36] cuda device 0: NVIDIA GeForce GTX 1650, sm_75 (Turing, CUDA-core FMA)
+[18:54:37] prefill buffer for 2048 tokens leaves too little VRAM, loading again with 1024 (STRATA_CHUNK_MAX bounds it): out of memory: 32 MiB requested with 131 MiB of VRAM free would cut into the 256 MiB --vram-margin
+[18:54:37] cuda device 0: NVIDIA GeForce GTX 1650, sm_75 (Turing, CUDA-core FMA)
+[18:54:39] prefill buffer for 1024 tokens leaves too little VRAM, loading again with 512 (STRATA_CHUNK_MAX bounds it): out of memory: 32 MiB requested with 131 MiB of VRAM free would cut into the 256 MiB --vram-margin
+[18:54:39] cuda device 0: NVIDIA GeForce GTX 1650, sm_75 (Turing, CUDA-core FMA)
+[18:54:40] prefill buffer for 512 tokens leaves too little VRAM, loading again with 256 (STRATA_CHUNK_MAX bounds it): out of memory: 32 MiB requested with 131 MiB of VRAM free would cut into the 256 MiB --vram-margin
+[18:54:40] cuda device 0: NVIDIA GeForce GTX 1650, sm_75 (Turing, CUDA-core FMA)
+[18:54:42] error: loading the model onto the GPU failed (if VRAM ran out: lower --ctx, add --kv q8, or close programs using VRAM): out of memory: 32 MiB requested with 131 MiB of VRAM free would cut into the 256 MiB --vram-margin

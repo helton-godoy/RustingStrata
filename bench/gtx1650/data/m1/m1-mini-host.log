@@ -1,0 +1,21 @@
+[19:04:53] warning: this binary was built without AVX2 but this CPU has it: CPU work is about 10x slower. Rebuild with RUSTFLAGS="-C target-cpu=native" (or x86-64-v3), or use a release binary.
+[19:04:53] reading 42 MB of mini-00001-of-00002.gguf into the page cache in the background
+[19:04:54] CUDA context stack limit: 512 bytes
+[19:04:54] CUDA context printf limit: 262144 bytes
+[19:04:54] CUDA context heap limit: 4194304 bytes
+[19:04:54] cuda device 0: NVIDIA GeForce GTX 1650, sm_75 (Turing, CUDA-core FMA)
+[19:04:54] cuda device 0: TU11x native __dp4a prefill GEMM + f16x2 prefill attention enabled
+[19:04:54] cuda shared memory: opt-in 65536 B per block, attn_decode_gqa*: 2112 B static, dynamic max 63424 B, carveout default
+[19:04:54] cuda shared memory: opt-in 65536 B per block, attn_prefill_*: 128 B static, dynamic max 53760 B, carveout default
+[19:04:54] cuda shared memory: opt-in 65536 B per block, attn_prefill_gather: 0 B static, dynamic max default (48 KiB), carveout default
+[19:04:54] cuda shared memory: opt-in 65536 B per block, gemvn_*: 8192 B static, dynamic max 65536 B, carveout default
+[19:04:54] cuda shared memory: opt-in 65536 B per block, ink_attn_prefill_128_wm: 0 B static, dynamic max 58368 B, carveout default
+[19:04:54] cuda shared memory: opt-in 65536 B per block, mla_attn*: 0 B static, dynamic max 65536 B, carveout default
+[19:04:54] note: not calibrated on this machine, the defaults are used. Run `rustingstrata calibrate --model .bench_cache/mini-00001-of-00002.gguf` once to tune them.
+[19:04:54] output head: 4 MiB in mapped host memory
+[19:04:54] GPU memory: 40 MB for weights and state (KV 4 MB for 4096 tokens, prefill 9 MB); plus 64 of 64 experts on the GPU in 14 MB
+[19:04:54] expert traffic: 0.8 MB per layer active set (top-4), 3.4 MB per token over 4 MoE layers
+[19:04:54] settings: ctx 4096, kv f16, chunk 64 (flag), mtp 0 (flag), short 32 (default), threads 4 (flag), cache-ram 4096 MB
+[19:04:54] expert hit rate 100.0% (0 misses), cache swaps 0
+[19:04:54] worker busy 0.0 µs/token, worker stalls 0
+[19:04:54] mailbox traffic: 0 GPU writes, 0 host routing reads (fast path on, 64/64 experts resident)

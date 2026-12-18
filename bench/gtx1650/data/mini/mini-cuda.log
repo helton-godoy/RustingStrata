@@ -1,0 +1,11 @@
+[18:37:55] warning: this binary was built without AVX2 but this CPU has it: CPU work is about 10x slower. Rebuild with RUSTFLAGS="-C target-cpu=native" (or x86-64-v3), or use a release binary.
+[18:37:55] reading 42 MB of mini-00001-of-00002.gguf into the page cache in the background
+[18:37:56] cuda device 0: NVIDIA GeForce GTX 1650, sm_75 (Turing, CUDA-core FMA)
+[18:37:56] compiling CUDA kernels for sm_75 with NVRTC 13.5 (first run only)
+[18:42:06] note: not calibrated on this machine, the defaults are used. Run `rustingstrata calibrate --model .bench_cache/mini-00001-of-00002.gguf` once to tune them.
+[18:42:06] GPU memory: 49 MB for weights and state (KV 4 MB for 4096 tokens, prefill 14 MB); plus 64 of 64 experts on the GPU in 14 MB
+[18:42:06] settings: ctx 4096, kv f16, chunk 64 (flag), mtp 0 (default), short 32 (default), threads 4 (flag), cache-ram 4096 MB
+
+[18:42:06] prompt 13 tok 1838.46 tok/s | gen 8 tok 1096.12 tok/s
+[18:42:06] experts on the CPU: 0.0% of the gen time
+[18:42:06] expert hit rate 100.0% (0 misses), cache swaps 0

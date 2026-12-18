@@ -1,0 +1,31 @@
+=== CPU RAM Streaming Bandwidth (256 MiB buffer) ===
+  1 thr AVX-512 (pinned 0, nohuge) :  17.26 GB/s
+  2 thr AVX-512 (pinned 0..1, huge):  28.54 GB/s
+  3 thr AVX-512 (pinned 0..2, huge):  31.30 GB/s
+  4 thr AVX-512 (pinned 0..3, nohg):  33.43 GB/s
+  4 thr AVX-512 (pinned 0..3, huge):  32.64 GB/s
+  4 thr AVX2    (pinned 0..3, huge):  34.58 GB/s
+  4 thr AVX-512 (unpinned, huge)   :  21.07 GB/s
+  8 thr AVX-512 (unpinned, huge)   :  29.09 GB/s
+
+=== GTX 1650 Mobile CUDA Ceilings ===
+  GPU: NVIDIA GeForce GTX 1650 (cc 7.5, 14 SMs, 3.63 GiB VRAM)
+  GDDR6 D2D Copy BW (256 MiB x2)   : 174.60 GB/s
+  GTX 1650 FP16 FMA peak           :   4.92 TFLOPS
+  GTX 1650 INT8 DP4A peak          :   9.80 TOPS
+  PCIe Gen3 x4 H2D / D2H (pinned)  :   2.79 /   3.27 GB/s
+
+=== Concurrent DMA || CPU Shared-Bus Contention ===
+  DMA || 3 CPU pinned AVX-512: CPU=36.31 GB/s, DMA=2.85 GB/s, B_joint=39.17 GB/s (DMA slowdown=-2.1%)
+  DMA || 4 CPU pinned AVX-512: CPU=33.60 GB/s, DMA=2.71 GB/s, B_joint=36.32 GB/s (DMA slowdown=2.9%)
+
+=== 20-second Combined CPU AVX-512 + GPU Thermal Check ===
+  [t=0s] CPU0..3 MHz: 3999 4000 4000 4000 | 1785 MHz, 6000 MHz, 48, 18.94 W
+  [t=10s] CPU0..3 MHz: 3901 4000 4000 4000 | 1785 MHz, 6000 MHz, 51, 19.64 W
+  [t=20s] CPU0..3 MHz: 3999 3943 3688 4000 | 1785 MHz, 6000 MHz, 53, 20.18 W
+
+=== NVMe 16x 4KB Random Read Burst Probe (.bench_cache/nvme_probe.bin) ===
+  seq O_DIRECT pread        : median =   885.3 us/16-read burst (  18074 IOPS), p95 =   972.9 us
+  16-thr O_DIRECT pread     : median =   342.7 us/16-read burst (  46686 IOPS), p95 =   477.9 us
+  io_uring O_DIRECT (1 sys) : median =   226.1 us/16-read burst (  70758 IOPS), p95 =   299.1 us
+  mmap MADV_RANDOM+NOHUGE   : median =     1.0 us/16-read burst (16649366 IOPS), p95 =    40.9 us

@@ -1,0 +1,15 @@
+[19:15:08] warning: this binary was built without AVX2 but this CPU has it: CPU work is about 10x slower. Rebuild with RUSTFLAGS="-C target-cpu=native" (or x86-64-v3), or use a release binary.
+[19:15:08] reading 20640 MB of full-mixed-00001-of-00002.gguf into the page cache in the background
+[19:15:08] cuda device 0: NVIDIA GeForce GTX 1650, sm_75 (Turing, CUDA-core FMA)
+[19:15:09] note: not calibrated on this machine, the defaults are used. Run `rustingstrata calibrate --model /home/helton/git/inference_engine/.bench_cache/full-mixed-00001-of-00002.gguf` once to tune them.
+[19:15:09] --chunk dynamic: the 0 MB left after the margin and the attention buffers hold no arena with a prefill buffer; this load runs a fixed chunk
+[19:15:09] prefill buffer: out of memory: 1060 MiB requested with 1013 MiB of VRAM free would cut into the 256 MiB --vram-margin; the chunk stays 256
+[19:15:09] expert profile: /home/helton/git/inference_engine/.bench_cache/runs/m1-a-dynamic-4/rusting_strata/profile-qwen4exp-40x256-882.f32 (none yet: written when the run ends)
+[19:15:10] GPU memory: 2765 MB for weights and state (KV 110 MB for 16384 tokens, prefill 147 MB); plus 330 of 10240 experts on the GPU in 557 MB
+[19:15:10] prefill chunk: dynamic was dropped, this load runs a 256 token chunk
+[19:15:10] settings: ctx 16384, kv q5, chunk 256 (flag), mtp 0 (flag), short 32 (default), threads 4 (flag), cache-ram 4096 MB
+pp    512: prefill 114.8 (114.8-114.8) tok/s | tg 64: decode 25.8 (25.8-25.8) tok/s
+[19:15:17] expert traffic: 540.0 MB/token -> 14.6 GB/s at 25.8 tok/s
+pp   2048: prefill 190.3 (190.3-190.3) tok/s | tg 64: decode 29.0 (29.0-29.0) tok/s
+[19:15:30] expert traffic: 540.0 MB/token -> 16.4 GB/s at 29.0 tok/s
+[19:15:30] expert hit rate 91.3% (3558 misses), cache swaps 364

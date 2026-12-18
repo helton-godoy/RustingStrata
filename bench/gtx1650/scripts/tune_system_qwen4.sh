@@ -1,0 +1,149 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Reversible Linux system optimization & diagnostic script for Qwen4-35B-A3B
+# Hardware: Intel i5-11300H + GTX 1650 Mobile (4GB) + Intel Iris Xe + 32GB RAM + NVMe
+#
+# Modes:
+#   --check       Read-only audit of all OS, CPU, memory, NVMe, and GPU knobs
+#   --apply-user  Apply non-root user/process recommendations (prints tuned env vars)
+#   --apply-root  Apply system-wide kernel/NVMe/GPU optimizations with backup for --revert
+#   --revert      Restore previous root sysctl/NVMe values saved by --apply-root
+
+BACKUP_DIR="${XDG_STATE_HOME:-$HOME/.local/state}/qwen4_opt_backup"
+NVME_DEV="${QWEN4_NVME_DEV:-nvme0n1}"
+
+usage() {
+    cat <<EOF
+Usage: $0 [--check | --apply-user | --apply-root | --revert]
+EOF
+}
+
+check_sys() {
+    echo "=== CPU & Scheduling ==="
+    echo "Cores online: $(nproc) (physical cores on i5-11300H: 0,1,2,3; SMT siblings: 4,5,6,7)"
+    for c in /sys/devices/system/cpu/cpu[0-3]; do
+        [ -d "$c/cpufreq" ] || continue
+        echo "  $(basename "$c"): gov=$(cat "$c/cpufreq/scaling_governor" 2>/dev/null || echo ?) cur=$(cat "$c/cpufreq/scaling_cur_freq" 2>/dev/null || echo ?) max=$(cat "$c/cpufreq/scaling_max_freq" 2>/dev/null || echo ?)"
+    done
+    if [ -r /sys/devices/system/cpu/vulnerabilities/gather_data_sampling ]; then
+        echo "  GDS mitigation: $(cat /sys/devices/system/cpu/vulnerabilities/gather_data_sampling)"
+    fi
+    echo "  AVX-512 flags: $(grep -m1 flags /proc/cpuinfo | tr ' ' '\n' | grep -E '^avx512|^bmi2$' | sort | tr '\n' ' ')"
+
+    echo "=== Memory & VM ==="
+    echo "  memlock ulimit: $(ulimit -l)"
+    echo "  vm.swappiness: $(cat /proc/sys/vm/swappiness 2>/dev/null || echo ?)"
+    echo "  THP enabled: $(cat /sys/kernel/mm/transparent_hugepage/enabled 2>/dev/null || echo ?)"
+    echo "  THP defrag: $(cat /sys/kernel/mm/transparent_hugepage/defrag 2>/dev/null || echo ?)"
+    echo "  kernel.io_uring_disabled: $(cat /proc/sys/kernel/io_uring_disabled 2>/dev/null || echo ?)"
+    free -h
+
+    echo "=== NVMe ($NVME_DEV) ==="
+    if [ -d "/sys/block/$NVME_DEV/queue" ]; then
+        echo "  scheduler: $(cat "/sys/block/$NVME_DEV/queue/scheduler" 2>/dev/null || echo ?)"
+        echo "  nr_requests: $(cat "/sys/block/$NVME_DEV/queue/nr_requests" 2>/dev/null || echo ?)"
+        echo "  read_ahead_kb: $(cat "/sys/block/$NVME_DEV/queue/read_ahead_kb" 2>/dev/null || echo ?)"
+        echo "  iostats: $(cat "/sys/block/$NVME_DEV/queue/iostats" 2>/dev/null || echo ?)"
+    else
+        echo "  /sys/block/$NVME_DEV/queue not found"
+    fi
+    if [ -r /sys/module/nvme_core/parameters/default_ps_max_latency_us ]; then
+        echo "  nvme_core.default_ps_max_latency_us: $(cat /sys/module/nvme_core/parameters/default_ps_max_latency_us)"
+    fi
+
+    echo "=== GPUs ==="
+    if command -v nvidia-smi >/dev/null 2>&1; then
+        nvidia-smi --query-gpu=name,persistence_mode,power.limit,clocks.max.sm,clocks.max.memory,memory.used,memory.total,pcie.link.gen.current,pcie.link.width.current --format=csv
+    fi
+    if [ -r /sys/class/drm/card0/gt_cur_freq_mhz ]; then
+        echo "  Intel Iris Xe gt_cur=$(cat /sys/class/drm/card0/gt_cur_freq_mhz) MHz max=$(cat /sys/class/drm/card0/gt_max_freq_mhz 2>/dev/null || echo ?) MHz boost=$(cat /sys/class/drm/card0/gt_boost_freq_mhz 2>/dev/null || echo ?) MHz"
+    fi
+
+    echo "=== Recommendations ==="
+    local ra
+    ra=$(cat "/sys/block/$NVME_DEV/queue/read_ahead_kb" 2>/dev/null || echo 0)
+    if [ "$ra" -gt 16 ] 2>/dev/null; then
+        echo "  [INFO] read_ahead_kb=$ra; for mmap random PLE reads, --apply-root sets 8 KB (not needed when O_DIRECT/io_uring is active)."
+    fi
+    echo "  [INFO] If NVMe APST causes wakeup spikes when idle >250ms, boot param nvme_core.default_ps_max_latency_us=0 (or engine STRATA_SSD_KEEPALIVE=100) avoids PS3/PS4 latency."
+}
+
+apply_user() {
+    echo "=== Applying Non-Root User Recommendations ==="
+    ulimit -l unlimited 2>/dev/null || true
+    cat <<'EOF'
+# Source or export these in your inference shell:
+export CUDA_DEVICE_ORDER=PCI_BUS_ID
+export STRATA_KV_HOST=all
+export STRATA_DIRECT_ROWS=1
+export STRATA_SSD_KEEPALIVE=100
+export STRATA_CUDA_TRIM_STACK=1
+EOF
+    echo "User memlock limit: $(ulimit -l)"
+}
+
+apply_root() {
+    if [ "$(id -u)" -ne 0 ]; then
+        echo "ERROR: --apply-root requires root privileges (run with sudo)." >&2
+        exit 1
+    fi
+    mkdir -p "$BACKUP_DIR"
+    echo "Saving current settings to $BACKUP_DIR..."
+
+    cat /proc/sys/vm/swappiness > "$BACKUP_DIR/swappiness"
+    cat /sys/kernel/mm/transparent_hugepage/enabled | sed -n 's/.*\[\(.*\)\].*/\1/p' > "$BACKUP_DIR/thp_enabled"
+    cat "/sys/block/$NVME_DEV/queue/read_ahead_kb" > "$BACKUP_DIR/read_ahead_kb"
+    cat "/sys/block/$NVME_DEV/queue/nr_requests" > "$BACKUP_DIR/nr_requests"
+    cat /sys/devices/system/cpu/cpu0/cpufreq/scaling_governor > "$BACKUP_DIR/governor"
+
+    sysctl -w vm.swappiness=1 >/dev/null
+    echo madvise > /sys/kernel/mm/transparent_hugepage/enabled
+    echo 8 > "/sys/block/$NVME_DEV/queue/read_ahead_kb"
+    echo 1023 > "/sys/block/$NVME_DEV/queue/nr_requests"
+    if [ -w "/sys/block/$NVME_DEV/queue/scheduler" ]; then
+        echo none > "/sys/block/$NVME_DEV/queue/scheduler" 2>/dev/null || true
+    fi
+    for g in /sys/devices/system/cpu/cpu*/cpufreq/scaling_governor; do
+        [ -w "$g" ] && echo performance > "$g"
+    done
+    if command -v nvidia-smi >/dev/null 2>&1; then
+        nvidia-smi -pm 1 >/dev/null 2>&1 || true
+    fi
+    echo "Root optimizations applied. Run '$0 --revert' to restore."
+}
+
+revert_root() {
+    if [ "$(id -u)" -ne 0 ]; then
+        echo "ERROR: --revert requires root privileges." >&2
+        exit 1
+    fi
+    if [ ! -d "$BACKUP_DIR" ]; then
+        echo "No backup found in $BACKUP_DIR" >&2
+        exit 1
+    fi
+    [ -r "$BACKUP_DIR/swappiness" ] && sysctl -w "vm.swappiness=$(cat "$BACKUP_DIR/swappiness")" >/dev/null
+    [ -r "$BACKUP_DIR/thp_enabled" ] && echo "$(cat "$BACKUP_DIR/thp_enabled")" > /sys/kernel/mm/transparent_hugepage/enabled
+    [ -r "$BACKUP_DIR/read_ahead_kb" ] && echo "$(cat "$BACKUP_DIR/read_ahead_kb")" > "/sys/block/$NVME_DEV/queue/read_ahead_kb"
+    [ -r "$BACKUP_DIR/nr_requests" ] && echo "$(cat "$BACKUP_DIR/nr_requests")" > "/sys/block/$NVME_DEV/queue/nr_requests"
+    if [ -r "$BACKUP_DIR/governor" ]; then
+        local gov
+        gov=$(cat "$BACKUP_DIR/governor")
+        for g in /sys/devices/system/cpu/cpu*/cpufreq/scaling_governor; do
+            [ -w "$g" ] && echo "$gov" > "$g"
+        done
+    fi
+    if command -v nvidia-smi >/dev/null 2>&1; then
+        nvidia-smi -pm 0 >/dev/null 2>&1 || true
+    fi
+    echo "Reverted settings from $BACKUP_DIR."
+}
+
+case "${1:---check}" in
+    --check) check_sys ;;
+    --apply-user) apply_user ;;
+    --apply-root) apply_root ;;
+    --revert) revert_root ;;
+    -h|--help) usage ;;
+    *) usage; exit 1 ;;
+esac
