@@ -48,6 +48,17 @@ pub(super) enum LangPref {
     En,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
+pub(super) enum EffortMode {
+    /// Keep reasoning effort constant per session (default for maximum Qwen4 KV prefix reuse).
+    High,
+    Medium,
+    Low,
+    Off,
+    /// Phase-adaptive effort switching via `Plan::recommended_effort`.
+    Auto,
+}
+
 #[derive(ClapArgs, Debug)]
 pub(super) struct Args {
     /// Repository or workspace root.
@@ -83,6 +94,9 @@ pub(super) struct Args {
     /// Sampling preset (can be overridden by --temperature).
     #[arg(long, value_enum, default_value_t = Sampling::Qwen)]
     pub sampling: Sampling,
+    /// Reasoning effort strategy [default: high for qwen/swift (stable KV prefix), off for control; use `auto` for phase-adaptive].
+    #[arg(long, value_enum)]
+    pub effort: Option<EffortMode>,
     /// Override sampling temperature.
     #[arg(long)]
     pub temperature: Option<f64>,
@@ -273,6 +287,20 @@ fn load_session(path: &Path) -> Result<SessionState> {
     Ok(st)
 }
 
+fn resolve_effort(args: &Args, plan: &Plan, repeat_count: usize, recovering: bool) -> &'static str {
+    match args.effort {
+        Some(EffortMode::Off) => "off",
+        Some(EffortMode::Low) => "low",
+        Some(EffortMode::Medium) => "medium",
+        Some(EffortMode::High) => "high",
+        Some(EffortMode::Auto) => plan.recommended_effort(repeat_count, recovering),
+        None => match args.sampling {
+            Sampling::Control => "off",
+            Sampling::Qwen | Sampling::Swift => "high",
+        },
+    }
+}
+
 struct LlmClient {
     agent: ureq::Agent,
     base_url: String,
@@ -283,6 +311,7 @@ struct LlmClient {
     seed: u64,
     protocol: Protocol,
     tools_json: Vec<Value>,
+    token_count_effort: String,
 }
 
 impl LlmClient {
@@ -310,6 +339,18 @@ impl LlmClient {
                 .unwrap_or_else(|| "qwen4-devops-ptbr".to_string()),
         };
 
+        let token_count_effort = match args.effort {
+            Some(EffortMode::Off) => "off",
+            Some(EffortMode::Low) => "low",
+            Some(EffortMode::Medium) => "medium",
+            Some(EffortMode::High) | Some(EffortMode::Auto) => "high",
+            None => match args.sampling {
+                Sampling::Control => "off",
+                Sampling::Qwen | Sampling::Swift => "high",
+            },
+        }
+        .to_string();
+
         Ok(Self {
             agent,
             base_url,
@@ -320,6 +361,7 @@ impl LlmClient {
             seed: args.seed,
             protocol: args.protocol,
             tools_json,
+            token_count_effort,
         })
     }
 
@@ -382,7 +424,7 @@ impl LlmClient {
             "reasoning_effort": effort,
             "chat_template_kwargs": {
                 "enable_thinking": effort != "off",
-                "preserve_thinking": false
+                "preserve_thinking": effort != "off"
             }
         });
         if matches!(self.protocol, Protocol::NativeTools) && !json_mode && !self.tools_json.is_empty() {
@@ -419,6 +461,7 @@ impl LlmClient {
                 body["thinking_budget"] = json!((max_tokens * 2 / 3).max(256));
                 body["reasoning_effort"] = json!("high");
                 body["chat_template_kwargs"]["enable_thinking"] = json!(true);
+                body["chat_template_kwargs"]["preserve_thinking"] = json!(true);
             }
         }
         body
@@ -427,11 +470,12 @@ impl LlmClient {
 
 impl TokenCounter for LlmClient {
     fn count_tokens(&self, messages: &[Value]) -> Result<(usize, usize)> {
+        let think = self.token_count_effort != "off";
         let mut req = json!({
             "model": self.model,
             "messages": messages,
-            "reasoning_effort": "off",
-            "chat_template_kwargs": {"enable_thinking": false}
+            "reasoning_effort": self.token_count_effort,
+            "chat_template_kwargs": {"enable_thinking": think, "preserve_thinking": think}
         });
         if matches!(self.protocol, Protocol::NativeTools) && !self.tools_json.is_empty() {
             req["tools"] = json!(self.tools_json);
@@ -824,6 +868,15 @@ pub(super) fn run(args: Args) -> Result<()> {
                 &[],
             );
         }
+        state.conv.initial_context = compact::format_state_footer(
+            &state.plan,
+            &state.memory,
+            &ctx.active_root,
+            0,
+            1600,
+            1,
+            0,
+        );
     }
     save_session(&checkpoint_path, &proj_mem_path, &state)?;
 
@@ -948,7 +1001,7 @@ fn run_task_loop(
             report = new_rep;
         }
 
-        let effort = state.plan.recommended_effort(repeat_count, recovering);
+        let effort = resolve_effort(args, &state.plan, repeat_count, recovering);
         let json_mode = matches!(args.protocol, Protocol::Json);
         let payload = client.chat_payload(&msgs, effort, args.max_tokens, json_mode);
         let (mut status, mut resp_json) = client.post_retry("/v1/chat/completions", &payload)?;
@@ -976,7 +1029,7 @@ fn run_task_loop(
                     recovering = true;
                     continue;
                 }
-                let retry_payload = client.chat_payload(&retry_msgs, "high", args.max_tokens, json_mode);
+                let retry_payload = client.chat_payload(&retry_msgs, effort, args.max_tokens, json_mode);
                 let (r_status, r_json) = client.post_retry("/v1/chat/completions", &retry_payload)?;
                 if !(200..300).contains(&r_status) {
                     perform_handoff(args, state, ctx, checkpoint_path, proj_mem_path)?;
@@ -1008,6 +1061,7 @@ fn run_task_loop(
             state.conv.history.push(TurnRecord {
                 id: turn_id,
                 assistant_content: shorten(choice["message"]["content"].as_str().unwrap_or(""), 500),
+                reasoning_content: String::new(),
                 tool_calls: vec![],
                 tool_results: vec![ToolResultRecord {
                     id: tid,
@@ -1017,6 +1071,7 @@ fn run_task_loop(
                     content: "Your output hit max_tokens and was truncated. Keep edits smaller and emit one clean tool call.".into(),
                     pruned: false,
                 }],
+                state_footer: String::new(),
             });
             recovering = true;
             invalid_streak += 1;
@@ -1026,6 +1081,10 @@ fn run_task_loop(
         }
 
         let (assistant_text, calls) = extract_calls(choice, state.decisions);
+        let reasoning_content = choice["message"]["reasoning_content"]
+            .as_str()
+            .unwrap_or("")
+            .to_string();
         if calls.is_empty() {
             let turn_id = state.decisions;
             let tid = next_tool_id(state);
@@ -1039,6 +1098,7 @@ fn run_task_loop(
             state.conv.history.push(TurnRecord {
                 id: turn_id,
                 assistant_content: shorten(&assistant_text, 1000),
+                reasoning_content: String::new(),
                 tool_calls: vec![],
                 tool_results: vec![ToolResultRecord {
                     id: tid,
@@ -1048,6 +1108,7 @@ fn run_task_loop(
                     content: hint.into(),
                     pruned: false,
                 }],
+                state_footer: String::new(),
             });
             save_session(checkpoint_path, proj_mem_path, state)?;
             ensure!(invalid_streak < 4, "four consecutive replies without valid tool call; checkpoint saved");
@@ -1075,6 +1136,7 @@ fn run_task_loop(
             state.conv.history.push(TurnRecord {
                 id: turn_id,
                 assistant_content: assistant_text,
+                reasoning_content: String::new(),
                 tool_calls: calls.iter().map(|c| c.raw_json.clone()).collect(),
                 tool_results: vec![ToolResultRecord {
                     id: tid,
@@ -1084,6 +1146,7 @@ fn run_task_loop(
                     content: "Loop guard: you repeated the exact same action twice already. Change strategy, inspect state, or call `plan_reflect`.".into(),
                     pruned: false,
                 }],
+                state_footer: String::new(),
             });
             save_session(checkpoint_path, proj_mem_path, state)?;
             continue;
@@ -1206,11 +1269,22 @@ fn run_task_loop(
             });
         }
 
+        let state_footer = compact::format_state_footer(
+            &state.plan,
+            &state.memory,
+            &ctx.active_root,
+            0,
+            1200,
+            turn_id + 1,
+            state.conv.omitted_turns,
+        );
         state.conv.history.push(TurnRecord {
             id: turn_id,
             assistant_content: assistant_text,
+            reasoning_content,
             tool_calls: calls.into_iter().map(|c| c.raw_json).collect(),
             tool_results: results,
+            state_footer,
         });
         save_session(checkpoint_path, proj_mem_path, state)?;
     }
@@ -1275,6 +1349,15 @@ fn perform_handoff(
         state.memory.working.modified_files.clone(),
         vec![],
         state.decisions,
+    );
+    state.conv.initial_context = compact::format_state_footer(
+        &state.plan,
+        &state.memory,
+        &ctx.active_root,
+        0,
+        1400,
+        state.decisions + 1,
+        state.conv.omitted_turns,
     );
     let _ = sync_opencode_continuity(
         &state.active_root,

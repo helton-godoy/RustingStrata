@@ -279,6 +279,7 @@ fn native_tools_workflow_with_auto_model_discovery_and_verify_gate() {
             "--root", repo.to_str().unwrap(),
             "--session", "s_workflow",
             "--port", &srv.port.to_string(),
+            "--effort", "auto",
             "--task", "Update val_a and val_b",
             "--allow-write",
             "--allow-run",
@@ -534,6 +535,108 @@ fn resume_moves_pending_external_action_to_uncertain_without_replay() {
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(out.status.success(), "stdout={stdout}\nstderr={stderr}");
     assert!(!repo.join("danger.txt").exists(), "uncertain pending write_file must not be replayed!");
+
+    let _ = fs::remove_dir_all(&ws);
+    let _ = fs::remove_dir_all(&state_home);
+}
+
+#[test]
+fn default_effort_and_append_only_messages_preserve_full_kv_prefix() {
+    let ws = temp_dir("kv_prefix");
+    let state_home = temp_dir("state_kv");
+    let repo = ws.join("app");
+    fs::create_dir_all(repo.join("src")).unwrap();
+    fs::write(repo.join("src/lib.rs"), "pub fn id(x: i32) -> i32 { x }\n").unwrap();
+    init_git(&repo);
+
+    let seen_msgs = std::sync::Arc::new(std::sync::Mutex::new(Vec::<Vec<Value>>::new()));
+    let seen_c = Arc::clone(&seen_msgs);
+
+    let srv = MockServer::start(16384, 4, Arc::new(move |idx, req| {
+        assert_eq!(req["reasoning_effort"], "high");
+        assert_eq!(req["chat_template_kwargs"]["preserve_thinking"], true);
+
+        let cur = req["messages"].as_array().unwrap().clone();
+        let mut hist = seen_c.lock().unwrap();
+        if let Some(prev) = hist.last() {
+            assert!(cur.len() > prev.len(), "expected append-only message growth: {} vs {}", cur.len(), prev.len());
+            assert_eq!(&cur[..prev.len()], &prev[..], "prior turns must stay byte-identical on turn {idx}");
+            assert_ne!(cur.last().unwrap()["role"], "user", "must not append volatile trailing user block");
+        }
+        hist.push(cur.clone());
+        drop(hist);
+
+        match idx {
+            0 => json!({
+                "choices": [{
+                    "index": 0,
+                    "finish_reason": "tool_calls",
+                    "message": {
+                        "role": "assistant",
+                        "content": null,
+                        "reasoning_content": "Pensamento turno 0",
+                        "tool_calls": [{
+                            "id": "call_0",
+                            "type": "function",
+                            "function": {"name": "repo_map", "arguments": "{}"}
+                        }]
+                    }
+                }]
+            }),
+            1 => {
+                assert_eq!(cur[2]["reasoning_content"], "Pensamento turno 0");
+                assert!(cur[3]["content"].as_str().unwrap().contains("<runtime_state"));
+                json!({
+                    "choices": [{
+                        "index": 0,
+                        "finish_reason": "tool_calls",
+                        "message": {
+                            "role": "assistant",
+                            "content": null,
+                            "reasoning_content": "Pensamento turno 1",
+                            "tool_calls": [{
+                                "id": "call_1",
+                                "type": "function",
+                                "function": {
+                                    "name": "plan_update",
+                                    "arguments": json!({"steps": [{
+                                        "id": "S1",
+                                        "title": "Inspect",
+                                        "phase": "explore",
+                                        "acceptance": "Mapped repo",
+                                        "status": "done",
+                                        "evidence": [1]
+                                    }]}).to_string()
+                                }
+                            }]
+                        }
+                    }]
+                })
+            }
+            _ => {
+                assert_eq!(cur[4]["reasoning_content"], "Pensamento turno 1");
+                tool_reply("call_2", "finish", json!({"summary": "Prefix stayed append-only cleanly."}))
+            }
+        }
+    }));
+
+    let out = Command::new(bin())
+        .args([
+            "agent",
+            "--root", repo.to_str().unwrap(),
+            "--session", "s_kv_prefix",
+            "--port", &srv.port.to_string(),
+            "--task", "Check repository layout",
+        ])
+        .env("XDG_STATE_HOME", &state_home)
+        .env("XDG_CACHE_HOME", &ws)
+        .output()
+        .unwrap();
+
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "stdout={stdout}\nstderr={stderr}");
+    assert_eq!(seen_msgs.lock().unwrap().len(), 3);
 
     let _ = fs::remove_dir_all(&ws);
     let _ = fs::remove_dir_all(&state_home);

@@ -29,9 +29,13 @@ pub struct TurnRecord {
     pub id: u64,
     pub assistant_content: String,
     #[serde(default)]
+    pub reasoning_content: String,
+    #[serde(default)]
     pub tool_calls: Vec<Value>,
     #[serde(default)]
     pub tool_results: Vec<ToolResultRecord>,
+    #[serde(default)]
+    pub state_footer: String,
 }
 
 #[derive(Clone, Debug)]
@@ -89,6 +93,8 @@ pub trait Summarizer {
 pub struct ConversationState {
     pub task: String,
     #[serde(default)]
+    pub initial_context: String,
+    #[serde(default)]
     pub compacted_summary: String,
     #[serde(default)]
     pub history: Vec<TurnRecord>,
@@ -100,6 +106,7 @@ impl ConversationState {
     pub fn new(task: String) -> Self {
         Self {
             task,
+            initial_context: String::new(),
             compacted_summary: String::new(),
             history: Vec::new(),
             omitted_turns: 0,
@@ -107,8 +114,34 @@ impl ConversationState {
     }
 }
 
-/// Builds the full chat messages array preserving a byte-identical fixed prefix across normal turns
-/// and confining dynamic plan/memory state to the single trailing tail message.
+/// Formats the `<runtime_state>` snapshot block (working memory, plan digest, and BM25 memory hits)
+/// anchored to Turn 0's prompt or appended to a turn's final tool output so history stays append-only.
+pub fn format_state_footer(
+    plan: &Plan,
+    memory: &MemoryStore,
+    root: &Path,
+    digest_level: usize,
+    memory_budget_chars: usize,
+    turn_num: u64,
+    omitted_turns: u64,
+) -> String {
+    let plan_text = plan.compact_digest(digest_level);
+    let working_text = memory.working.render(1200);
+    let auto_mem = memory.auto_context(root, &plan_text, memory_budget_chars);
+
+    let mut tail = format!(
+        "<runtime_state turn=\"{turn_num}\" omitted=\"{omitted_turns}\">\n{working_text}\n\n{plan_text}"
+    );
+    if !auto_mem.is_empty() {
+        tail.push_str("\n\nRelevant memory:\n");
+        tail.push_str(&auto_mem);
+    }
+    tail.push_str("\n</runtime_state>");
+    tail
+}
+
+/// Builds the full chat messages array in strictly append-only order so server KV prefix caches
+/// hit across consecutive turns, preserving `reasoning_content` and embedding state footers inline.
 pub fn build_messages(
     system_prompt: &str,
     conv: &ConversationState,
@@ -119,26 +152,52 @@ pub fn build_messages(
     memory_budget_chars: usize,
     turn_num: u64,
 ) -> Vec<Value> {
+    let mut user_body = format!("<task>\n{}\n</task>", conv.task);
+    if conv.history.is_empty() && (conv.initial_context.is_empty() || digest_level > 0) {
+        let init = format_state_footer(
+            plan,
+            memory,
+            root,
+            digest_level,
+            memory_budget_chars,
+            turn_num,
+            conv.omitted_turns,
+        );
+        user_body.push_str("\n\n");
+        user_body.push_str(&init);
+    } else if !conv.initial_context.is_empty() {
+        user_body.push_str("\n\n");
+        user_body.push_str(&conv.initial_context);
+    }
+    if !conv.compacted_summary.is_empty() {
+        user_body.push_str(&format!(
+            "\n\n<compacted_episodic_summary>\n{}\n</compacted_episodic_summary>",
+            conv.compacted_summary
+        ));
+    }
+
     let mut msgs = vec![
         json!({"role": "system", "content": system_prompt}),
-        json!({"role": "user", "content": format!("<task>\n{}\n</task>", conv.task)}),
+        json!({"role": "user", "content": user_body}),
     ];
-    if !conv.compacted_summary.is_empty() {
-        msgs.push(json!({
-            "role": "user",
-            "content": format!("<compacted_episodic_summary>\n{}\n</compacted_episodic_summary>", conv.compacted_summary)
-        }));
-    }
 
     for t in &conv.history {
         if t.tool_calls.is_empty() {
-            msgs.push(json!({"role": "assistant", "content": t.assistant_content}));
-            for res in &t.tool_results {
-                msgs.push(json!({
-                    "role": "user",
-                    "content": format!("<tool_result id=\"{}\" tool=\"{}\" target=\"{}\">\n{}\n</tool_result>",
-                        res.id, res.tool, res.target, res.content)
-                }));
+            let mut amsg = json!({"role": "assistant", "content": t.assistant_content});
+            if !t.reasoning_content.is_empty() {
+                amsg["reasoning_content"] = json!(t.reasoning_content);
+            }
+            msgs.push(amsg);
+            for (idx, res) in t.tool_results.iter().enumerate() {
+                let mut content = format!(
+                    "<tool_result id=\"{}\" tool=\"{}\" target=\"{}\">\n{}\n</tool_result>",
+                    res.id, res.tool, res.target, res.content
+                );
+                if idx + 1 == t.tool_results.len() && !t.state_footer.is_empty() {
+                    content.push_str("\n\n");
+                    content.push_str(&t.state_footer);
+                }
+                msgs.push(json!({"role": "user", "content": content}));
             }
         } else {
             let mut amsg = json!({"role": "assistant", "tool_calls": t.tool_calls});
@@ -146,6 +205,9 @@ pub fn build_messages(
                 amsg["content"] = json!(t.assistant_content);
             } else {
                 amsg["content"] = Value::Null;
+            }
+            if !t.reasoning_content.is_empty() {
+                amsg["reasoning_content"] = json!(t.reasoning_content);
             }
             msgs.push(amsg);
             for (idx, res) in t.tool_results.iter().enumerate() {
@@ -155,26 +217,20 @@ pub fn build_messages(
                     .and_then(|c| c["id"].as_str())
                     .map(str::to_string)
                     .unwrap_or_else(|| format!("call_{}_{}", t.id, res.id));
+                let mut content = res.content.clone();
+                if idx + 1 == t.tool_results.len() && !t.state_footer.is_empty() {
+                    content.push_str("\n\n");
+                    content.push_str(&t.state_footer);
+                }
                 msgs.push(json!({
                     "role": "tool",
                     "tool_call_id": call_id,
-                    "content": res.content
+                    "content": content
                 }));
             }
         }
     }
 
-    let plan_text = plan.compact_digest(digest_level);
-    let working_text = memory.working.render(1200);
-    let auto_mem = memory.auto_context(root, &plan_text, memory_budget_chars);
-
-    let mut tail = format!("<runtime_state turn=\"{turn_num}\" omitted=\"{}\">\n{}\n\n{}", conv.omitted_turns, working_text, plan_text);
-    if !auto_mem.is_empty() {
-        tail.push_str("\n\nRelevant memory:\n");
-        tail.push_str(&auto_mem);
-    }
-    tail.push_str("\n</runtime_state>");
-    msgs.push(json!({"role": "user", "content": tail}));
     msgs
 }
 
@@ -277,7 +333,12 @@ pub fn compact_to_fit(
     if conv.history.len() > cfg.keep_recent_turns {
         let cutoff = conv.history.len() - cfg.keep_recent_turns;
         let mut pruned_now = 0usize;
+        let mut touched_old_turn = false;
         for turn in &mut conv.history[..cutoff] {
+            if !turn.state_footer.is_empty() {
+                turn.state_footer.clear();
+                touched_old_turn = true;
+            }
             for res in &mut turn.tool_results {
                 if !res.pruned && res.content.len() > cfg.prune_result_chars {
                     res.content = format!(
@@ -286,10 +347,11 @@ pub fn compact_to_fit(
                     );
                     res.pruned = true;
                     pruned_now += 1;
+                    touched_old_turn = true;
                 }
             }
         }
-        if pruned_now > 0 {
+        if touched_old_turn {
             report.stage_reached = 1;
             report.pruned_outputs += pruned_now;
             msgs = build(conv, memory, digest_level, mem_budget);
@@ -340,6 +402,15 @@ pub fn compact_to_fit(
         conv.compacted_summary = new_summary;
         conv.history.drain(..drop_n);
         conv.omitted_turns += drop_n as u64;
+        conv.initial_context = format_state_footer(
+            plan,
+            memory,
+            root,
+            digest_level,
+            mem_budget,
+            turn_num,
+            conv.omitted_turns,
+        );
         report.dropped_turns += drop_n;
 
         msgs = build(conv, memory, digest_level, mem_budget);
@@ -360,6 +431,17 @@ pub fn compact_to_fit(
         for (dl, mb) in [(1, 800), (2, 0)] {
             digest_level = dl;
             mem_budget = mb;
+            if !conv.initial_context.is_empty() {
+                conv.initial_context = format_state_footer(
+                    plan,
+                    memory,
+                    root,
+                    digest_level,
+                    mem_budget,
+                    turn_num,
+                    conv.omitted_turns,
+                );
+            }
             msgs = build(conv, memory, digest_level, mem_budget);
             input = counter.count_tokens(&msgs)?.0;
             report.after_tokens = input;
@@ -370,6 +452,7 @@ pub fn compact_to_fit(
         }
 
         if let Some(last) = conv.history.last_mut() {
+            last.state_footer.clear();
             for r in &mut last.tool_results {
                 if r.content.len() > 512 {
                     r.content = shorten(&r.content, 512);
@@ -392,6 +475,15 @@ pub fn compact_to_fit(
             conv.compacted_summary =
                 deterministic_summary(&conv.compacted_summary, &dropped, &plan_digest, memory);
             conv.omitted_turns += dropped_len as u64;
+            conv.initial_context = format_state_footer(
+                plan,
+                memory,
+                root,
+                digest_level,
+                mem_budget,
+                turn_num,
+                conv.omitted_turns,
+            );
             report.dropped_turns += dropped_len;
             msgs = build(conv, memory, digest_level, mem_budget);
             input = counter.count_tokens(&msgs)?.0;
@@ -481,7 +573,8 @@ mod tests {
         TurnRecord {
             id,
             assistant_content: format!("step {id}"),
-            tool_calls: vec![],
+            reasoning_content: format!("reasoning step {id}"),
+            tool_calls: vec![json!({"id": format!("call_{id}"), "type": "function", "function": {"name": "read_file", "arguments": "{}"}})],
             tool_results: vec![ToolResultRecord {
                 id,
                 tool: "read_file".into(),
@@ -490,28 +583,36 @@ mod tests {
                 content: "x".repeat(payload_len),
                 pruned: false,
             }],
+            state_footer: String::new(),
         }
     }
 
     #[test]
     fn stage0_preserves_byte_identical_prefix() {
         let root = std::env::temp_dir();
-        let mut conv = ConversationState::new("Solve task".into());
-        conv.history.push(make_turn(1, 50));
         let mut mem = MemoryStore::new(root.clone(), "Solve task".into(), ProjectMemory::new(root.clone()));
         let plan = sample_plan();
+        let mut conv = ConversationState::new("Solve task".into());
+        conv.initial_context = format_state_footer(&plan, &mem, &root, 0, 1200, 1, 0);
+        let mut t1 = make_turn(1, 50);
+        t1.state_footer = format_state_footer(&plan, &mem, &root, 0, 1200, 2, 0);
+        conv.history.push(t1);
         let cfg = CompactionConfig::for_window(16384, 3072);
         let counter = CharCounter { ctx: 16384, chars_per_token: 4 };
         let sum = StubSummarizer { fail: false, calls: Cell::new(0) };
 
-        let (m1, r1) = compact_to_fit("SYS", &mut conv, &plan, &mut mem, &root, &cfg, 1, false, &counter, &sum).unwrap();
+        let (m1, r1) = compact_to_fit("SYS", &mut conv, &plan, &mut mem, &root, &cfg, 2, false, &counter, &sum).unwrap();
         assert_eq!(r1.stage_reached, 0);
         assert_eq!(sum.calls.get(), 0);
+        assert_eq!(m1[2]["reasoning_content"], "reasoning step 1");
 
-        conv.history.push(make_turn(2, 50));
-        let (m2, r2) = compact_to_fit("SYS", &mut conv, &plan, &mut mem, &root, &cfg, 2, false, &counter, &sum).unwrap();
+        let mut t2 = make_turn(2, 50);
+        t2.state_footer = format_state_footer(&plan, &mem, &root, 0, 1200, 3, 0);
+        conv.history.push(t2);
+        let (m2, r2) = compact_to_fit("SYS", &mut conv, &plan, &mut mem, &root, &cfg, 3, false, &counter, &sum).unwrap();
         assert_eq!(r2.stage_reached, 0);
-        assert_eq!(&m1[..m1.len() - 1], &m2[..m1.len() - 1]);
+        assert_eq!(&m1[..], &m2[..m1.len()]);
+        assert!(m2.last().unwrap()["content"].as_str().unwrap().contains("<runtime_state"));
     }
 
     #[test]
