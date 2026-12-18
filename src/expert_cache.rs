@@ -177,8 +177,10 @@ pub fn cache_dir() -> PathBuf {
 }
 
 fn profile_path(m: &Model) -> PathBuf {
-    let (c, n) = (&m.cfg, m.w.g.tensors.len());
-    cache_dir().join(format!("profile-{}-{}x{}-{n}.f32", c.arch, c.n_layer, c.n_expert))
+    let c = &m.cfg;
+    // Equal MoE geometry does not imply equal routing. Use the GGUF headers and shard sizes.
+    let (_, hash) = m.w.g.header_hash();
+    cache_dir().join(format!("profile-{}-{}x{}-{hash:016x}.f32", c.arch, c.n_layer, c.n_expert))
 }
 
 /// Read the STRP v1 placement order. The optional reverse index is unnecessary for placement.
@@ -1157,6 +1159,30 @@ pub(crate) mod tests {
         assert_eq!(&after[..4], &[0.0, 1.0, 0.0, 1.0]);
         assert_eq!(&after[4..], &[1.0; 4], "the other layer still holds its saved counts");
         std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn routing_profile_tracks_gguf_identity_across_paths() {
+        let dir = std::env::temp_dir().join(format!("strata-routing-identity-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let a = dir.join("a.gguf");
+        let copy = dir.join("copy.gguf");
+        let b = dir.join("b.gguf");
+        crate::testutil::make_qwen3moe(&a);
+        let mut bytes = std::fs::read(&a).unwrap();
+        std::fs::write(&copy, &bytes).unwrap();
+
+        // Change tokenizer metadata in the header while keeping the tensor layout and file size.
+        let pos = bytes.windows(4).position(|w| w == b"gpt2").unwrap();
+        bytes[pos..pos + 4].copy_from_slice(b"gpt3");
+        std::fs::write(&b, &bytes).unwrap();
+        let profile = |path: &std::path::Path| {
+            let g = crate::gguf::Gguf::open(path).unwrap();
+            profile_path(&Model::load(&g).unwrap())
+        };
+        assert_eq!(profile(&a), profile(&copy));
+        assert_ne!(profile(&a), profile(&b));
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     /// R2b: the merge keeps the counts of layers owned by another cache (a model split over devices).
