@@ -804,7 +804,7 @@ impl GpuModel<'_> {
         let early_enabled = rows.is_none() && g.beside_overlaps() && g.copy_beside_overlaps();
         let mut early_utilization = 1.0f64;
         let mut ahead = None;
-        let mut pending_timing: Option<(Box<dyn crate::backend::DeviceTimer>, std::time::Duration)> = None;
+        let mut pending_timing: Option<(Box<dyn crate::backend::DeviceTimer>, std::time::Duration, usize, usize, usize, usize)> = None;
         let model = self.m;
         let stage = pf.stage_per_group;
         let plan_early = |cache: &ExpertCache, il: usize, t: usize, frac: f64, utilization: f64, predicted: bool| {
@@ -1212,8 +1212,12 @@ impl GpuModel<'_> {
                         anyhow::bail!("prefill: router gave expert id {bad} at layer {il}, chunk of {t} tokens from position {}; \
                             lower --chunk (for example --chunk 1024) or --ctx, and try STRATA_NAN_TRACE=1 for a non-finite hidden state", self.pos);
                     }
-                    if let Some((timer, cpu_time)) = pending_timing.take() {
-                        self.cpu_frac = adjust_cpu_frac(self.cpu_frac, cpu_time, timer.elapsed()?);
+                    if let Some((timer, cpu_time, cn, cr, gm, gr)) = pending_timing.take() {
+                        let gpu_time = timer.elapsed()?;
+                        self.cpu_frac = adjust_cpu_frac(self.cpu_frac, cpu_time, gpu_time);
+                        if let Some(router) = self.bus_router.as_mut() {
+                            router.observe(cn, cr, cpu_time.as_nanos() as f64, gm, gr, gpu_time.as_nanos() as f64);
+                        }
                     }
                     let cpu_frac = if cpu_enabled { fixed_cpu_frac.unwrap_or(self.cpu_frac) } else { 0.0 };
                     let cache = self.cache.as_mut().unwrap();
@@ -1227,7 +1231,17 @@ impl GpuModel<'_> {
                     let used = |e: &usize| off[e + 1] > off[*e];
                     let mut missed: Vec<usize> = (0..c.n_expert).filter(used).filter(|&e| cache.slot(il, e) < 0).collect();
                     let probe_cpu = cpu_enabled && fixed_cpu_frac.is_none() && self.cpu_unsampled >= 7;
-                    let cpu_experts = split_cpu_experts(&mut missed, &off, &early, cpu_frac, fixed_cpu_frac.is_some(), probe_cpu);
+                    let total_misses = missed.len();
+                    let cpu_experts = if cpu_enabled && fixed_cpu_frac.is_none()
+                        && let Some(router) = self.bus_router.as_ref()
+                    {
+                        router.pick_cpu_experts(&mut missed, &off, &early, probe_cpu)
+                    } else {
+                        split_cpu_experts(&mut missed, &off, &early, cpu_frac, fixed_cpu_frac.is_some(), probe_cpu)
+                    };
+                    if total_misses > 0 && cpu_enabled && fixed_cpu_frac.is_none() {
+                        self.cpu_frac = (cpu_experts.len() as f64 / total_misses as f64).clamp(0.02, 1.0);
+                    }
                     if cpu_enabled && fixed_cpu_frac.is_none() && (!missed.is_empty() || !cpu_experts.is_empty()) {
                         self.cpu_unsampled = if cpu_experts.is_empty() { self.cpu_unsampled + 1 } else { 0 };
                     }
@@ -1445,10 +1459,16 @@ impl GpuModel<'_> {
                         let dst = l.ye + (t * k * ne - o.len());
                         g.copy_independent(&mut || g.put(&o, &pf.slab, dst))?;
                         g.copy_join()?;
+                        let cpu_rows: usize = cpu_experts.iter().map(|&e| off[e + 1] - off[e]).sum();
+                        let gpu_misses = missed.len() + early.len();
+                        let gpu_rows = (t * k).saturating_sub(cpu_rows);
                         if let Some(timer) = timer {
-                            pending_timing = Some((timer, cpu_time));
+                            pending_timing = Some((timer, cpu_time, cpu_experts.len(), cpu_rows, gpu_misses, gpu_rows));
                         } else if let Some(gpu_time) = gpu_time {
                             self.cpu_frac = adjust_cpu_frac(self.cpu_frac, cpu_time, gpu_time);
+                            if let Some(router) = self.bus_router.as_mut() {
+                                router.observe(cpu_experts.len(), cpu_rows, cpu_time.as_nanos() as f64, gpu_misses, gpu_rows, gpu_time.as_nanos() as f64);
+                            }
                         }
                     }
                     // The shared down runs last, so the routed gate and up above reuse the int8 h of the shared up.
@@ -1500,8 +1520,12 @@ impl GpuModel<'_> {
             }
             g.kick()?;
         }
-        if let Some((timer, cpu_time)) = pending_timing {
-            self.cpu_frac = adjust_cpu_frac(self.cpu_frac, cpu_time, timer.elapsed()?);
+        if let Some((timer, cpu_time, cn, cr, gm, gr)) = pending_timing {
+            let gpu_time = timer.elapsed()?;
+            self.cpu_frac = adjust_cpu_frac(self.cpu_frac, cpu_time, gpu_time);
+            if let Some(router) = self.bus_router.as_mut() {
+                router.observe(cn, cr, cpu_time.as_nanos() as f64, gm, gr, gpu_time.as_nanos() as f64);
+            }
         }
         if rows.is_some() {
             // A --device split: the next part takes the rows' hidden states as its input.

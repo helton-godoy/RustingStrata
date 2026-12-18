@@ -41,6 +41,8 @@ pub struct Model<'a> {
     fast_matvec: bool,
     /// Fast CPU path: LoRA deltas added at run time instead of baked, keyed by the base tensor's data address.
     lora_rt: HashMap<usize, Vec<RtLora>>,
+    /// Packed T-MAC bit-plane store for cold CPU routed experts (`--cold-lut` / `--cold-q2-lut` / `--cold-q3-lut`).
+    pub tmac: Option<std::sync::Arc<crate::tmac::TmacColdStore>>,
 }
 
 /// One adapter on one matrix: y += mult * B (A x), with A `rank` x `in` and B `out` x `rank` (row-major).
@@ -275,7 +277,9 @@ impl<'a> Model<'a> {
     /// `moe` of each of `hs`. The tokens are grouped by expert, so an expert's rows are read once for every token of
     /// the chunk that routes to it; each token's sum keeps its route's order, so the bits are those of `moe`.
     fn moe_batch(&self, il: usize, hs: &[Vec<f32>]) -> Vec<Vec<f32>> {
-        if !self.fast_matvec || hs.len() <= 1 { return hs.iter().map(|h| self.moe(il, h)).collect(); }
+        if !self.fast_matvec || hs.len() <= 1 || (!self.w.g.moe.no_fused && self.loras.is_empty() && self.tmac.is_some()) {
+            return hs.iter().map(|h| self.moe(il, h)).collect();
+        }
         let c = &self.cfg;
         let q = OnceCell::new();
         let routes: Vec<Vec<(usize, f32)>> = self.mm(&self.t(il, "ffn_gate_inp.weight"), hs, &q).into_iter()
@@ -552,6 +556,7 @@ impl<'a> Model<'a> {
             anyhow::ensure!(int("ngram_size")? == PLE_NGRAM as u64 && heads_per_ngram > 0
                 && int("conv_kernel")? == PLE_KERNEL as u64, "unsupported PLE geometry");
             let t = w.get("per_layer_token_embd.weight")?;
+            crate::weights::no_hugepage(t.data.as_ptr() as usize, t.data.len());
             crate::weights::random_access(t.data);
             let direct = g.tensors.get("per_layer_token_embd.weight").and_then(|i| {
                 let (f, at) = g.file_of(i);
@@ -570,9 +575,15 @@ impl<'a> Model<'a> {
             w.get("output_norm.weight")?;
             None
         };
-        let mut m = Model { cfg, w, loras: Vec::new(), draft_model, ple, fast_matvec, lora_rt: HashMap::new() };
+        let mut m = Model { cfg, w, loras: Vec::new(), draft_model, ple, fast_matvec, lora_rt: HashMap::new(), tmac: None };
         m.apply_lora(loras)?;
         Ok(m)
+    }
+
+    /// Pack routed CPU experts into T-MAC bit-plane tiles (`--cold-lut`, `--cold-q2-lut`, `--cold-q3-lut`).
+    pub fn attach_tmac(&mut self, mode: crate::tmac::ColdLutMode, cache_path: Option<&Path>) -> anyhow::Result<()> {
+        self.tmac = crate::tmac::TmacColdStore::build_for_model(self, mode, cache_path)?;
+        Ok(())
     }
 
     pub fn apply_lora(&mut self, specs: &[(String, f32)]) -> anyhow::Result<()> {
@@ -1513,10 +1524,16 @@ impl<'a> Model<'a> {
 
     /// Router, top-k and the weighted sum of routed experts (no shared expert).
     pub fn routed_experts(&self, il: usize, h: &[f32]) -> Vec<f32> {
+        let route = self.route(il, h);
+        if !self.w.g.moe.no_fused
+            && self.loras.is_empty()
+            && self.tmac.as_deref().is_some_and(|tm| tm.layer_gate(il).is_some() && tm.layer_up(il).is_some() && tm.layer_down(il).is_some())
+        {
+            return crate::cpu_moe::experts(self, il, h, &route);
+        }
         let (gate, up, down) = (self.t(il, "ffn_gate_exps.weight"), self.t(il, "ffn_up_exps.weight"), self.t(il, "ffn_down_exps.weight"));
         let n = self.cfg.n_expert;
         let mut y = vec![0f32; self.cfg.n_embd];
-        let route = self.route(il, h);
         let expert = |&(e, _): &(usize, f32)| self.ffn(il, &gate.expert(e, n), &up.expert(e, n), &down.expert(e, n), "ffn_down_exps.weight", Some(e), h);
         // One expert's matvecs are too small to keep every core busy (512 rows on Qwen4), so the experts run side by
         // side. Each output is the same either way and the sum keeps the route's order: same bits.

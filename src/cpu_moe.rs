@@ -4653,6 +4653,9 @@ fn group_rows(mats: &[(Tensor, &[usize])], xs: &[Vec<f32>], out: &mut [f32]) {
 
 /// Weighted sum of the given routed experts of layer `il` applied to `h` (no router, no shared expert).
 pub fn experts(m: &Model, il: usize, h: &[f32], sel: &[(usize, f32)]) -> Vec<f32> {
+    if !m.w.g.moe.no_fused && m.tmac.as_deref().is_some_and(|tm| tm.layer_gate(il).is_some() && tm.layer_up(il).is_some() && tm.layer_down(il).is_some()) {
+        return DecodeExpertScratch::new().run(m, il, h, sel).to_vec();
+    }
     let c = &m.cfg;
     let mut y = vec![0f32; c.n_embd];
     if sel.is_empty() { return y; }
@@ -4691,11 +4694,17 @@ impl<T> Clone for SendPtr<T> { fn clone(&self) -> Self { *self } }
 unsafe impl<T: Send> Send for SendPtr<T> {}
 unsafe impl<T: Send> Sync for SendPtr<T> {}
 
-/// Whether the fused CPU experts support layer `il` (integer kernels for gate, up and down, no rotation).
+/// Whether the fused CPU experts support layer `il` (T-MAC or integer kernels for gate, up and down, no rotation).
 pub fn fused_experts_supported(m: &Model, il: usize) -> bool {
+    if m.cfg.hadamard.is_some() { return false; }
+    if let Some(tm) = m.tmac.as_deref() {
+        if tm.layer_gate(il).is_some() && tm.layer_up(il).is_some() && tm.layer_down(il).is_some() {
+            return true;
+        }
+    }
     let t = |s: &str| m.w.layer(il, s).ok();
     let (Some(g), Some(u), Some(d)) = (t("ffn_gate_exps.weight"), t("ffn_up_exps.weight"), t("ffn_down_exps.weight")) else { return false };
-    m.cfg.hadamard.is_none() && g.ty == u.ty && float_dot(g.ty).is_none() && float_dot(d.ty).is_none()
+    g.ty == u.ty && float_dot(g.ty).is_none() && float_dot(d.ty).is_none()
         && int_dot(g.ty).is_some() && int_dot(d.ty).is_some()
 }
 
@@ -4755,6 +4764,9 @@ pub struct DecodeExpertScratch {
     #[cfg(target_feature = "avx2")]
     input_iq4xs: Vec<avx2::Iq4XsQ8>,
     activation: Vec<Q8K>,
+    tmac_in_g: crate::tmac::TmacActivation,
+    tmac_in_u: Option<crate::tmac::TmacActivation>,
+    tmac_act: Vec<crate::tmac::TmacActivation>,
     left: Vec<std::sync::atomic::AtomicUsize>,
     down_chunks: Vec<std::sync::atomic::AtomicUsize>,
 }
@@ -4766,7 +4778,11 @@ impl DecodeExpertScratch {
             input: Vec::new(),
             #[cfg(target_feature = "avx2")]
             input_iq4xs: Vec::new(),
-            activation: Vec::new(), left: Vec::new(), down_chunks: Vec::new(),
+            activation: Vec::new(),
+            tmac_in_g: crate::tmac::TmacActivation::default(),
+            tmac_in_u: None,
+            tmac_act: Vec::new(),
+            left: Vec::new(), down_chunks: Vec::new(),
         }
     }
 
@@ -4777,122 +4793,174 @@ impl DecodeExpertScratch {
         self.combined.resize(ne, 0.0);
         self.combined.fill(0.0);
         if k == 0 { return &self.combined; }
-        let t = |s: &str| m.w.layer(il, s).unwrap_or_else(|e| panic!("{e:#}"));
-        let (gate, up, down) = (t("ffn_gate_exps.weight"), t("ffn_up_exps.weight"), t("ffn_down_exps.weight"));
-        let (dg, dd) = (int_dot(gate.ty).unwrap(), int_dot(down.ty).unwrap());
-        self.input.clear();
-        self.input.extend(h.chunks(256).map(quantize_q8k_block));
-        let xq = &self.input;
+        let tmac = m.tmac.as_deref().and_then(|tm| Some((tm, tm.layer_gate(il)?, tm.layer_up(il)?, tm.layer_down(il)?)));
         let (gu_rows, down_rows) = (128usize, 128usize);
         let (ga, da) = ((2 * ff).div_ceil(gu_rows), ne.div_ceil(down_rows));
         let blocks = ff.div_ceil(256);
         self.gate_up.resize(self.gate_up.len().max(2 * k * ff), 0.0);
         self.output.resize(self.output.len().max(k * ne), 0.0);
-        self.activation.resize_with(self.activation.len().max(k * blocks), || Q8K { d: 0.0, qs: [0; 256], bs: [0; 16] });
         self.left.resize_with(self.left.len().max(k), || AtomicUsize::new(0));
         self.down_chunks.resize_with(self.down_chunks.len().max(k), || AtomicUsize::new(0));
         let (left, down_chunks) = (&self.left[..k], &self.down_chunks[..k]);
         for counter in left { counter.store(ga, Relaxed); }
         for counter in down_chunks { counter.store(usize::MAX, Relaxed); }
-        let (ap, op, aq) = (SendPtr(self.gate_up.as_mut_ptr()), SendPtr(self.output.as_mut_ptr()), SendPtr(self.activation.as_mut_ptr()));
+        let (ap, op) = (SendPtr(self.gate_up.as_mut_ptr()), SendPtr(self.output.as_mut_ptr()));
         let next_a = AtomicUsize::new(0);
-        let (rbg, rbd) = (gate.row_bytes(), down.row_bytes());
-        #[cfg(target_feature = "avx2")]
-        let use_iq4xs = gate.ty == GgmlType::IQ4XS && uses_avx2_dot(dg, avx2::dot_iq4xs);
-        #[cfg(target_feature = "avx2")]
-        let xq_iq4xs: Option<&[avx2::Iq4XsQ8]> = if use_iq4xs {
-            avx2::pack_iq4xs_q8k_into(xq, &mut self.input_iq4xs);
-            Some(&self.input_iq4xs)
-        } else { None };
-        #[cfg(target_feature = "avx2")]
-        let use_q4k_down = down.ty == GgmlType::Q4K && uses_avx2_dot(dd, avx2::dot_q4k);
-        on_pool(|| {
-            let (ap, op, aq) = (ap, op, aq);
-            loop {
-                let i = next_a.fetch_add(1, Relaxed);
-                if i >= k * ga { break; }
-                let (j, ch) = (i / ga, i % ga);
-                let e = sel[j].0;
-                let (ge, ue) = (gate.expert(e, n), up.expert(e, n));
-                let r_start = ch * gu_rows;
-                let r_end = ((ch + 1) * gu_rows).min(2 * ff);
-                #[cfg(target_feature = "avx2")]
-                if let Some(xqp) = xq_iq4xs {
-                    let mut r = r_start;
-                    while r < r_end {
-                        let (t, rr, lim) = if r < ff { (&ge, r, r_end.min(ff) - r) } else { (&ue, r - ff, r_end - r) };
-                        let mut k2 = 0;
-                        while k2 + 2 <= lim {
-                            let off0 = (rr + k2) * rbg;
-                            let off1 = off0 + rbg;
-                            let [v0, v1] = avx2::dot2_iq4xs_packed(&t.data[off0..off0 + rbg], &t.data[off1..off1 + rbg], xqp);
-                            unsafe {
-                                *ap.0.add(2 * j * ff + r + k2) = v0 * t.scale;
-                                *ap.0.add(2 * j * ff + r + k2 + 1) = v1 * t.scale;
-                            }
-                            k2 += 2;
-                        }
-                        if k2 < lim {
-                            let off = (rr + k2) * rbg;
-                            unsafe { *ap.0.add(2 * j * ff + r + k2) = avx2::dot_iq4xs_packed(&t.data[off..off + rbg], xqp) * t.scale; }
-                        }
-                        r += lim;
+
+        if let Some((tm, tm_g, tm_u, tm_d)) = tmac {
+            self.tmac_in_g.build(h, tm_g.fmt.group_size);
+            let in_u = if tm_u.fmt.group_size == tm_g.fmt.group_size {
+                &self.tmac_in_g
+            } else {
+                let u_buf = self.tmac_in_u.get_or_insert_with(Default::default);
+                u_buf.build(h, tm_u.fmt.group_size);
+                &*u_buf
+            };
+            let in_g = &self.tmac_in_g;
+            self.tmac_act.resize_with(k, Default::default);
+            let taqp = SendPtr(self.tmac_act.as_mut_ptr());
+            on_pool(|| {
+                let (ap, op, taqp) = (ap, op, taqp);
+                let mut swiglu = vec![0.0f32; ff];
+                loop {
+                    let i = next_a.fetch_add(1, Relaxed);
+                    if i >= k * ga { break; }
+                    let (j, ch) = (i / ga, i % ga);
+                    let e = sel[j].0;
+                    let r_start = ch * gu_rows;
+                    let r_end = ((ch + 1) * gu_rows).min(2 * ff);
+                    if r_start < ff {
+                        let hi = r_end.min(ff);
+                        tm.gemv_rows(tm_g, e, r_start, hi, &[in_g], |_, r, v| unsafe { *ap.0.add(2 * j * ff + r) = v; });
                     }
-                } else {
+                    if r_end > ff {
+                        let lo = r_start.saturating_sub(ff);
+                        let hi = r_end - ff;
+                        tm.gemv_rows(tm_u, e, lo, hi, &[in_u], |_, r, v| unsafe { *ap.0.add(2 * j * ff + ff + r) = v; });
+                    }
+                    if left[j].fetch_sub(1, AcqRel) == 1 {
+                        let g = unsafe { std::slice::from_raw_parts(ap.0.add(2 * j * ff), 2 * ff) };
+                        let (gate_s, up_s) = g.split_at(ff);
+                        for ((dst, &gv), &uv) in swiglu.iter_mut().zip(gate_s).zip(up_s) { *dst = ops::silu(gv) * uv; }
+                        unsafe { (&mut *taqp.0.add(j)).build(&swiglu, tm_d.fmt.group_size); }
+                        down_chunks[j].store(da, Release);
+                    }
+                }
+                let mut cursor = 0;
+                while let Some((j, ch)) = claim_down(down_chunks, &mut cursor, da) {
+                    let act_j = unsafe { &*taqp.0.add(j) };
+                    let r_start = ch * down_rows;
+                    let r_end = ((ch + 1) * down_rows).min(ne);
+                    tm.gemv_rows(tm_d, sel[j].0, r_start, r_end, &[act_j], |_, r, v| unsafe { *op.0.add(j * ne + r) = v; });
+                }
+            });
+        } else {
+            let t = |s: &str| m.w.layer(il, s).unwrap_or_else(|e| panic!("{e:#}"));
+            let (gate, up, down) = (t("ffn_gate_exps.weight"), t("ffn_up_exps.weight"), t("ffn_down_exps.weight"));
+            let (dg, dd) = (int_dot(gate.ty).unwrap(), int_dot(down.ty).unwrap());
+            self.input.clear();
+            self.input.extend(h.chunks(256).map(quantize_q8k_block));
+            let xq = &self.input;
+            self.activation.resize_with(self.activation.len().max(k * blocks), || Q8K { d: 0.0, qs: [0; 256], bs: [0; 16] });
+            let aq = SendPtr(self.activation.as_mut_ptr());
+            let (rbg, rbd) = (gate.row_bytes(), down.row_bytes());
+            #[cfg(target_feature = "avx2")]
+            let use_iq4xs = gate.ty == GgmlType::IQ4XS && uses_avx2_dot(dg, avx2::dot_iq4xs);
+            #[cfg(target_feature = "avx2")]
+            let xq_iq4xs: Option<&[avx2::Iq4XsQ8]> = if use_iq4xs {
+                avx2::pack_iq4xs_q8k_into(xq, &mut self.input_iq4xs);
+                Some(&self.input_iq4xs)
+            } else { None };
+            #[cfg(target_feature = "avx2")]
+            let use_q4k_down = down.ty == GgmlType::Q4K && uses_avx2_dot(dd, avx2::dot_q4k);
+            on_pool(|| {
+                let (ap, op, aq) = (ap, op, aq);
+                loop {
+                    let i = next_a.fetch_add(1, Relaxed);
+                    if i >= k * ga { break; }
+                    let (j, ch) = (i / ga, i % ga);
+                    let e = sel[j].0;
+                    let (ge, ue) = (gate.expert(e, n), up.expert(e, n));
+                    let r_start = ch * gu_rows;
+                    let r_end = ((ch + 1) * gu_rows).min(2 * ff);
+                    #[cfg(target_feature = "avx2")]
+                    if let Some(xqp) = xq_iq4xs {
+                        let mut r = r_start;
+                        while r < r_end {
+                            let (t, rr, lim) = if r < ff { (&ge, r, r_end.min(ff) - r) } else { (&ue, r - ff, r_end - r) };
+                            let mut k2 = 0;
+                            while k2 + 2 <= lim {
+                                let off0 = (rr + k2) * rbg;
+                                let off1 = off0 + rbg;
+                                let [v0, v1] = avx2::dot2_iq4xs_packed(&t.data[off0..off0 + rbg], &t.data[off1..off1 + rbg], xqp);
+                                unsafe {
+                                    *ap.0.add(2 * j * ff + r + k2) = v0 * t.scale;
+                                    *ap.0.add(2 * j * ff + r + k2 + 1) = v1 * t.scale;
+                                }
+                                k2 += 2;
+                            }
+                            if k2 < lim {
+                                let off = (rr + k2) * rbg;
+                                unsafe { *ap.0.add(2 * j * ff + r + k2) = avx2::dot_iq4xs_packed(&t.data[off..off + rbg], xqp) * t.scale; }
+                            }
+                            r += lim;
+                        }
+                    } else {
+                        for r in r_start..r_end {
+                            // rows 0..ff are gate, ff..2ff up: a[2 j ff + r] as in `experts`
+                            let (t, rr) = if r < ff { (&ge, r) } else { (&ue, r - ff) };
+                            unsafe { *ap.0.add(2 * j * ff + r) = dg(&t.data[rr * rbg..(rr + 1) * rbg], xq) * t.scale; }
+                        }
+                    }
+                    #[cfg(not(target_feature = "avx2"))]
                     for r in r_start..r_end {
-                        // rows 0..ff are gate, ff..2ff up: a[2 j ff + r] as in `experts`
                         let (t, rr) = if r < ff { (&ge, r) } else { (&ue, r - ff) };
                         unsafe { *ap.0.add(2 * j * ff + r) = dg(&t.data[rr * rbg..(rr + 1) * rbg], xq) * t.scale; }
                     }
-                }
-                #[cfg(not(target_feature = "avx2"))]
-                for r in r_start..r_end {
-                    let (t, rr) = if r < ff { (&ge, r) } else { (&ue, r - ff) };
-                    unsafe { *ap.0.add(2 * j * ff + r) = dg(&t.data[rr * rbg..(rr + 1) * rbg], xq) * t.scale; }
-                }
-                if left[j].fetch_sub(1, AcqRel) == 1 {
-                    let g = unsafe { std::slice::from_raw_parts(ap.0.add(2 * j * ff), 2 * ff) };
-                    // Only the last gate/up task writes this expert's activation. The release
-                    // below publishes the complete slice to all its down tasks.
-                    let act = unsafe { std::slice::from_raw_parts_mut(aq.0.add(j * blocks), blocks) };
-                    let (gate, up) = g.split_at(ff);
-                    for ((gate, up), dst) in gate.chunks(256).zip(up.chunks(256)).zip(act) {
-                        let mut values = [0.0; 256];
-                        for ((v, &g), &u) in values.iter_mut().zip(gate).zip(up) { *v = ops::silu(g) * u; }
-                        *dst = quantize_q8k_block(&values[..gate.len()]);
-                    }
-                    down_chunks[j].store(da, Release);
-                }
-            }
-            let mut cursor = 0;
-            while let Some((j, ch)) = claim_down(down_chunks, &mut cursor, da) {
-                let de = down.expert(sel[j].0, n);
-                let x = unsafe { std::slice::from_raw_parts(aq.0.add(j * blocks), blocks) };
-                let r_start = ch * down_rows;
-                let r_end = ((ch + 1) * down_rows).min(ne);
-                #[cfg(target_feature = "avx2")]
-                if use_q4k_down {
-                    let mut r = r_start;
-                    while r + 2 <= r_end {
-                        let off0 = r * rbd;
-                        let off1 = off0 + rbd;
-                        let [v0, v1] = avx2::dot2_rows_q4k(&de.data[off0..off0 + rbd], &de.data[off1..off1 + rbd], x);
-                        unsafe {
-                            *op.0.add(j * ne + r) = v0 * de.scale;
-                            *op.0.add(j * ne + r + 1) = v1 * de.scale;
+                    if left[j].fetch_sub(1, AcqRel) == 1 {
+                        let g = unsafe { std::slice::from_raw_parts(ap.0.add(2 * j * ff), 2 * ff) };
+                        // Only the last gate/up task writes this expert's activation. The release
+                        // below publishes the complete slice to all its down tasks.
+                        let act = unsafe { std::slice::from_raw_parts_mut(aq.0.add(j * blocks), blocks) };
+                        let (gate, up) = g.split_at(ff);
+                        for ((gate, up), dst) in gate.chunks(256).zip(up.chunks(256)).zip(act) {
+                            let mut values = [0.0; 256];
+                            for ((v, &g), &u) in values.iter_mut().zip(gate).zip(up) { *v = ops::silu(g) * u; }
+                            *dst = quantize_q8k_block(&values[..gate.len()]);
                         }
-                        r += 2;
+                        down_chunks[j].store(da, Release);
                     }
-                    if r < r_end {
-                        unsafe { *op.0.add(j * ne + r) = dd(&de.data[r * rbd..(r + 1) * rbd], x) * de.scale; }
+                }
+                let mut cursor = 0;
+                while let Some((j, ch)) = claim_down(down_chunks, &mut cursor, da) {
+                    let de = down.expert(sel[j].0, n);
+                    let x = unsafe { std::slice::from_raw_parts(aq.0.add(j * blocks), blocks) };
+                    let r_start = ch * down_rows;
+                    let r_end = ((ch + 1) * down_rows).min(ne);
+                    #[cfg(target_feature = "avx2")]
+                    if use_q4k_down {
+                        let mut r = r_start;
+                        while r + 2 <= r_end {
+                            let off0 = r * rbd;
+                            let off1 = off0 + rbd;
+                            let [v0, v1] = avx2::dot2_rows_q4k(&de.data[off0..off0 + rbd], &de.data[off1..off1 + rbd], x);
+                            unsafe {
+                                *op.0.add(j * ne + r) = v0 * de.scale;
+                                *op.0.add(j * ne + r + 1) = v1 * de.scale;
+                            }
+                            r += 2;
+                        }
+                        if r < r_end {
+                            unsafe { *op.0.add(j * ne + r) = dd(&de.data[r * rbd..(r + 1) * rbd], x) * de.scale; }
+                        }
+                    } else {
+                        for r in r_start..r_end { unsafe { *op.0.add(j * ne + r) = dd(&de.data[r * rbd..(r + 1) * rbd], x) * de.scale; } }
                     }
-                } else {
+                    #[cfg(not(target_feature = "avx2"))]
                     for r in r_start..r_end { unsafe { *op.0.add(j * ne + r) = dd(&de.data[r * rbd..(r + 1) * rbd], x) * de.scale; } }
                 }
-                #[cfg(not(target_feature = "avx2"))]
-                for r in r_start..r_end { unsafe { *op.0.add(j * ne + r) = dd(&de.data[r * rbd..(r + 1) * rbd], x) * de.scale; } }
-            }
-        });
+            });
+        }
         if !m.loras.is_empty() {
             let name = format!("blk.{il}.ffn_down_exps.weight");
             for (j, &(e, _)) in sel.iter().enumerate() {
@@ -5023,6 +5091,9 @@ pub struct MultiExpertScratch {
     #[cfg(target_feature = "avx2")]
     xq_iq4xs: Vec<Vec<avx2::Iq4XsQ8>>,
     activation: Vec<Q8K>,
+    tmac_in_g: Vec<crate::tmac::TmacActivation>,
+    tmac_in_u: Vec<crate::tmac::TmacActivation>,
+    tmac_act: Vec<crate::tmac::TmacActivation>,
     left: Vec<std::sync::atomic::AtomicUsize>,
     down_chunks: Vec<std::sync::atomic::AtomicUsize>,
 }
@@ -5035,7 +5106,11 @@ impl MultiExpertScratch {
             xq: Vec::new(), xqf: Vec::new(),
             #[cfg(target_feature = "avx2")]
             xq_iq4xs: Vec::new(),
-            activation: Vec::new(), left: Vec::new(), down_chunks: Vec::new(),
+            activation: Vec::new(),
+            tmac_in_g: Vec::new(),
+            tmac_in_u: Vec::new(),
+            tmac_act: Vec::new(),
+            left: Vec::new(), down_chunks: Vec::new(),
         }
     }
 
@@ -5045,8 +5120,6 @@ impl MultiExpertScratch {
         use std::sync::atomic::{AtomicUsize, Ordering::{Relaxed, Release, AcqRel}};
         let c = &m.cfg;
         let (n, ff, ne, k) = (c.n_expert, c.n_ff_exp, c.n_embd, pairs.len());
-        let t = |s: &str| m.w.layer(il, s).unwrap_or_else(|e| panic!("{e:#}"));
-        let (gate, up, down) = (t("ffn_gate_exps.weight"), t("ffn_up_exps.weight"), t("ffn_down_exps.weight"));
 
         self.order.clear();
         self.order.extend(0..k);
@@ -5076,6 +5149,98 @@ impl MultiExpertScratch {
             idx = end;
         }
         let ng = self.g_exp.len();
+        let ch_gu: usize = if hs.len() <= 4 { 128 } else { 32 };
+        let ch_dn: usize = if hs.len() <= 4 { 128 } else { 32 };
+        let (ga, da) = ((2 * ff).div_ceil(ch_gu), ne.div_ceil(ch_dn));
+        let act_blocks = ff.div_ceil(256);
+
+        self.gate_up.resize(self.gate_up.len().max(2 * k * ff), 0.0);
+        self.down_out.resize(self.down_out.len().max(k * ne), 0.0);
+        self.left.resize_with(self.left.len().max(ng), || AtomicUsize::new(0));
+        self.down_chunks.resize_with(self.down_chunks.len().max(ng), || AtomicUsize::new(0));
+        let (left, down_chunks) = (&self.left[..ng], &self.down_chunks[..ng]);
+        for c_l in left { c_l.store(ga, Relaxed); }
+        for c_d in down_chunks { c_d.store(usize::MAX, Relaxed); }
+        let (tp, dp) = (SendPtr(self.gate_up.as_mut_ptr()), SendPtr(self.down_out.as_mut_ptr()));
+        let next_a = AtomicUsize::new(0);
+        let (g_exp, g_start, g_len, toks_flat) = (&self.g_exp, &self.g_start, &self.g_len, &self.toks_flat);
+
+        let tmac = m.tmac.as_deref().and_then(|tm| Some((tm, tm.layer_gate(il)?, tm.layer_up(il)?, tm.layer_down(il)?)));
+        if let Some((tm, tm_g, tm_u, tm_d)) = tmac {
+            self.tmac_in_g.resize_with(hs.len(), Default::default);
+            if hs.len() <= 4 {
+                for (dst, h) in self.tmac_in_g[..hs.len()].iter_mut().zip(hs.iter()) {
+                    dst.build(h, tm_g.fmt.group_size);
+                }
+            } else {
+                self.tmac_in_g[..hs.len()].par_iter_mut().zip(hs.par_iter()).for_each(|(dst, h)| {
+                    dst.build(h, tm_g.fmt.group_size);
+                });
+            }
+            let same_in_gs = tm_u.fmt.group_size == tm_g.fmt.group_size;
+            if !same_in_gs {
+                self.tmac_in_u.resize_with(hs.len(), Default::default);
+                for (dst, h) in self.tmac_in_u[..hs.len()].iter_mut().zip(hs.iter()) {
+                    dst.build(h, tm_u.fmt.group_size);
+                }
+            }
+            let in_g = &self.tmac_in_g[..hs.len()];
+            let in_u = if same_in_gs { in_g } else { &self.tmac_in_u[..hs.len()] };
+            self.tmac_act.resize_with(k, Default::default);
+            let taqp = SendPtr(self.tmac_act.as_mut_ptr());
+            on_pool(|| {
+                let (tp, dp, taqp) = (tp, dp, taqp);
+                let mut acts_buf: Vec<&crate::tmac::TmacActivation> = Vec::with_capacity(32);
+                let mut swiglu = vec![0.0f32; ff];
+                loop {
+                    let i = next_a.fetch_add(1, Relaxed);
+                    if i >= ng * ga { break; }
+                    let (gi, ch) = (i / ga, i % ga);
+                    let (e, at, gl) = (g_exp[gi], g_start[gi], g_len[gi]);
+                    let gtoks = &toks_flat[at..at + gl];
+                    let r_start = ch * ch_gu;
+                    let r_end = ((ch + 1) * ch_gu).min(2 * ff);
+                    if r_start < ff {
+                        let hi = r_end.min(ff);
+                        acts_buf.clear();
+                        acts_buf.extend(gtoks.iter().map(|&t| &in_g[t]));
+                        tm.gemv_rows(tm_g, e, r_start, hi, &acts_buf, |ti, r, v| unsafe { *tp.0.add(2 * ff * at + r * gl + ti) = v; });
+                    }
+                    if r_end > ff {
+                        let lo = r_start.saturating_sub(ff);
+                        let hi = r_end - ff;
+                        acts_buf.clear();
+                        acts_buf.extend(gtoks.iter().map(|&t| &in_u[t]));
+                        tm.gemv_rows(tm_u, e, lo, hi, &acts_buf, |ti, r, v| unsafe { *tp.0.add(2 * ff * at + (ff + r) * gl + ti) = v; });
+                    }
+                    if left[gi].fetch_sub(1, AcqRel) == 1 {
+                        let b = unsafe { std::slice::from_raw_parts(tp.0.add(2 * ff * at), 2 * ff * gl) };
+                        for j in 0..gl {
+                            for row_i in 0..ff {
+                                swiglu[row_i] = ops::silu(b[row_i * gl + j]) * b[(ff + row_i) * gl + j];
+                            }
+                            unsafe { (&mut *taqp.0.add(at + j)).build(&swiglu, tm_d.fmt.group_size); }
+                        }
+                        down_chunks[gi].store(da, Release);
+                    }
+                }
+                let mut cursor = 0;
+                while let Some((gi, ch)) = claim_down(down_chunks, &mut cursor, da) {
+                    let (e, at, gl) = (g_exp[gi], g_start[gi], g_len[gi]);
+                    let r_start = ch * ch_dn;
+                    let r_end = ((ch + 1) * ch_dn).min(ne);
+                    acts_buf.clear();
+                    for j in 0..gl {
+                        acts_buf.push(unsafe { &*taqp.0.add(at + j) });
+                    }
+                    tm.gemv_rows(tm_d, e, r_start, r_end, &acts_buf, |ti, r, v| unsafe { *dp.0.add(ne * at + r * gl + ti) = v; });
+                }
+            });
+            return;
+        }
+
+        let t = |s: &str| m.w.layer(il, s).unwrap_or_else(|e| panic!("{e:#}"));
+        let (gate, up, down) = (t("ffn_gate_exps.weight"), t("ffn_up_exps.weight"), t("ffn_down_exps.weight"));
 
         if self.xq.len() < hs.len() { self.xq.resize_with(hs.len(), Vec::new); }
         if hs.len() <= 4 {
@@ -5122,24 +5287,9 @@ impl MultiExpertScratch {
         #[cfg(target_feature = "avx2")]
         let use_q4k_down = down.ty == GgmlType::Q4K && uses_avx2_dot(dd, avx2::dot_q4k);
 
-        let ch_gu: usize = if hs.len() <= 4 { 128 } else { 32 };
-        let ch_dn: usize = if hs.len() <= 4 { 128 } else { 32 };
-        let (ga, da) = ((2 * ff).div_ceil(ch_gu), ne.div_ceil(ch_dn));
-        let act_blocks = ff.div_ceil(256);
-
-        self.gate_up.resize(self.gate_up.len().max(2 * k * ff), 0.0);
-        self.down_out.resize(self.down_out.len().max(k * ne), 0.0);
         self.activation.resize_with(self.activation.len().max(k * act_blocks), || Q8K { d: 0.0, qs: [0; 256], bs: [0; 16] });
-        self.left.resize_with(self.left.len().max(ng), || AtomicUsize::new(0));
-        self.down_chunks.resize_with(self.down_chunks.len().max(ng), || AtomicUsize::new(0));
-        let (left, down_chunks) = (&self.left[..ng], &self.down_chunks[..ng]);
-        for c_l in left { c_l.store(ga, Relaxed); }
-        for c_d in down_chunks { c_d.store(usize::MAX, Relaxed); }
-
-        let (tp, dp, aq) = (SendPtr(self.gate_up.as_mut_ptr()), SendPtr(self.down_out.as_mut_ptr()), SendPtr(self.activation.as_mut_ptr()));
-        let next_a = AtomicUsize::new(0);
+        let aq = SendPtr(self.activation.as_mut_ptr());
         let (rbg, rbd) = (gate.row_bytes(), down.row_bytes());
-        let (g_exp, g_start, g_len, toks_flat) = (&self.g_exp, &self.g_start, &self.g_len, &self.toks_flat);
         let xq = &self.xq[..hs.len()];
         let xqf_slice = if dgo.is_some() { &self.xqf[..hs.len()] } else { &[] };
         #[cfg(target_feature = "avx2")]

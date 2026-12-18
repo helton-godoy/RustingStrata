@@ -17,7 +17,7 @@ fn scale(out: &mut [u8], value: f32) -> f32 {
 fn row(input: &[f32], output: &mut [u8], ty: GgmlType, block: impl Fn(&[f32], &mut [u8])) {
     assert_eq!(input.len() % 32, 0);
     assert_eq!(output.len(), ty.row_bytes(input.len() as u64));
-    for (x, b) in input.chunks_exact(32).zip(output.chunks_exact_mut(ty.block_bytes())) {
+    for (x, b) in input.as_chunks::<32>().0.iter().zip(output.chunks_exact_mut(ty.block_bytes())) {
         block(x, b);
     }
 }
@@ -76,7 +76,7 @@ pub fn quantize_tensor_to(t: &Tensor<'_>, dst: GgmlType) -> anyhow::Result<Vec<u
         _ => anyhow::bail!("unsupported dense requant type {}", dst.name()),
     };
     let stride = dst.row_bytes(t.cols as u64);
-    anyhow::ensure!(stride > 0 && t.cols % dst.block_elems() == 0, "unaligned dense requant row: {}", t.cols);
+    anyhow::ensure!(stride > 0 && t.cols.is_multiple_of(dst.block_elems()), "unaligned dense requant row: {}", t.cols);
     let mut data = vec![0; t.rows * stride];
     data.par_chunks_mut(stride).zip(t.data.par_chunks(t.row_bytes())).try_for_each_init(
         || vec![0f32; t.cols],

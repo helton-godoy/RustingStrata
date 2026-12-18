@@ -24,7 +24,7 @@ impl std::str::FromStr for DenseRequant {
 
 impl DenseRequant {
     pub(super) fn target(self, name: &str, ty: GgmlType, cols: usize, rows: usize, c: &ModelConfig) -> Option<GgmlType> {
-        if rows <= 1 || cols < 64 || cols % 32 != 0 || c.hadamard.as_ref().is_some_and(|h| h.dense)
+        if rows <= 1 || cols < 64 || !cols.is_multiple_of(32) || c.hadamard.as_ref().is_some_and(|h| h.dense)
             || self.ty.row_bytes(cols as u64) >= ty.row_bytes(cols as u64) {
             return None;
         }
