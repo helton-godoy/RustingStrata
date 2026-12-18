@@ -214,3 +214,35 @@ Sobre um repositório Rust temporário (`safe_math`, com bug `a + b` em `add_bou
 - **Armazenamento dos modelos:** os shards `UD-IQ4_XS` utilizados nesta validação ficam no SSD SATA **`KINGSTON SUV400S37240G`** (`/dev/sda1`, `/media/helton/arquivos`), enquanto os shards `Swift-Qwen4-35B-A3B-IQ4_XS` e o repositório residem no NVMe **`UMIS RPJTJ256MEE1OWX`** (`/dev/nvme0n1`).
 - **Ajustes já ativos no sistema operacional:** `/etc/sysctl.d/99-rustingstrata-llm.conf` (`vm.swappiness = 1`, `vm.vfs_cache_pressure = 50`, `vm.compaction_proactiveness = 0`, `vm.watermark_boost_factor = 0`, `vm.page-cluster = 0`, `vm.dirty_background_ratio = 5`, `vm.dirty_ratio = 20`, `kernel.sched_autogroup_enabled = 0`) e `/etc/security/limits.d/99-rustingstrata-llm.conf` (`nice -15`, `memlock unlimited` para `helton`).
 
+### 5.4 Comparativo pareado: Qwen4-35B-A3B-UD-IQ4_XS (SATA) vs Swift-Qwen4-35B-A3B-IQ4_XS (NVMe)
+
+Ambos os GGUFs possuem exatamente a mesma arquitetura (`qwen4exp`, 40 camadas, 256 especialistas, `n_vocab = 248.320`) e a mesma distribuição de tensores (`24 BF16`, `1 F16`, `335 F32`, `1 IQ4_NL`, `80 IQ4_XS`, `40 Q4_K`, `48 Q5_K`, `81 Q6_K`, `302 Q8_0`, shards de `20G + 11G`). Repetimos no **Swift-Qwen4-35B-A3B-IQ4_XS** (`ukisai/Swift-Qwen4-35B-A3B-GGUF@660ec6cb`, no NVMe) exatamente os mesmos protocolos das seções 5.1 e 5.2:
+
+#### Sweep de contexto (`--mode auto --reps 2 --fill 70 --budget-probe`, perfis frios isolados por janela)
+
+| Janela | Modo | Pass (UD / Swift) | Cold TTFT UD vs Swift | Warm TTFT UD vs Swift | Cold Prefill (tok/s) | Decode Warm (tok/s) | Pico VRAM (MiB) | Budget |
+|---:|---|---:|---:|---:|---:|---:|---:|---|
+| **8.192** | `vram` (`--kv q5`) | **2/2 / 2/2** | 40,43 s / 41,73 s | 3,00 s / **1,97 s** | 154,1 / 151,2 | 20,6 / **20,8** | 3.453 / 3.453 | `400-ok` |
+| **16.384** | `vram` (`--kv q5`) | **2/2 / 2/2** | 75,32 s / **67,92 s** | 3,43 s / **1,92 s** | 152,8 / **169,7** | 18,9 / **21,2** | 3.453 / 3.453 | `400-ok` |
+| **24.576** | `long-ctx` (`--kv f16`, host) | **2/2 / 2/2** | 146,59 s / **96,34 s** | 7,42 s / **1,89 s** | 125,6 / **177,5** | 11,3 / **18,1** | 3.421 / 3.421 | `400-ok` |
+| **32.768** | `long-ctx` (`--kv f16`, host) | **2/2 / 2/2** | 145,00 s / **131,31 s** | 5,03 s / **1,76 s** | 157,4 / **173,7** | 14,8 / **17,5** | 3.453 / 3.453 | `400-ok` |
+
+#### Tarefa autônoma ponta a ponta (`safe_math`, `--ctx 16384 --worktree fix-overflow`, KV append-only `v2`)
+
+| Métrica | `UD-IQ4_XS` (SATA SSD) | `Swift-IQ4_XS` (NVMe) | Diferença |
+|---|---:|---:|---:|
+| Resultado + `cargo test` (`2/2`) | OK (`exit 0`, `main` limpo) | OK (`exit 0`, `main` limpo) | Empate (100% correto) |
+| Turnos até concluir | 7 | **6** (`plan_update` + `edit_file` paralelos no T3) | **−1 turno** |
+| Tokens gerados totais | 822 | **730** | **−11,2%** |
+| Tokens não-cacheados em continuação (`T2..TN`) | 2.931 (em 6 turnos) | **2.461** (em 5 turnos) | **−16,0%** |
+| Prefill frio (`T1`, 2.538 tokens) | 62,65 s (40,5 tok/s) | **19,58 s** (**129,6 tok/s**) | **3,20× mais rápido** |
+| Prefill de continuação (`T2..TN`) | 61,66 s (47,5 tok/s) | **19,25 s** (**127,8 tok/s**) | **3,20× mais rápido** |
+| Prefill total (`T1..TN`) | 124,31 s | **38,83 s** | **−68,8%** |
+| Decode acumulado / taxa média | 58,46 s (`14,1 tok/s`) | **32,35 s** (**`22,6 tok/s`**) | **+60,3% tok/s** |
+| Tempo total de inferência (`prefill + decode`) | 182,77 s | **71,19 s** (`72 s` relógio) | **2,57× mais rápido** |
+
+**O que explica o ganho real (separando checkpoint de disco/perfil):**
+1. **Diferença intrínseca de checkpoint:** com perfis frios idênticos no sweep de `8K`, `UD-IQ4_XS` e `Swift-IQ4_XS` empataram em taxa de acerto no cache da GPU (`27,1%–59,0%` vs `27,1%–58,9%`), em VRAM (`3.453 MiB`) e em acurácia (`8/8`). Já no fluxo de agente de código, o **Swift** planejou e executou a edição no mesmo turno (`plan_update` + `edit_file`), terminando em **6 turnos (730 tokens)** contra **7 turnos (822 tokens)** do `UD-IQ4_XS`.
+2. **Efeito do meio físico (NVMe vs SATA) + perfil aquecido:** já a partir de `16K–32K` no sweep (mesmo com perfil frio), o **Swift no NVMe** superou o `UD-IQ4_XS` no SATA em **+10% a +41%** no prefill frio, **+12% a +60%** no decode de contexto longo (`16K`/`24K`/`32K`) e manteve **Warm TTFT abaixo de 2,0 s (`1,76–1,97 s`)** em todas as janelas. Na tarefa autônoma `v2`, somado ao perfil de especialistas já aquecido em `~/.cache/rusting_strata` (`41,6%` de *hit rate* logo no T1), o ganho combinado reduziu o tempo total de inferência de **182,77 s para 71,19 s** (**2,57×**).
+
+
