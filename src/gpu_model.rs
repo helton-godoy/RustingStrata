@@ -896,6 +896,8 @@ pub struct GpuModel<'a> {
     dense_pf: Option<DensePf>,
     /// The GPU's share of the missed experts, read from pinned host memory (see `HostShare`).
     host_exp: Option<HostShare>,
+    /// Measured PCIe DMA || CPU memory-bus makespan router for hybrid expert prefill and host share.
+    bus_router: Option<crate::bus_router::BusMakespanRouter>,
     /// `forward` lets a layer leave its last hyper-connection stream write (of "mo") to the next layer's first
     /// hc_read, which runs it fused with its norm (`hc_write_norm`): `hc_pend` holds that buffer's address, 0 none.
     hc_defer: std::cell::Cell<bool>,
@@ -2016,7 +2018,26 @@ impl<'a> GpuModel<'a> {
         }
         let moe_layers: Vec<usize> = range.clone().filter(|&il| c.is_moe_layer(il)).collect();
         let hc_cnt = if c.hc_n > 0 { Some(gpu.zeros::<u32>(HC_CNT)?) } else { None };
-        let host_exp = if cache.is_some() && !moe_layers.is_empty() { HostShare::new(m, &*gpu, &moe_layers)? } else { None };
+        let bus_router = if !moe_layers.is_empty() && (m.w.g.moe.prefill_cpu || m.w.g.moe.host_share >= 2) {
+            let first_moe = moe_layers[0];
+            let exp_bytes = crate::expert_cache::MATS.iter()
+                .filter_map(|name| m.w.layer(first_moe, name).ok())
+                .map(|w| w.data.len() / c.n_expert.max(1))
+                .sum::<usize>()
+                .max(1) as f64;
+            crate::bus_router::BusBaseline::probe(&*gpu, rayon::current_num_threads()).map(|base| {
+                crate::say!("bus probe: DMA {:.2} GB/s alone, {:.2} GB/s contended, {:.2} GB/s joint (DMA||CPU)",
+                    base.dma_bpns, base.dma_cont_bpns, base.joint_bpns);
+                crate::bus_router::BusMakespanRouter::new(base, exp_bytes)
+            })
+        } else {
+            None
+        };
+        let host_exp = if cache.is_some() && !moe_layers.is_empty() {
+            HostShare::new(m, &*gpu, &moe_layers, bus_router.as_ref())?
+        } else {
+            None
+        };
         let worker = if !moe_layers.is_empty() { Some(CpuWorker::new(m, &*gpu, moe_layers)?) } else { None };
         // R3a: prefetch the next layer's experts predicted by the previous token's routing there. Disabled on gfx11xx/iGPU
         // where the small L2 cache causes prefetching to evict active lines and hurt decode throughput.
@@ -2075,7 +2096,7 @@ impl<'a> GpuModel<'a> {
         if let Some(r) = opts.dense_requant {
             crate::say!("dense requant {}: {:.1} MiB smaller uploaded weights", r.ty.name(), requant_saved.get() as f64 / 1048576.0);
         }
-        Ok(GpuModel { m, gpu, layers, output_norm, output_hc, output, ple_ring, qsa, ple_prev: [-1, -1], saved_ple_prev: [-1, -1], ple_undo: ([-1, -1], vec![]), bufs, x, worker, logits, amax, ids, slots, step_buf, rope_buf, rope_offset: 0, hada, mrope: false, mrope_buf: gpu_mrope, pf_mrope: None, pf_mrope_buf: None, ctx, pos: 0, saved, saved_pos: 0, saved_ids: vec![], reply_base: vec![], reply_mark: 0, reply_kept: false, sys: None, parked: vec![], owner: 0, saved_owner: 0, sys_owner: 0, cache_ram: 0, cache, adapt_every, adapt_swaps, keep_decode_set, hits: 0, misses: 0, tokens: 0, mailbox_writes: Default::default(), mailbox_reads: Default::default(), pids, dense_pf, host_exp, hc_defer: Default::default(), hc_pend: Default::default(), hc_cnt, cpu_time: Duration::ZERO, resumed: Default::default(), lora_applied: Default::default(), lora_down, lora_tmp, lora_host, lora_host_deltas: lora_host || std::env::var_os("STRATA_LORA_HOST").is_some(), drafts: (0, 0), split_time: Default::default(), k, nsnap, short: 32, pf, pf_auto, pf_arena, prompt_cache_path: None, bt, mtp, dflash, ext_draft, ext_draft_pend: Vec::new(), drafts_off: None, mhc_ones, graph_tag: 0, ngram: None, first: range.start, next: None, rpc: Vec::new(), vram_margin,
+        Ok(GpuModel { m, gpu, layers, output_norm, output_hc, output, ple_ring, qsa, ple_prev: [-1, -1], saved_ple_prev: [-1, -1], ple_undo: ([-1, -1], vec![]), bufs, x, worker, logits, amax, ids, slots, step_buf, rope_buf, rope_offset: 0, hada, mrope: false, mrope_buf: gpu_mrope, pf_mrope: None, pf_mrope_buf: None, ctx, pos: 0, saved, saved_pos: 0, saved_ids: vec![], reply_base: vec![], reply_mark: 0, reply_kept: false, sys: None, parked: vec![], owner: 0, saved_owner: 0, sys_owner: 0, cache_ram: 0, cache, adapt_every, adapt_swaps, keep_decode_set, hits: 0, misses: 0, tokens: 0, mailbox_writes: Default::default(), mailbox_reads: Default::default(), pids, dense_pf, host_exp, bus_router, hc_defer: Default::default(), hc_pend: Default::default(), hc_cnt, cpu_time: Duration::ZERO, resumed: Default::default(), lora_applied: Default::default(), lora_down, lora_tmp, lora_host, lora_host_deltas: lora_host || std::env::var_os("STRATA_LORA_HOST").is_some(), drafts: (0, 0), split_time: Default::default(), k, nsnap, short: 32, pf, pf_auto, pf_arena, prompt_cache_path: None, bt, mtp, dflash, ext_draft, ext_draft_pend: Vec::new(), drafts_off: None, mhc_ones, graph_tag: 0, ngram: None, first: range.start, next: None, rpc: Vec::new(), vram_margin,
                       cur: 0, seqs, kv_cap: if grow { vec![kv0; ns] } else { vec![] }, kv0,
                       kv_win: if grow { vec![0; ns] } else { vec![] }, kv_drop: if grow { vec![0; ns] } else { vec![] },
                       kv_window_on: std::env::var_os("STRATA_KV_WINDOW").is_some_and(|v| v != "0"), rows: vec![], row_keys: HashMap::new(), row_tokens: 0, cpu_frac: 0.5, cpu_unsampled: 0, kv_stage, hand: Vec::new() })
@@ -2843,7 +2864,7 @@ impl<'a> GpuModel<'a> {
                 match prefill::Scratch::new(q.m, &*q.gpu, chunk) {
                     Ok(s) => { scratch = Some(s); break }
                     Err(e) if attempt == 0 && q.cache.is_some() => {
-                        crate::say!("prefill buffer of {chunk} tokens: {e:#}; giving the expert cache {} MB back to try again", budget / 4 >> 20);
+                        crate::say!("prefill buffer of {chunk} tokens: {e:#}; giving the expert cache {} MB back to try again", (budget / 4) >> 20);
                         budget -= budget / 4;
                     }
                     Err(e) => { err = Some(e); break }
@@ -5880,6 +5901,15 @@ impl<'a> GpuModel<'a> {
     }
 }
 
+/// `STRATA_KV_HOST=N`: the KV cache of the attention layers from block N on lives in host RAM (mapped pinned
+/// memory the GPU reads over PCIe), freeing VRAM for a longer context. `all` = every layer. `cpu_reads`: the CPU
+/// decodes this layer's attention, so the cache must stay coherent with it; otherwise only the GPU reads it.
+fn kv_alloc(gpu: &dyn Backend, il: usize, bytes: usize, cpu_reads: bool) -> anyhow::Result<Buf> {
+    if !crate::host_attn::on_host(il) { gpu.alloc(bytes) }
+    else if cpu_reads { gpu.alloc_host(bytes) }
+    else { gpu.alloc_host_gpu_reads(bytes) }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
@@ -6413,13 +6443,4 @@ mod tests {
             gm.reset().unwrap();
         });
     }
-}
-
-/// `STRATA_KV_HOST=N`: the KV cache of the attention layers from block N on lives in host RAM (mapped pinned
-/// memory the GPU reads over PCIe), freeing VRAM for a longer context. `all` = every layer. `cpu_reads`: the CPU
-/// decodes this layer's attention, so the cache must stay coherent with it; otherwise only the GPU reads it.
-fn kv_alloc(gpu: &dyn Backend, il: usize, bytes: usize, cpu_reads: bool) -> anyhow::Result<Buf> {
-    if !crate::host_attn::on_host(il) { gpu.alloc(bytes) }
-    else if cpu_reads { gpu.alloc_host(bytes) }
-    else { gpu.alloc_host_gpu_reads(bytes) }
 }

@@ -76,6 +76,21 @@ struct Engine {
     /// Pin CPU expert workers to physical cores and reserve the first core for the GPU driver thread (Linux).
     #[arg(long)]
     pin: bool,
+    /// CPU pinning topology mode: off, physical-all, dedicated-host, pcores, or pcores-smt (`--pin` aliases dedicated-host).
+    #[arg(long, value_name = "MODE")]
+    pin_mode: Option<rusting_strata::gguf::PinMode>,
+    /// Pack cold CPU routed experts into T-MAC bit-plane lookup tables (auto-precision 2-4 bit, zero gather).
+    #[arg(long, conflicts_with_all = ["cold_q2_lut", "cold_q3_lut"])]
+    cold_lut: bool,
+    /// Pack cold CPU routed experts into 2-bit T-MAC lookup tables (`~2.5 bpw`, halves DDR4 traffic).
+    #[arg(long, conflicts_with_all = ["cold_lut", "cold_q3_lut"])]
+    cold_q2_lut: bool,
+    /// Pack cold CPU routed experts into 3-bit symmetric T-MAC lookup tables (`3.5 bpw`).
+    #[arg(long, conflicts_with_all = ["cold_lut", "cold_q2_lut"])]
+    cold_q3_lut: bool,
+    /// Persistent `"TMAC\x00\x01"` mmap cache file for T-MAC packed cold CPU experts.
+    #[arg(long, value_name = "PATH")]
+    cold_lut_cache: Option<PathBuf>,
     /// Compute some experts missing from VRAM on the CPU during prompt prefill. Can change prompt numerics.
     #[arg(long)]
     prefill_cpu: bool,
@@ -678,7 +693,7 @@ impl Engine {
 
     fn open_model_with_defer(&mut self, path: &Path, defer_preload: bool) -> anyhow::Result<Gguf> {
         let g = Gguf::open_with_moe_options(path, rusting_strata::gguf::MoeOptions {
-            arena: self.arena, pin: self.pin, prefill_cpu: self.prefill_cpu,
+            arena: self.arena, pin: self.pin, pin_mode: self.pin_mode, prefill_cpu: self.prefill_cpu,
             cpu_frac: self.cpu_frac, host_share: self.host_share, no_fused: self.no_fused,
             defer_preload,
         })?;
@@ -1039,9 +1054,9 @@ impl Engine {
             Ok::<_, anyhow::Error>(scores)
         }).transpose()?;
         let opts = rusting_strata::gpu_model::GpuLoadOptions { dense_requant, head_host, strp: strp.as_deref() };
-        let mut types = rusting_strata::gpu_model::gpu_weight_types_for(&m.w.g, Some(&m.cfg), dense_requant);
+        let mut types = rusting_strata::gpu_model::gpu_weight_types_for(m.w.g, Some(&m.cfg), dense_requant);
         if let Some(dm) = &m.draft_model {
-            for t in rusting_strata::gpu_model::gpu_weight_types(&dm.w.g) {
+            for t in rusting_strata::gpu_model::gpu_weight_types(dm.w.g) {
                 if !types.contains(&t) {
                     types.push(t);
                 }
@@ -1946,8 +1961,26 @@ fn chunk_env_updates(n: usize, present: impl Fn(&str) -> bool) -> Vec<(&'static 
 }
 
 impl Engine {
+    fn cold_lut_mode(&self) -> Option<rusting_strata::tmac::ColdLutMode> {
+        if self.cold_q2_lut {
+            Some(rusting_strata::tmac::ColdLutMode::Q2)
+        } else if self.cold_q3_lut {
+            Some(rusting_strata::tmac::ColdLutMode::Q3)
+        } else if self.cold_lut {
+            Some(rusting_strata::tmac::ColdLutMode::Auto)
+        } else {
+            None
+        }
+    }
+
     fn load_inference_model<'a>(&self, g: &'a Gguf, aux: Option<&'a Gguf>) -> anyhow::Result<Model<'a>> {
-        Model::load_with_matvec(g, aux, &self.lora_specs(), self.fast_cpu && !self.gpu)
+        let cold_mode = self.cold_lut_mode();
+        let fast_matvec = (self.fast_cpu || cold_mode.is_some()) && !self.gpu;
+        let mut m = Model::load_with_matvec(g, aux, &self.lora_specs(), fast_matvec)?;
+        if let Some(mode) = cold_mode {
+            m.attach_tmac(mode, self.cold_lut_cache.as_deref())?;
+        }
+        Ok(m)
     }
 
     pub fn lora_specs(&self) -> Vec<(String, f32)> {

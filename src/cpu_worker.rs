@@ -127,10 +127,15 @@ impl CpuWorker {
         let delay = std::env::var("STRATA_TEST_WORKER_DELAY").ok().and_then(|v| v.parse::<u64>().ok()).map(Duration::from_millis);
         // The loop runs on a thread of its own pool, so the expert passes start on it at once and it takes part
         // in them instead of sleeping until a woken pool finishes (~12 us less per layer).
-        // --pin: one pool thread a physical core but the first, which the thread driving the GPU takes.
         let mut threads = rayon::current_num_threads();
-        let cores = if m.w.g.moe.pin { pin_cores(threads.min(n_cores().saturating_sub(1)).max(1)) } else { None };
-        if let Some(c) = &cores { threads = c.len(); pin_host(); }
+        let pin_mode = m.w.g.moe.resolved_pin_mode();
+        let pin_plan = pin_cores_for_mode(pin_mode, threads);
+        let cores = pin_plan.as_ref().map(|(c, _)| c.clone());
+        if let Some((c, host_core0)) = &pin_plan {
+            threads = c.len();
+            if *host_core0 { pin_host(); }
+            crate::say!("cpu pin: {:?} -> workers {:?}{}", pin_mode, c, if *host_core0 { ", host pinned to core 0" } else { "" });
+        }
         let pool = rayon::ThreadPoolBuilder::new().num_threads(threads)
             .thread_name(|i| format!("strata-experts-{i}"))
             .start_handler(move |i| if let Some(c) = cores.as_ref().and_then(|c| c.get(i)) { pin_to(*c) })
@@ -303,22 +308,77 @@ impl CpuWorker {
     pub fn busy(&self) -> Duration { Duration::from_nanos(self.busy_ns.load(Ordering::Relaxed)) }
 }
 
-/// Wait for the GPU to raise `seq` in a layer's request word: returns the word then, or as soon as it or the skip
-/// word holds a newer seq (the GPU moved on without asking); None on `stop`. Spins for 2 ms, then naps 50 us a
-/// check, so a request the GPU never sends costs no core (#141).
-fn n_cores() -> usize { pin_cores(1).map_or(0, |_| (0..1024).take_while(|c| std::path::Path::new(&format!("/sys/devices/system/cpu/cpu{c}")).exists()).filter(|&c| first_sibling(c) == Some(c)).count()) }
-
 fn first_sibling(cpu: usize) -> Option<usize> {
     std::fs::read_to_string(format!("/sys/devices/system/cpu/cpu{cpu}/topology/thread_siblings_list")).ok()?
         .trim().split([',', '-']).next()?.parse().ok()
 }
 
-/// One logical CPU on each physical core (the first of its SMT siblings) but the first core: `n` of them, from sysfs.
-fn pin_cores(n: usize) -> Option<Vec<usize>> {
-    if !cfg!(target_os = "linux") { return None; }
-    let cores: Vec<usize> = (0..1024).take_while(|c| std::path::Path::new(&format!("/sys/devices/system/cpu/cpu{c}")).exists())
-        .filter(|&c| first_sibling(c) == Some(c)).collect();
-    (cores.len() > n).then(|| cores[1..=n].to_vec())
+/// Per-logical-CPU `(cpu_id, primary_sibling, capacity_score)` ordered by `cpu_id`.
+fn linux_topology() -> Vec<(usize, usize, u64)> {
+    (0..1024).take_while(|c| std::path::Path::new(&format!("/sys/devices/system/cpu/cpu{c}")).exists())
+        .map(|c| {
+            let primary = first_sibling(c).unwrap_or(c);
+            let cap = std::fs::read_to_string(format!("/sys/devices/system/cpu/cpu{c}/cpu_capacity")).ok()
+                .and_then(|s| s.trim().parse::<u64>().ok())
+                .or_else(|| std::fs::read_to_string(format!("/sys/devices/system/cpu/cpu{c}/cpufreq/cpuinfo_max_freq")).ok()
+                    .and_then(|s| s.trim().parse::<u64>().ok()))
+                .unwrap_or(1024);
+            (c, primary, cap)
+        })
+        .collect()
+}
+
+pub fn select_pin_cores(topo: &[(usize, usize, u64)], mode: crate::gguf::PinMode, req_threads: usize) -> Option<(Vec<usize>, bool)> {
+    use crate::gguf::PinMode;
+    if mode == PinMode::Off || topo.is_empty() {
+        return None;
+    }
+    let primaries: Vec<(usize, u64)> = topo.iter().filter(|&&(c, prim, _)| c == prim).map(|&(c, _, cap)| (c, cap)).collect();
+    if primaries.is_empty() {
+        return None;
+    }
+    let req = req_threads.max(1);
+    match mode {
+        PinMode::Off => None,
+        PinMode::DedicatedHost => {
+            if primaries.len() <= 1 {
+                return None;
+            }
+            let take = req.min(primaries.len() - 1);
+            Some((primaries[1..=take].iter().map(|&(c, _)| c).collect(), true))
+        }
+        PinMode::PhysicalAll => {
+            let take = req.min(primaries.len());
+            Some((primaries[..take].iter().map(|&(c, _)| c).collect(), false))
+        }
+        PinMode::Pcores => {
+            let max_cap = primaries.iter().map(|&(_, cap)| cap).max().unwrap_or(0);
+            let thresh = (max_cap * 9) / 10;
+            let pcores: Vec<usize> = primaries.iter().filter(|&&(_, cap)| cap >= thresh).map(|&(c, _)| c).collect();
+            let take = req.min(pcores.len());
+            (take > 0).then(|| (pcores[..take].to_vec(), false))
+        }
+        PinMode::PcoresSmt => {
+            let max_cap = primaries.iter().map(|&(_, cap)| cap).max().unwrap_or(0);
+            let thresh = (max_cap * 9) / 10;
+            let p_primaries: Vec<usize> = primaries.iter().filter(|&&(_, cap)| cap >= thresh).map(|&(c, _)| c).collect();
+            let mut list = p_primaries.clone();
+            for &(c, prim, _) in topo {
+                if c != prim && p_primaries.contains(&prim) {
+                    list.push(c);
+                }
+            }
+            let take = req.min(list.len());
+            (take > 0).then(|| (list[..take].to_vec(), false))
+        }
+    }
+}
+
+fn pin_cores_for_mode(mode: crate::gguf::PinMode, req_threads: usize) -> Option<(Vec<usize>, bool)> {
+    if !cfg!(target_os = "linux") {
+        return None;
+    }
+    select_pin_cores(&linux_topology(), mode, req_threads)
 }
 
 fn set_affinity(cpus: &[usize]) {
@@ -505,5 +565,22 @@ mod tests {
         assert_eq!(cpu_picks(&v, 6, 2, 0, &keep), (vec![], true));
         assert_eq!(cpu_picks(&v, 6, 2, 1, &keep), (vec![], false));
         assert_eq!(cpu_picks(&v, 6, 2, 2, &keep), (vec![(5, 0.7)], true));
+    }
+
+    #[test]
+    fn pin_mode_selects_tiger_lake_and_hybrid_cores_cleanly() {
+        use crate::gguf::PinMode;
+        // Uniform 4-core SMT CPU (i5-11300H style: primaries 0..3, SMT 4..7)
+        let tgl = vec![(0, 0, 1024), (1, 1, 1024), (2, 2, 1024), (3, 3, 1024), (4, 0, 1024), (5, 1, 1024), (6, 2, 1024), (7, 3, 1024)];
+        assert_eq!(select_pin_cores(&tgl, PinMode::Off, 4), None);
+        assert_eq!(select_pin_cores(&tgl, PinMode::DedicatedHost, 4), Some((vec![1, 2, 3], true)));
+        assert_eq!(select_pin_cores(&tgl, PinMode::PhysicalAll, 4), Some((vec![0, 1, 2, 3], false)));
+        assert_eq!(select_pin_cores(&tgl, PinMode::Pcores, 4), Some((vec![0, 1, 2, 3], false)));
+        assert_eq!(select_pin_cores(&tgl, PinMode::PcoresSmt, 6), Some((vec![0, 1, 2, 3, 4, 5], false)));
+
+        // Hybrid 2P+2E topology (E-cores at capacity 512)
+        let hyb = vec![(0, 0, 1024), (1, 0, 1024), (2, 2, 1024), (3, 2, 1024), (4, 4, 512), (5, 5, 512)];
+        assert_eq!(select_pin_cores(&hyb, PinMode::Pcores, 4), Some((vec![0, 2], false)));
+        assert_eq!(select_pin_cores(&hyb, PinMode::PcoresSmt, 4), Some((vec![0, 2, 1, 3], false)));
     }
 }

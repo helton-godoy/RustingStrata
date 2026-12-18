@@ -1058,6 +1058,18 @@ pub fn random_access(b: &[u8]) {
     if e > a { madvise(a, e - a, 1); }
 }
 
+/// Hint transparent huge pages (`MADV_HUGEPAGE = 14`) on contiguous sequentially streamed weights (`>= 2 MiB`).
+pub fn hugepage(p: usize, n: usize) {
+    let (a, e) = ((p + 4095) & !4095, (p + n) & !4095);
+    if e > a { madvise(a, e - a, 14); }
+}
+
+/// Prevent THP 2 MiB fault amplification (`MADV_NOHUGEPAGE = 15`) on sparse random-access tables (e.g. `per_layer_token_embd`).
+pub fn no_hugepage(p: usize, n: usize) {
+    let (a, e) = ((p + 4095) & !4095, (p + n) & !4095);
+    if e > a { madvise(a, e - a, 15); }
+}
+
 /// `cold` for weights a VRAM copy now serves: MADV_PAGEOUT drops the pages from the page cache too, so a model
 /// larger than RAM keeps room there for the experts it still reads from the host. STRATA_NO_PAGEOUT turns it off.
 pub fn drop_cached(b: &[u8]) {

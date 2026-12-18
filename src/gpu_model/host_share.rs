@@ -53,6 +53,7 @@ impl HostShare {
         m: &Model,
         gpu: &dyn Backend,
         moe_layers: &[usize],
+        bus: Option<&crate::bus_router::BusMakespanRouter>,
     ) -> anyhow::Result<Option<HostShare>> {
         let c = &m.cfg;
         let hmin = m.w.g.moe.host_share;
@@ -70,6 +71,14 @@ impl HostShare {
         // size the room after the expert slots, so the two cannot disagree.
         if !Self::will_build(m, gpu) || pinned.is_empty() {
             return Ok(None);
+        }
+        if let Some(router) = bus {
+            let gain = router.baseline.aggregate_throughput_gain(router.expert_bytes, router.resident_ns_base, router.cpu_one_ns);
+            if !gain && std::env::var("STRATA_HOST_SHARE_GATE").as_deref() != Ok("0") {
+                crate::say!("host share: suppressed by measured DMA||CPU bus gate (joint {:.2} GB/s <= DMA {:.2} GB/s)",
+                    router.baseline.joint_bpns, router.baseline.dma_bpns);
+                return Ok(None);
+            }
         }
         let device_address = |data: &[u8]| host_device_address(data, &pinned);
         let mut layers = vec![None; c.n_layer + 1];

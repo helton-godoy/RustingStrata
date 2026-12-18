@@ -36,10 +36,40 @@ impl Value {
 #[derive(Clone, Debug)]
 pub struct TensorInfo { pub name: String, pub dims: Vec<u64>, pub ty: u32, pub offset: u64, /** Shard index. */ pub file: usize }
 
+/// CPU pinning strategy for expert workers and GPU driver thread on Linux.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum PinMode {
+    #[default]
+    Off,
+    /// Pin workers across all physical cores (0..N) without dedicating core 0 to the GPU host thread.
+    PhysicalAll,
+    /// Reserve physical core 0 (+ SMT siblings) for the GPU host thread and pin workers to cores 1..N (`--pin`).
+    DedicatedHost,
+    /// Pin workers across P-core primaries only (auto-detects highest capacity cores on hybrid CPUs).
+    Pcores,
+    /// Pin workers across P-core primaries first, then their SMT siblings.
+    PcoresSmt,
+}
+
+impl std::str::FromStr for PinMode {
+    type Err = anyhow::Error;
+    fn from_str(s: &str) -> anyhow::Result<Self> {
+        match s.trim() {
+            "off" => Ok(Self::Off),
+            "physical-all" => Ok(Self::PhysicalAll),
+            "dedicated-host" => Ok(Self::DedicatedHost),
+            "pcores" => Ok(Self::Pcores),
+            "pcores-smt" => Ok(Self::PcoresSmt),
+            other => anyhow::bail!("--pin-mode must be off, physical-all, dedicated-host, pcores, or pcores-smt (got {other:?})"),
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default)]
 pub struct MoeOptions {
     pub arena: bool,
     pub pin: bool,
+    pub pin_mode: Option<PinMode>,
     pub prefill_cpu: bool,
     pub cpu_frac: Option<f64>,
     pub host_share: i32,
@@ -47,6 +77,12 @@ pub struct MoeOptions {
     /// Defer background page-cache preloading until the caller invokes `Gguf::start_deferred_preload`
     /// (used by `serve` so GPU init, weight upload and warm-up do not contend for NVMe I/O).
     pub defer_preload: bool,
+}
+
+impl MoeOptions {
+    pub fn resolved_pin_mode(self) -> PinMode {
+        self.pin_mode.unwrap_or(if self.pin { PinMode::DedicatedHost } else { PinMode::Off })
+    }
 }
 
 pub struct Gguf {
@@ -228,12 +264,25 @@ impl Gguf {
         g.add_ple(path, ple)?;
         let defer = cfg!(target_os = "linux") && moe.defer_preload;
         if let Some(t) = g.tensors.get(PLE_TENSOR) {
-            let (m, _) = &g.files[t.file];
+            let (m, data_off) = &g.files[t.file];
+            if let Ok(ty) = GgmlType::from_u32(t.ty) {
+                let n = ty.row_bytes(t.dims.first().copied().unwrap_or(0)) * t.dims.iter().skip(1).product::<u64>() as usize;
+                let base = m.0.as_ptr() as usize + *data_off + t.offset as usize;
+                crate::weights::no_hugepage(base, n);
+            }
             if !m.2 && matches!(m.0, Bytes::File(_)) {
                 if defer {
                     g.preloads.lock().unwrap_or_else(|e| e.into_inner()).deferred_ple = Some((m.1.clone(), m.0.len()));
                 } else {
                     g.ple_preload = preload_ple_page_cache(&m.1, m.0.len());
+                }
+            }
+        }
+        #[cfg(target_os = "linux")]
+        if crate::weights::fits_ram() || std::env::var_os("STRATA_HUGEPAGE").is_some() {
+            for &(_, start, len) in &g.expert_ranges() {
+                if len >= (2 << 20) {
+                    crate::weights::hugepage(start, len);
                 }
             }
         }
