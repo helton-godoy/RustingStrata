@@ -75,7 +75,16 @@ impl Model<'_> {
 }
 
 /// qwen4exp per-layer embedding (PLE): n-gram hash constants from the GGUF.
-struct Ple { mult: Vec<u64>, off: Vec<u64>, vocab: Vec<u64>, eos: i64, heads_per_ngram: usize, direct: Option<crate::weights::DirectRows> }
+struct Ple {
+    mult: Vec<u64>,
+    off: Vec<u64>,
+    vocab: Vec<u64>,
+    eos: i64,
+    heads_per_ngram: usize,
+    direct: Option<crate::weights::DirectRows>,
+    batch_reader: Option<std::sync::Arc<crate::io_uring_direct::DirectBatchReader>>,
+    row_cache: Option<std::sync::Arc<crate::io_uring_direct::PleRowCache>>,
+}
 
 // PLE geometry, checked against the GGUF at load: n-grams up to 3 tokens, `heads_per_ngram` hash heads per n-gram order,
 // a 4-tap causal conv dilated by the n-gram size, so it reads rows t-9, t-6, t-3, t.
@@ -558,11 +567,18 @@ impl<'a> Model<'a> {
             let t = w.get("per_layer_token_embd.weight")?;
             crate::weights::no_hugepage(t.data.as_ptr() as usize, t.data.len());
             crate::weights::random_access(t.data);
-            let direct = g.tensors.get("per_layer_token_embd.weight").and_then(|i| {
-                let (f, at) = g.file_of(i);
-                crate::weights::DirectRows::open(f, at, t.row_bytes())
-            });
-            let ple = Ple { mult: arr("layer_multipliers")?, off: arr("head_offsets")?, vocab: arr("head_vocab_sizes")?, eos: int("eos_token_id")? as i64, heads_per_ngram, direct };
+            let (direct, batch_reader, row_cache) = match g.tensors.get("per_layer_token_embd.weight") {
+                Some(i) => {
+                    let (f, at) = g.file_of(i);
+                    let direct = crate::weights::DirectRows::open(f, at, t.row_bytes());
+                    let cache_bytes = (g.moe.ple_cache_mib << 20).min(t.data.len());
+                    let row_cache = crate::io_uring_direct::PleRowCache::new(cache_bytes, t.row_bytes()).map(std::sync::Arc::new);
+                    let batch_reader = crate::io_uring_direct::DirectBatchReader::open(f, at, t.row_bytes(), true).map(std::sync::Arc::new);
+                    (direct, batch_reader, row_cache)
+                }
+                None => (None, None, None),
+            };
+            let ple = Ple { mult: arr("layer_multipliers")?, off: arr("head_offsets")?, vocab: arr("head_vocab_sizes")?, eos: int("eos_token_id")? as i64, heads_per_ngram, direct, batch_reader, row_cache };
             let heads = (PLE_NGRAM - 1) * heads_per_ngram;
             anyhow::ensure!(ple.mult.len() == PLE_NGRAM && ple.off.len() == heads && ple.vocab.len() == heads
                 && ple.vocab.iter().all(|&v| v > 0) && heads * cfg.n_embd_ple == cfg.n_embd, "bad PLE metadata");
@@ -975,11 +991,38 @@ impl<'a> Model<'a> {
         pe
     }
 
+    pub(crate) fn ple_preview_rows(&self, prev: &mut [i64; 2], tokens: &[u32]) -> Vec<u64> {
+        tokens.iter().flat_map(|&t| self.ple_rows(prev, t)).collect()
+    }
+
+    pub(crate) fn ple_prefetcher(&self) -> Option<crate::io_uring_direct::PlePrefetcher> {
+        let p = self.ple.as_ref()?;
+        let (r, c) = (p.batch_reader.as_ref()?, p.row_cache.as_ref()?);
+        Some(crate::io_uring_direct::PlePrefetcher::start(std::sync::Arc::clone(r), std::sync::Arc::clone(c)))
+    }
+
     pub fn ple_read(&self, rows: &[u64], out: &mut [f32]) {
         let (table, d) = (self.w.get("per_layer_token_embd.weight").unwrap(), self.cfg.n_embd_ple);
         debug_assert_eq!(out.len(), rows.len() * d, "ple_read: {} rows into {} values", rows.len(), out.len());
-        let direct = self.ple.as_ref().and_then(|p| p.direct.as_ref());
-        // ponytail: no row cache; each token reads its 16 rows from the drive. Cache hot rows if a drive is too slow.
+        let ple = self.ple.as_ref();
+        if let Some(reader) = ple.and_then(|p| p.batch_reader.as_deref()) {
+            let rb = reader.row_bytes();
+            let mut raw = vec![0u8; rows.len() * rb];
+            let cache = ple.and_then(|p| p.row_cache.as_deref());
+            match reader.read_rows_cached(cache, rows, &mut raw) {
+                Ok(()) => {
+                    for (b, e) in raw.chunks_exact(rb).zip(out.chunks_exact_mut(d)) {
+                        table.row_of(b, e);
+                    }
+                    return;
+                }
+                Err(err) => {
+                    crate::say!("PLE batch read ({} rows): {err}; read through the map", rows.len());
+                }
+            }
+        }
+        let direct = ple.and_then(|p| p.direct.as_ref());
+        // ponytail: fallback row-at-a-time direct pread / mmap when batch reader is unavailable or fails.
         let mut buf = Vec::new();
         for (r, e) in rows.iter().zip(out.chunks_exact_mut(d)) {
             match direct.map(|f| f.read(*r as usize, &mut buf)) {

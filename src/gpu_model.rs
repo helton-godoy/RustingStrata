@@ -192,6 +192,29 @@ struct Qsa { kp: GpuTensor, qp: GpuTensor, kn: GpuTensor, qn: GpuTensor, pool: V
 /// prefill rows 0 .. the chunk under `STRATA_QSA_GATHER`), prefill masks (rows of `mw` words).
 struct QsaBufs { ring: Vec<Buf>, saved: Vec<Buf>, score: Buf, sel: Buf, mask: Buf, top: usize, nbs: usize, sst: usize, mw: usize }
 
+/// Per-layer 32-way CLOCK VRAM block cache for F16 `STRATA_KV_HOST` QSA attention layers.
+struct QsaHostKvLayer {
+    vram_kc: Buf,
+    vram_vc: Buf,
+    ent_tag: Buf,
+    ent_pin: Buf,
+    ent_used: Buf,
+    clock_hand: Buf,
+    meta: Buf,
+    n_sets: usize,
+    cap_slots: usize,
+    bypass_cap: usize,
+}
+
+/// Shared scratch for resolving and filling QSA host-KV block misses across layers on CUDA.
+struct QsaHostKvScratch {
+    layers: Vec<Option<QsaHostKvLayer>>,
+    sel_vram: Buf,
+    miss_blks: Buf,
+    miss_slots: Buf,
+    kv_row_u16s: usize,
+}
+
 /// Positions a QSA pool block covers, the indexer head size and heads (the kernels' QSA_D and QSA_H).
 const QSA_POOL: usize = 4;
 const QSA_D: usize = 128;
@@ -819,6 +842,7 @@ pub struct GpuModel<'a> {
     /// previous tokens for the n-gram hash and their copy. The rings are per slot (`cur` indexes them).
     ple_ring: Option<Vec<(Buf, Buf)>>,
     qsa: Option<QsaBufs>,
+    qsa_hk: Option<QsaHostKvScratch>,
     ple_prev: [i64; 2],
     saved_ple_prev: [i64; 2],
     /// `ple_prev` before the last forward and that forward's tokens, for `rollback`.
@@ -1946,6 +1970,82 @@ impl<'a> GpuModel<'a> {
             },
             _ => None,
         };
+        let qsa_hk = if opts.kv_block_cache_mib > 0 && ns == 1 && gpu.qsa_hk_supported()
+            && let Some(qb) = qsa.as_ref()
+        {
+            let host_qsa: Vec<usize> = range.clone().filter(|&il| {
+                il < c.n_layer
+                    && matches!(c.layers[il], LayerKind::Attn)
+                    && m.w.layer(il, "indexer.k_proj.weight").is_ok()
+                    && crate::host_attn::on_host(il)
+            }).collect();
+            if host_qsa.is_empty() {
+                None
+            } else {
+                let (free_hk, _) = gpu.mem_info()?;
+                let reserve = if floor_on { vram_margin } else { vram_margin.min(512 << 20) };
+                let budget = (opts.kv_block_cache_mib << 20).min(free_hk.saturating_sub(reserve));
+                let block_words_k = gpu.kv_words(QSA_POOL * kv, c.head_dim);
+                let block_words_v = gpu.kv_words_v(QSA_POOL * kv, c.head_dim);
+                let bytes_per_block = (block_words_k + block_words_v) * 2 + 16;
+                let total_blocks = budget / bytes_per_block.max(1);
+                let min_blocks_per_layer = (qb.top + 128).max(64);
+                let n_enabled = (total_blocks / min_blocks_per_layer).min(host_qsa.len());
+                if n_enabled == 0 {
+                    crate::say!(
+                        "host KV block cache: budget {} MiB too small for 1 QSA layer (needs ~{} MiB)",
+                        budget >> 20,
+                        (min_blocks_per_layer * bytes_per_block) >> 20
+                    );
+                    None
+                } else {
+                    let total_host_qsa = host_qsa.len();
+                    let blocks_each = total_blocks / n_enabled;
+                    let bp_target = 64usize.max((qb.top / 2).min(256));
+                    let avail_sets = blocks_each.saturating_sub(bp_target) / 32;
+                    let mut n_sets = 1usize;
+                    while n_sets * 2 <= avail_sets { n_sets *= 2; }
+                    let cap_slots = n_sets * 32;
+                    let bypass_cap = blocks_each.saturating_sub(cap_slots).clamp(64, 1024);
+                    let slots_per_layer = cap_slots + bypass_cap;
+                    let mut hk_layers: Vec<Option<QsaHostKvLayer>> = (0..layers.len()).map(|_| None).collect();
+                    let mut total_bytes = 0usize;
+                    for il in host_qsa.into_iter().take(n_enabled) {
+                        let i = il - range.start;
+                        let vram_kc = gpu.alloc(slots_per_layer * block_words_k * 2)?;
+                        let vram_vc = gpu.alloc(slots_per_layer * block_words_v * 2)?;
+                        let ent_tag = gpu.zeros::<i32>(cap_slots)?;
+                        let ent_pin = gpu.zeros::<u32>(cap_slots)?;
+                        let ent_used = gpu.zeros::<i32>(cap_slots)?;
+                        let clock_hand = gpu.zeros::<i32>(n_sets)?;
+                        let meta = gpu.zeros::<i32>(4)?;
+                        gpu.qsa_hk_reset(
+                            ent_tag.addr(), ent_pin.addr(), ent_used.addr(),
+                            clock_hand.addr(), meta.addr(), cap_slots, n_sets,
+                        )?;
+                        total_bytes += vram_kc.len() + vram_vc.len() + ent_tag.len()
+                            + ent_pin.len() + ent_used.len() + clock_hand.len() + meta.len();
+                        hk_layers[i] = Some(QsaHostKvLayer {
+                            vram_kc, vram_vc, ent_tag, ent_pin, ent_used, clock_hand, meta,
+                            n_sets, cap_slots, bypass_cap,
+                        });
+                    }
+                    let sel_vram = gpu.zeros::<i32>(TMAX * qb.sst)?;
+                    let miss_blks = gpu.zeros::<i32>(slots_per_layer)?;
+                    let miss_slots = gpu.zeros::<i32>(slots_per_layer)?;
+                    total_bytes += sel_vram.len() + miss_blks.len() + miss_slots.len();
+                    crate::say!(
+                        "host KV block cache: {n_enabled}/{total_host_qsa} QSA layers, {n_sets} sets x 32 + {bypass_cap} bypass slots/layer ({:.1} MiB)",
+                        total_bytes as f64 / 1048576.0
+                    );
+                    Some(QsaHostKvScratch {
+                        layers: hk_layers, sel_vram, miss_blks, miss_slots, kv_row_u16s: kv,
+                    })
+                }
+            }
+        } else {
+            None
+        };
         let (free1, _) = gpu.mem_info()?;
         // Past the budget the driver spills buffers to system memory: RADV then runs a long prefill slowly enough to
         // hit amdgpu's job timeout and lose the device. The check now holds the whole margin, as the backend's `alloc`
@@ -2096,7 +2196,7 @@ impl<'a> GpuModel<'a> {
         if let Some(r) = opts.dense_requant {
             crate::say!("dense requant {}: {:.1} MiB smaller uploaded weights", r.ty.name(), requant_saved.get() as f64 / 1048576.0);
         }
-        Ok(GpuModel { m, gpu, layers, output_norm, output_hc, output, ple_ring, qsa, ple_prev: [-1, -1], saved_ple_prev: [-1, -1], ple_undo: ([-1, -1], vec![]), bufs, x, worker, logits, amax, ids, slots, step_buf, rope_buf, rope_offset: 0, hada, mrope: false, mrope_buf: gpu_mrope, pf_mrope: None, pf_mrope_buf: None, ctx, pos: 0, saved, saved_pos: 0, saved_ids: vec![], reply_base: vec![], reply_mark: 0, reply_kept: false, sys: None, parked: vec![], owner: 0, saved_owner: 0, sys_owner: 0, cache_ram: 0, cache, adapt_every, adapt_swaps, keep_decode_set, hits: 0, misses: 0, tokens: 0, mailbox_writes: Default::default(), mailbox_reads: Default::default(), pids, dense_pf, host_exp, bus_router, hc_defer: Default::default(), hc_pend: Default::default(), hc_cnt, cpu_time: Duration::ZERO, resumed: Default::default(), lora_applied: Default::default(), lora_down, lora_tmp, lora_host, lora_host_deltas: lora_host || std::env::var_os("STRATA_LORA_HOST").is_some(), drafts: (0, 0), split_time: Default::default(), k, nsnap, short: 32, pf, pf_auto, pf_arena, prompt_cache_path: None, bt, mtp, dflash, ext_draft, ext_draft_pend: Vec::new(), drafts_off: None, mhc_ones, graph_tag: 0, ngram: None, first: range.start, next: None, rpc: Vec::new(), vram_margin,
+        Ok(GpuModel { m, gpu, layers, output_norm, output_hc, output, ple_ring, qsa, qsa_hk, ple_prev: [-1, -1], saved_ple_prev: [-1, -1], ple_undo: ([-1, -1], vec![]), bufs, x, worker, logits, amax, ids, slots, step_buf, rope_buf, rope_offset: 0, hada, mrope: false, mrope_buf: gpu_mrope, pf_mrope: None, pf_mrope_buf: None, ctx, pos: 0, saved, saved_pos: 0, saved_ids: vec![], reply_base: vec![], reply_mark: 0, reply_kept: false, sys: None, parked: vec![], owner: 0, saved_owner: 0, sys_owner: 0, cache_ram: 0, cache, adapt_every, adapt_swaps, keep_decode_set, hits: 0, misses: 0, tokens: 0, mailbox_writes: Default::default(), mailbox_reads: Default::default(), pids, dense_pf, host_exp, bus_router, hc_defer: Default::default(), hc_pend: Default::default(), hc_cnt, cpu_time: Duration::ZERO, resumed: Default::default(), lora_applied: Default::default(), lora_down, lora_tmp, lora_host, lora_host_deltas: lora_host || std::env::var_os("STRATA_LORA_HOST").is_some(), drafts: (0, 0), split_time: Default::default(), k, nsnap, short: 32, pf, pf_auto, pf_arena, prompt_cache_path: None, bt, mtp, dflash, ext_draft, ext_draft_pend: Vec::new(), drafts_off: None, mhc_ones, graph_tag: 0, ngram: None, first: range.start, next: None, rpc: Vec::new(), vram_margin,
                       cur: 0, seqs, kv_cap: if grow { vec![kv0; ns] } else { vec![] }, kv0,
                       kv_win: if grow { vec![0; ns] } else { vec![] }, kv_drop: if grow { vec![0; ns] } else { vec![] },
                       kv_window_on: std::env::var_os("STRATA_KV_WINDOW").is_some_and(|v| v != "0"), rows: vec![], row_keys: HashMap::new(), row_tokens: 0, cpu_frac: 0.5, cpu_unsampled: 0, kv_stage, hand: Vec::new() })
@@ -2150,6 +2250,7 @@ impl<'a> GpuModel<'a> {
         self.pos = 0;
         self.rope_offset = 0;
         self.ple_prev = [-1, -1];
+        self.reset_qsa_hk()?;
         for r in &mut self.rpc { r.send(rpc::RESET, &[])?; }
         if let Some(n) = self.next.as_mut() { n.reset()?; }
         Ok(())
@@ -3844,6 +3945,7 @@ impl<'a> GpuModel<'a> {
             }
         }
         self.pos = start + keep;
+        self.reset_qsa_hk()?;
         self.rpc_rollback(start, keep)?;
         if let Some(n) = self.next.as_mut() { n.rollback(start, keep)?; }
         Ok(())
@@ -3906,6 +4008,7 @@ impl<'a> GpuModel<'a> {
             df.pend_ctx = 0;
         }
         for r in &mut self.rpc { r.send(rpc::RESTORE_STATE, &[])?; }
+        self.reset_qsa_hk()?;
         if let Some(n) = self.next.as_mut() { n.restore_state()?; }
         Ok(())
     }
@@ -3919,6 +4022,24 @@ impl<'a> GpuModel<'a> {
     /// and only once the last row has more than `top` blocks (a dense row would pay the extra launches for nothing).
     /// It changes the launches of the forward, so `run` keys its graph by it. The draft head's layer and `step_rows`
     /// do not ask.
+    fn qsa_hk_active(&self) -> bool {
+        self.qsa_hk.is_some()
+            && !self.windowed(self.cur)
+            && self.qsa.as_ref().is_some_and(|b| self.pos + 1 >= QSA_POOL * (b.top + 1))
+    }
+
+    fn reset_qsa_hk(&mut self) -> anyhow::Result<()> {
+        if let Some(hk) = &self.qsa_hk {
+            for l in hk.layers.iter().flatten() {
+                self.gpu.qsa_hk_reset(
+                    l.ent_tag.addr(), l.ent_pin.addr(), l.ent_used.addr(),
+                    l.clock_hand.addr(), l.meta.addr(), l.cap_slots, l.n_sets,
+                )?;
+            }
+        }
+        Ok(())
+    }
+
     fn qsa_par(&self, nt: usize) -> bool {
         let kw = self.kv_window().0;
         let n = if kw > 0 { kw } else { self.pos + nt };
@@ -3931,7 +4052,8 @@ impl<'a> GpuModel<'a> {
         if !self.lora_host {
             // The RoPE path (fused, offset positions, M-RoPE) is part of the recorded ops.
             let rope = if self.mrope { 2 } else { (self.rope_offset != 0) as u64 } | (self.windowed(self.cur) as u64) << 2;
-            self.gpu.graph(self.graph_tag | nt as u64 | (gq as u32 as u64) << 8 | (self.cur as u64) << 40 | rope << 48 | (self.qsa_par(nt) as u64) << 52, &mut || self.forward(nt, gq, None))
+            let hk = self.qsa_hk_active() as u64;
+            self.gpu.graph(self.graph_tag | nt as u64 | (gq as u32 as u64) << 8 | (self.cur as u64) << 40 | rope << 48 | (self.qsa_par(nt) as u64) << 52 | hk << 53, &mut || self.forward(nt, gq, None))
         } else { self.forward(nt, gq, None) }
     }
 
@@ -5494,7 +5616,7 @@ impl<'a> GpuModel<'a> {
                         g.kv_store(p("k"), p("v"), kc[self.cur].addr(), vc[self.cur].addr(), kv, nt, step, hd)?;
                     }
                     if kv_only { return Ok(0) }
-                    let (sel, sst) = match (qsa, &self.qsa) {
+                    let (sel, sst, hk_kv) = match (qsa, &self.qsa) {
                         (Some(a), Some(b)) => {
                             mv2(&a.qp, &a.kp, "iq", "ik")?;
                             g.qsa_pool(p("ik"), b.ring[self.cur].addr() + a.ring, a.pool[self.cur].addr(), a.kn.ptr, step, nt, c.n_rot, c.rope_base, eps, kd)?;
@@ -5505,14 +5627,34 @@ impl<'a> GpuModel<'a> {
                                 _ => g.rope_neox(p("iqn"), QSA_D, nt * QSA_H, QSA_H, c.n_rot, if self.mrope { self.mrope_buf.addr() } else { rope }, c.rope_base)?,
                             }
                             g.qsa_select(p("iqn"), a.pool[self.cur].addr(), b.score.addr(), b.sel.addr(), 0, step, 0, nt, b.nbs, b.top, b.sst, 0, kw, il < c.n_layer && self.qsa_par(nt))?;
-                            (b.sel.addr(), b.sst)
+                            if self.qsa_hk_active()
+                                && let Some(hk) = self.qsa_hk.as_ref()
+                                && let Some(hk_l) = hk.layers.get(il.wrapping_sub(self.first)).and_then(|o| o.as_ref())
+                            {
+                                g.qsa_hk_probe_resolve(
+                                    b.sel.addr(), hk.sel_vram.addr(),
+                                    hk_l.ent_tag.addr(), hk_l.ent_pin.addr(), hk_l.ent_used.addr(), hk_l.clock_hand.addr(), hk_l.meta.addr(),
+                                    hk.miss_blks.addr(), hk.miss_slots.addr(),
+                                    step, nt, b.sst, hk_l.n_sets, hk_l.cap_slots, hk_l.bypass_cap,
+                                )?;
+                                g.qsa_hk_fill(
+                                    kc[self.cur].addr(), vc[self.cur].addr(),
+                                    hk_l.vram_kc.addr(), hk_l.vram_vc.addr(),
+                                    hk.miss_blks.addr(), hk.miss_slots.addr(),
+                                    hk_l.meta.addr(), step, nt, hk.kv_row_u16s,
+                                )?;
+                                (hk.sel_vram.addr(), b.sst, Some((hk_l.vram_kc.addr(), hk_l.vram_vc.addr())))
+                            } else {
+                                (b.sel.addr(), b.sst, None)
+                            }
                         }
-                        _ => (0, 0),
+                        _ => (0, 0, None),
                     };
+                    let (kc_att, vc_att) = hk_kv.unwrap_or((kc[self.cur].addr(), vc[self.cur].addr()));
                     let out_gemm = vg && (nh * hd) % 64 == 0;
                     let host = sel == 0 && sink_addr == 0 && win == 0 && il < c.n_layer && crate::host_attn::on_host(il)
                         && g.attn_host(p("q"), kc[self.cur].addr(), vc[self.cur].addr(), if c.q_gate { p("qg") } else { 0 }, p("att"), step, nh, nkv, hd, 1.0 / (hd as f32).sqrt(), nt)?;
-                    let aq = if host { 0 } else { g.attn_decode_q(p("q"), kc[self.cur].addr(), vc[self.cur].addr(), if c.q_gate { p("qg") } else { 0 }, p("att"), p("attp"), step, nh, nkv, hd,
+                    let aq = if host { 0 } else { g.attn_decode_q(p("q"), kc_att, vc_att, if c.q_gate { p("qg") } else { 0 }, p("att"), p("attp"), step, nh, nkv, hd,
                                              1.0 / (hd as f32).sqrt(), gq, nt, if out_gemm || dense.is_some() { 0 } else { p("attq") }, sel, sst, sink_addr, win)? };
                     if out_gemm {
                         g.gemm_dense(o, nt, p("att"), nh * hd, p("mix"), ne, 0)?;

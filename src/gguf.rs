@@ -65,7 +65,7 @@ impl std::str::FromStr for PinMode {
     }
 }
 
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug)]
 pub struct MoeOptions {
     pub arena: bool,
     pub pin: bool,
@@ -74,9 +74,27 @@ pub struct MoeOptions {
     pub cpu_frac: Option<f64>,
     pub host_share: i32,
     pub no_fused: bool,
+    /// Size limit in MiB for the 64-shard CLOCK cache of PLE (`per_layer_token_embd.weight`) rows (default 256, 0 = off).
+    pub ple_cache_mib: usize,
     /// Defer background page-cache preloading until the caller invokes `Gguf::start_deferred_preload`
     /// (used by `serve` so GPU init, weight upload and warm-up do not contend for NVMe I/O).
     pub defer_preload: bool,
+}
+
+impl Default for MoeOptions {
+    fn default() -> Self {
+        Self {
+            arena: false,
+            pin: false,
+            pin_mode: None,
+            prefill_cpu: false,
+            cpu_frac: None,
+            host_share: 0,
+            no_fused: false,
+            ple_cache_mib: 256,
+            defer_preload: false,
+        }
+    }
 }
 
 impl MoeOptions {
