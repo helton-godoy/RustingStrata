@@ -141,6 +141,7 @@ usable GPU, use `--fast-cpu`. DeepSeek, GLM, Hy4 and Inkling 2 open the GPU by t
 
 - [USAGE.md](docs/USAGE.md): every command and flag, the chat page, the server API, prompt caching, several GPUs.
 - [OpenCode com Qwen4 em PT-BR](examples/opencode/README.md): perfil local para software e DevOps e testes de streaming e ferramentas.
+- [Otimizações para GTX 1650 4 GiB](docs/gtx1650/README.md): documentação consolidada do fork em português.
 - [MODELS.md](docs/MODELS.md): supported models and GGUF types, and the notes for each model.
 - [HOSTING.md](docs/HOSTING.md): running a server for other people.
 - [RPC.md](docs/RPC.md): running the first layers on a GPU in another machine.
@@ -151,6 +152,21 @@ usable GPU, use `--fast-cpu`. DeepSeek, GLM, Hy4 and Inkling 2 open the GPU by t
   AMD notes, the HIP backend.
 - [VISION.md](docs/VISION.md): image input. [LORA.md](docs/LORA.md): LoRA adapters.
 - [ROADMAP.md](ROADMAP.md): what is planned. Ideas from users are welcome.
+
+## Fork: otimizações para GTX 1650 4 GiB
+
+Este fork (`helton-godoy/RustingStrata`, branch `feat/qwen4-max-perf-gtx1650`)
+reúne otimizações e medições para executar o Qwen4-35B-A3B em uma GTX 1650 de
+4 GiB com desktop ativo: requantização de densos e arena dinâmica (M1),
+afinidade de CPU, T-MAC e roteador `DMA || CPU` (M2), cache de PLE e de blocos
+host-KV (M3), launcher de produção e perfil OpenCode em PT-BR.
+
+A documentação consolidada está em [docs/gtx1650/README.md](docs/gtx1650/README.md)
+e os scripts/dados brutos em [bench/gtx1650/README.md](bench/gtx1650/README.md).
+Resumo: no M1, +20,5% em pp512 e +50,7% em pp2048 no modo dinâmico (pico
+−5,1%); no M2/M3, +97,9%/+109,3% de prefill e decode 2,26×–2,29× sobre o
+baseline nativo; a requantização Q4_0+head custou +1,88% de PPL em 1020
+tokens reais.
 
 ## Development
 
