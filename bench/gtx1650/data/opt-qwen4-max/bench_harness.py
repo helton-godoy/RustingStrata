@@ -315,7 +315,7 @@ def cmd_ab(args):
             for metric in t_runs[0]:
                 if not metric.endswith("_dec"):
                     continue
-                control = median(run[metric] for run in c_runs)
+                control = median(run[metric] for run in c_local)
                 candidate = median(run[metric] for run in t_runs)
                 if control <= 0 or candidate <= 0:
                     regressions.append(f"{s}/{metric}: invalid decode rate")
