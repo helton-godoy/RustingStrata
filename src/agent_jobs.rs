@@ -195,6 +195,9 @@ impl Queue {
             .context("project path is not valid UTF-8")?;
         let context = ctx.to_string();
         let output = (ctx / 4).min(3072).to_string();
+        // Persisted jobs stop on completion, intervention, or failed recovery.
+        // The interactive CLI's absolute turn cap would also block their resume.
+        let turns = usize::MAX.to_string();
         let mut cmd = vec![
             "agent",
             "--root",
@@ -207,6 +210,8 @@ impl Queue {
             &context,
             "--max-tokens",
             &output,
+            "--max-steps",
+            &turns,
             "--allow-write",
         ];
         if job.run_checks {
