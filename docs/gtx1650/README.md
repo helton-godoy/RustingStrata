@@ -14,6 +14,9 @@ produção ficou em `src/`; os scripts e os dados brutos de cada campanha ficam 
 
 ## Resultados em uma página
 
+Para comparar o merge com a versão anterior e executar o gate de decode, consulte
+[Recuperação do decode](merge-recovery.md).
+
 | Frente | Comparação | Resultado principal |
 | --- | --- | --- |
 | **M1 — VRAM** (`e193e063`, `17c98a0e`) | `full-mixed`, 6 pares A/B, mesmo build sem AVX2 | Chunk 512: pp512 **+20,46%**, pp2048 **+20,08%**, decode **+38,9% a +43,9%**. Dinâmico: pp2048 **+50,74%** (273,90 vs 181,70 tok/s), pico **−5,12%** (3263 vs 3439 MiB). |
