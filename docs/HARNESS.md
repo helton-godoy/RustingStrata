@@ -54,6 +54,7 @@ Finish (finish -> resumo final + .opencode/CONTINUITY.md atualizado)
 - **Qualidade e reversão (`review_work` & `git_rollback`):**
   - `review_work`: valida automaticamente arquivos modificados contra marcadores de conflito Git, vazamento de credenciais (`AKIA...`, `ghp_...`, `hf_...`, `sk-...`, chaves PEM privadas) e desalinhamento de IDs DOM entre HTML e JS/TS antes de liberar `finish`.
   - `--auto-checkpoint` (padrão `true`): sempre que `--allow-git-write` estiver ativo e uma etapa nova do plano for concluída (`done`), cria um commit local (`chore(agent): checkpoint rev ...`) e salva o SHA curto em `WorkingMemory::last_checkpoint_sha`.
+  - Os checkpoints excluem caches Python, arquivos de credenciais e diretórios locais do preparo automático. Commits com esses caminhos já preparados são recusados. A revisão de conteúdo continua necessária para detectar segredos em outros arquivos.
   - `git_rollback`: permite listar checkpoints (`list_checkpoints`), restaurar um arquivo pontualmente (`restore_file`) ou reverter um commit sem reescrever histórico (`revert_commit`, nunca faz push). Após 2 falhas consecutivas em `run_cmd`/`web_service`/`http_request`, o harness injeta `[RECOVERY HINT]` sugerindo inspeção de diff e `git_rollback`.
 
 ---
