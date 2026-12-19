@@ -1267,6 +1267,70 @@ async function projCmd(a) {
   const p = projects.find(p => p.name.toLowerCase() === low) || projects.find(p => p.name.toLowerCase().includes(low));
   p ? projPick(p.id) : status(`No project named "${a}". /project lists them.`, true);
 }
+// Ordinary development prompts in a selected project use the server-owned
+// agent when tools are enabled. Questions and explicit chat loops stay in chat.
+function developmentRequest(text) {
+  const normalized = text.normalize('NFD').replace(/[\u0300-\u036f]/g, '').trim().toLowerCase();
+  return /^(?:(?:por favor|please)\s*[,!]?\s*)?(?:implemente|corrija|adicione|altere|refatore|desenvolva|melhore|atualize|crie|implement|fix|add|change|refactor|build|improve|update|create)\b/.test(normalized);
+}
+async function startProjectJob(chat, project, prompt) {
+  const jobId = chatId();
+  const task = sysJoin(project.system, sysJoin(chat.system, prompt));
+  const request = { action: 'start', id: jobId, project: project.id, task,
+    run_checks: store.get('agent.sandbox-checks', false) === true };
+  try {
+    if (!await provisionProject(project, project.name)) return false;
+    await api('/api/agent/jobs', request);
+  } catch (e) {
+    status('Could not start development: ' + e.message, true);
+    return false;
+  }
+  add(chat, { role: 'user', content: prompt });
+  chat.agentJob = jobId;
+  chat.at = Date.now();
+  save(chat);
+  if (cur === chat) show();
+  status('Development queued on the server.');
+  return true;
+}
+function projectJobs(project) {
+  const box = el('div', 'srv');
+  const head = el('header'); head.append(el('b', '', 'Development tasks'));
+  const checks = el('label');
+  const option = el('input'); option.type = 'checkbox'; option.checked = store.get('agent.sandbox-checks', false) === true;
+  option.onchange = () => store.set('agent.sandbox-checks', option.checked);
+  checks.append(option, document.createTextNode(' Allow isolated test commands for new tasks'));
+  head.append(checks); box.append(head);
+  const tasks = el('div'); box.append(tasks);
+  const refresh = async () => {
+    try {
+      const { jobs } = await api('/api/agent/jobs');
+      tasks.replaceChildren();
+      for (const job of jobs.filter(j => j.project === project.id).slice(-10).reverse()) {
+        const row = el('div', 'prow');
+        const summary = el('p', 'note');
+        summary.textContent = job.status + ' · ' + job.task.slice(0, 100) + ' · ' + job.message;
+        row.append(summary);
+        for (const action of ['pause', 'resume', 'cancel']) {
+          if (!(action === 'pause' ? ['queued', 'running'] : action === 'resume' ? ['paused', 'blocked'] : ['queued', 'running', 'paused', 'blocked']).includes(job.status)) continue;
+          const button = el('button'); button.type = 'button'; button.textContent = action;
+          button.onclick = async () => {
+            try { await api('/api/agent/jobs', { action, id: job.id }); await refresh(); }
+            catch (e) { status(e.message, true); }
+          };
+          row.append(button);
+        }
+        tasks.append(row);
+      }
+      if (!tasks.childElementCount) tasks.append(el('p', 'note', 'No development tasks yet.'));
+    } catch (e) {
+      tasks.textContent = e.message;
+    }
+  };
+  const reload = el('button'); reload.type = 'button'; reload.textContent = 'Refresh tasks'; reload.onclick = refresh; head.append(reload);
+  refresh();
+  return box;
+}
 // The project of the open chat, in the top bar: the chat moves in or out of a project here.
 drop($('cproj'));
 function projTag() {
@@ -1349,7 +1413,7 @@ function projView(p) {
     projects = projects.filter(x => x !== p); projPick('');
   };
   const foot = el('div', 'pfoot'); foot.append(del);
-  v.append(title, hint, ins, fold, fl, cl, foot);
+  v.append(title, hint, ins, fold, projectJobs(p), fl, cl, foot);
   drop(kind); shown();
   return v;
 }
@@ -2252,6 +2316,14 @@ async function send(text, auto) {
   const images = pendingImages.splice(0);
   renderPreview();
   if (!text && !images.length) return false;
+  const project = cur ? projOf(cur) : projNow();
+  if (!auto && !images.length && project && !cur?.goal && !loop && $('tools').checked
+      && !$('cmpon').checked && developmentRequest(text)) {
+    if (!cur) fresh(text.slice(0, 60));
+    const started = await startProjectJob(cur, project, text);
+    if (!started) { $('input').value = text; cmdShow(); }
+    return started;
+  }
   if (!await autoCompact()) {
     if (!auto) { $('input').value = text; pendingImages = images; renderPreview(); }
     if (!$('status').classList.contains('bad')) status('Not sent: the summary did not finish. Send again, or turn off auto compact in settings, chat.', true);
