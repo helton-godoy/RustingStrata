@@ -91,3 +91,14 @@ test('natural finish and abort do not start automatic follow-up', async () => {
     assert.equal((await reproduce(16384, finish)).requests.length, 1);
   }
 });
+
+
+test('project routing distinguishes development requests from chat questions', () => {
+  const start = html.indexOf('function developmentRequest(');
+  const end = html.indexOf('async function startProjectJob(', start);
+  const route = vm.runInNewContext(html.slice(start, end) + '\ndevelopmentRequest');
+  assert.equal(route('Melhore a qualidade visual deste jogo.'), true);
+  assert.equal(route('Please, fix the rendering.'), true);
+  assert.equal(route('Como funciona a física?'), false);
+  assert.equal(route('Crie um resumo do código.'), false);
+});
