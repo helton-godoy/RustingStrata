@@ -17,7 +17,8 @@ Consulte também o [procedimento de atualização e persistência](update-contin
 ## Resultados em uma página
 
 Para comparar o merge com a versão anterior e executar o gate de decode, consulte
-[Recuperação do decode](merge-recovery.md).
+[Recuperação do decode](merge-recovery.md). O comparativo mais recente está na
+[qualificação por carga do release de continuidade](continuity-decode-qualification.md).
 
 | Frente | Comparação | Resultado principal |
 | --- | --- | --- |
