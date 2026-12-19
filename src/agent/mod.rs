@@ -2,6 +2,7 @@
 //! 3-tier BM25 memory, 4-stage KV-cache-friendly compaction, automatic session handoff,
 //! native tool calling / grammar fallback, and crash recovery.
 
+mod checks;
 pub mod compact;
 pub mod memory;
 pub mod plan;
@@ -16,7 +17,7 @@ use memory::{
     create_private_dir, extract_file_contract, safe_rel_path, sync_opencode_continuity,
     write_atomic_private,
 };
-use plan::{Plan, PlanStep, StepStatus};
+use plan::{Plan, StepStatus};
 use rusting_strata::mcp;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -175,6 +176,8 @@ struct SessionState {
     last_verify_pass_id: Option<u64>,
     last_verify_attempt_id: Option<u64>,
     #[serde(default)]
+    last_project_tests: Option<TestReceipt>,
+    #[serde(default)]
     last_review_id: Option<u64>,
     #[serde(default)]
     verify_fail_streak: u32,
@@ -182,6 +185,13 @@ struct SessionState {
     #[serde(default)]
     uncertain_ops: Vec<PendingAction>,
     finished: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct TestReceipt {
+    after_write: Option<u64>,
+    root: PathBuf,
+    report: checks::Report,
 }
 
 impl SessionState {
@@ -205,6 +215,7 @@ impl SessionState {
             last_write_id: None,
             last_verify_pass_id: None,
             last_verify_attempt_id: None,
+            last_project_tests: None,
             last_review_id: None,
             verify_fail_streak: 0,
             pending_external: None,
@@ -214,6 +225,8 @@ impl SessionState {
     }
 
     fn recover(&mut self) {
+        // Runtimes, test inputs and the worktree can change while the server is down.
+        self.last_project_tests = None;
         if let Some(p) = self.pending_external.take() {
             if p.tool == "write_file"
                 && let (Some(rel), Some(expected)) = (p.args["path"].as_str(), p.args["content"].as_str())
@@ -602,7 +615,7 @@ Workflow obrigatório Plan -> Act -> Verify -> Review -> Reflect:\n\
 1. Explore antes de editar: use `repo_map`, `search_files`, `list_dir` e `read_file`.\n\
 2. Crie ou atualize o plano em DAG com `plan_update` (etapas com `phase`, `depends_on`, `acceptance` explícito). Etapas `done` exigem IDs reais de resultados bem-sucedidos em `evidence`; marque cada etapa como `done` imediatamente via `plan_update` logo após concluí-la para não repetir trabalho após compactação de contexto.\n\
 3. Edite de forma cirúrgica com `edit_file` (multi-hunk atômico) ou `write_file`. Para experimentos arriscados ou paralelos, isole com `worktree_manage`.\n\
-4. Valide após alterações com `run_cmd` (compilação/testes) ou `web_service` + `http_request` para apps web. Use `sys_info` para vigiar RAM/VRAM/disco.\n\
+4. Valide alterações com `check_project` (ação padrão test). Use sinais reais como contagem de testes e diagnóstico. O harness executa o teste ausente e revisa as alterações ao finalizar.\n\
 5. Ao falhar, registre reflexão com `plan_reflect`, inspecione o diff e, se uma regressão persistir e `git_rollback` estiver habilitado, restaure o arquivo ou reverta o último checkpoint antes de tentar nova abordagem; salve descobertas estáveis com `memory_save`.\n\
 6. Antes de finalizar edições, execute `review_work` para revisar contratos entre arquivos (ex.: HTML/JS IDs), conflitos e ausência de segredos; somente encerre com `finish` quando todas as etapas estiverem `done`/`blocked`, validadas e revisadas.\n\
 7. Conclua toda a tarefa de ponta a ponta de forma autônoma, sem parar no meio nem pedir confirmação para continuar. Para projetos/arquivos grandes (como jogos ou apps completos), divida o código em módulos limpos e coesos (ex.: HTML, CSS e arquivos JS separados) ou construa incrementalmente com `write_file`/`edit_file` para evitar truncamento por `max_tokens`.\n\
@@ -614,7 +627,7 @@ Follow Plan -> Act -> Verify -> Review -> Reflect:\n\
 1. Explore first via `repo_map`, `search_files`, `list_dir`, and `read_file`.\n\
 2. Maintain a dependency-aware DAG plan via `plan_update`; `done` steps require real tool evidence IDs — mark each finished step `done` immediately via `plan_update` so work is never repeated after context compaction.\n\
 3. Make minimal surgical changes with `edit_file` / `write_file`, or isolate via `worktree_manage`.\n\
-4. Validate after edits using `run_cmd` or `web_service` + `http_request`. Monitor resources via `sys_info`.\n\
+4. Verify edits with `check_project` (default action test). Use test counts and diagnostics as evidence. On finish the harness runs missing tests and reviews the edits.\n\
 5. On failures, critique via `plan_reflect`, inspect diffs, and if regressions persist with `git_rollback` enabled, restore/revert to a clean checkpoint; persist key facts via `memory_save`.\n\
 6. Before finishing edits, run `review_work` to verify cross-file contracts (e.g., HTML/JS DOM IDs), no conflict markers, and no secrets; call `finish` only after all plan steps are done/blocked, validated, and reviewed.\n\
 7. Complete the entire request end-to-end autonomously without pausing to ask the user to continue. For large apps/files, split code into clean modular files or build incrementally via `write_file`/`edit_file` so each tool call stays well below `max_tokens`.\n\
@@ -756,15 +769,13 @@ fn handle_internal_tool(
     args: &Value,
     cli_args: &Args,
     state: &mut SessionState,
-    ctx: &ToolContext,
+    ctx: &mut ToolContext,
     proj_mem_path: &Path,
     turn_id: u64,
     tid: u64,
 ) -> Option<Result<String>> {
     match name {
         "plan_update" => Some((|| -> Result<String> {
-            let steps: Vec<PlanStep> =
-                serde_json::from_value(args["steps"].clone()).context("invalid plan steps")?;
             let prev_done: BTreeSet<String> = state
                 .plan
                 .steps
@@ -772,10 +783,7 @@ fn handle_internal_tool(
                 .filter(|s| s.status == StepStatus::Done)
                 .map(|s| s.id.clone())
                 .collect();
-            let new_plan = Plan {
-                steps,
-                revision: state.plan.revision.saturating_add(1),
-            };
+            let new_plan = state.plan.revised(&args["steps"], args["replace"] == true)?;
             if let Err(error) = new_plan.validate(&state.valid_evidence_ids) {
                 let observed = state.valid_evidence_ids.iter().rev().take(12).map(u64::to_string)
                     .collect::<Vec<_>>().join(", ");
@@ -940,20 +948,68 @@ fn handle_internal_tool(
         "finish" => Some((|| -> Result<String> {
             let summary = args["summary"].as_str().context("missing summary")?;
             ensure!(!summary.trim().is_empty(), "finish summary cannot be empty");
-            if let Err(reason) = state.plan.can_finish(
-                ctx.allow_run && ctx.exec_mode != ExecMode::Off,
-                state.last_write_id,
-                state.last_verify_pass_id,
-                cli_args.require_review,
-                state.last_review_id,
-            ) {
-                bail!("{reason}");
+            state.plan.can_finish(false, None, None, false, None).map_err(anyhow::Error::msg)?;
+            let mut receipt = String::new();
+            if state.last_write_id.is_some() {
+                if ctx.allow_run && ctx.exec_mode != ExecMode::Off {
+                    let configured = ctx.active_root.join(checks::CONFIG).exists();
+                    let current = !configured && state.last_project_tests.as_ref().is_some_and(|tests| {
+                        tests.after_write == state.last_write_id && tests.root == ctx.active_root
+                            && tests.report.tests_passed()
+                    });
+                    let count = if current {
+                        state.last_project_tests.as_ref().and_then(|tests| tests.report.tests_executed).unwrap_or_default()
+                    } else {
+                        run_quality_recipe(state, ctx, tid)?
+                    };
+                    receipt = match cli_args.lang {
+                        LangPref::PtBr => format!("\nVerificação do harness: {count} testes aprovados."),
+                        LangPref::En => format!("\nHarness verification: {count} tests passed."),
+                    };
+                }
+                if cli_args.require_review {
+                    let (blockers, warnings) = check_modified_contracts(&ctx.active_root, &state.memory.working.modified_files);
+                    ensure!(blockers.is_empty(), "Required review blocked finish:\n{}", blockers.join("\n"));
+                    state.last_review_id = Some(tid);
+                    if !warnings.is_empty() {
+                        receipt.push_str(&format!("\n{}", warnings.join("\n")));
+                    }
+                }
             }
-            state.finished = Some(shorten(summary.trim(), 4096));
-            Ok("Session finished cleanly.".to_string())
+            state.finished = Some(format!("{}{receipt}", shorten(summary.trim(), 3000)));
+            Ok(format!("Session finished cleanly.{receipt}"))
         })()),
         _ => None,
     }
+}
+
+fn run_quality_recipe(state: &mut SessionState, ctx: &mut ToolContext, tid: u64) -> Result<u64> {
+    let mut count = 0u64;
+    let mut failures = Vec::new();
+    for spec in checks::project_recipe(&ctx.active_root)? {
+        for action in spec.actions {
+            let report = ctx.check_project(&spec.cwd, &action, spec.ecosystem.as_deref())?;
+            let details = serde_json::to_string(&report)?;
+            state.memory.push_evidence(ArchivedEvidence {
+                id: tid, action: format!("pre_finish_{action}"), target: spec.cwd.clone(),
+                detail: report.status.clone(), excerpt: shorten(&details, 800),
+            });
+            if report.tests_passed() {
+                count = count.saturating_add(report.tests_executed.unwrap_or_default());
+            }
+            if !report.passed() {
+                failures.push(format!("{}: {}", spec.cwd, shorten(&details, 1000)));
+            }
+        }
+    }
+    state.last_verify_attempt_id = Some(tid);
+    if !failures.is_empty() {
+        let error = failures.join("\n");
+        state.memory.working.last_error = Some(shorten(&error, 800));
+        bail!("Required project checks failed:\n{error}");
+    }
+    state.last_verify_pass_id = Some(tid);
+    Ok(count)
 }
 
 pub(super) fn run(args: Args) -> Result<()> {
@@ -1302,13 +1358,7 @@ fn run_task_loop(
                     .can_finish(false, None, None, false, None)
                     .is_ok()
             {
-                if args.require_review
-                    && state.last_write_id.is_some_and(|w| !state.last_review_id.is_some_and(|r| r > w))
-                {
-                    "Call `review_work` and then `finish` with your summary to complete the task."
-                } else {
-                    "Call the `finish` tool with your concise summary to complete the task."
-                }
+                "Call `finish` with a concise summary. The harness runs any missing project tests and automated review."
             } else {
                 "No tool call detected. Use one of the declared tools (`plan_update`, `read_file`, `edit_file`, `run_cmd`, `review_work`, `finish`)."
             };
@@ -1447,7 +1497,7 @@ fn run_task_loop(
             let exec_res = ctx.execute_external(&call.name, &call.args);
             state.pending_external = None;
 
-            let (ok, target, mut raw_content) = match exec_res {
+            let (mut ok, target, mut raw_content) = match exec_res {
                 Ok((tgt, content)) => (true, tgt, content),
                 Err(e) => {
                     if e.downcast_ref::<OutcomeUnknown>().is_some() {
@@ -1461,6 +1511,20 @@ fn run_task_loop(
                 }
             };
 
+            if matches!(call.name.as_str(), "run_cmd" | "worktree_manage" | "git_rollback" | "web_service") {
+                state.last_project_tests = None;
+            }
+            if call.name == "check_project" && ok {
+                let report: checks::Report = serde_json::from_str(&raw_content)?;
+                ok = report.passed();
+                if report.action == "test" && call.args["cwd"].as_str().unwrap_or(".") == "."
+                    && call.args["ecosystem"].is_null()
+                {
+                    state.last_project_tests = report.tests_passed().then_some(TestReceipt {
+                        after_write: state.last_write_id, root: ctx.active_root.clone(), report,
+                    });
+                }
+            }
             if matches!(call.name.as_str(), "edit_file" | "write_file" | "delete_or_move") && ok {
                 state.stagnation_handoff = false;
                 state.last_write_id = Some(tid);
@@ -1503,7 +1567,7 @@ fn run_task_loop(
                 state.memory.working.active_worktree = ctx.active_worktree.clone();
                 state.memory.working.active_branch = ctx.active_branch.clone();
             }
-            if matches!(call.name.as_str(), "run_cmd" | "web_service" | "http_request") {
+            if matches!(call.name.as_str(), "check_project" | "run_cmd" | "web_service" | "http_request") {
                 state.last_verify_attempt_id = Some(tid);
                 if ok && check_command_success(&call.name, &raw_content) {
                     state.last_verify_pass_id = Some(tid);
@@ -1604,10 +1668,11 @@ fn next_tool_id(state: &mut SessionState) -> u64 {
 
 fn check_command_success(tool: &str, raw_json: &str) -> bool {
     let Ok(v) = serde_json::from_str::<Value>(raw_json) else {
-        return true;
+        return tool == "web_service";
     };
     match tool {
         "run_cmd" => v["exit_code"].as_i64() == Some(0) && v["timed_out"].as_bool() == Some(false),
+        "check_project" => v["status"] == "passed",
         "http_request" => {
             if let Some(m) = v["matched_expect_status"].as_bool() {
                 m
@@ -1683,6 +1748,55 @@ fn perform_handoff(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn finish_gate_rejects_an_empty_suite_even_after_an_ad_hoc_success() {
+        if let Err(error) = tools::project_checks_available() {
+            eprintln!("Skipping live check gate: {error:#}");
+            return;
+        }
+        #[derive(clap::Parser)]
+        struct TestArgs {
+            #[command(flatten)]
+            agent: Args,
+        }
+        let root = std::env::temp_dir().join(format!("strata-finish-checks-{}", std::process::id()));
+        fs::create_dir_all(root.join("tests")).unwrap();
+        let root = root.canonicalize().unwrap();
+        fs::write(root.join("pyproject.toml"), "[project]\nname = 'fixture'\n").unwrap();
+        fs::write(root.join("main.py"), "value = 42\n").unwrap();
+        let mut ctx = ToolContext::new(root.clone(), root.clone(), None, true, true, false, false,
+            ExecMode::ProjectChecks, None);
+        let mut state = SessionState::new(root.clone(), root.clone(), String::new(), "gate".into(),
+            "Verify a fixture".into(), ProjectMemory::new(root.clone()));
+        state.plan.steps = serde_json::from_value(json!([{
+            "id": "edit", "title": "Edit fixture", "phase": "implement",
+            "acceptance": "Changed", "status": "done", "evidence": [1]
+        }])).unwrap();
+        state.last_write_id = Some(1);
+        state.last_verify_pass_id = Some(2);
+        state.memory.working.note_modified("main.py");
+        use clap::Parser;
+        let args = TestArgs::parse_from(["fixture", "--root", ".", "--session", "gate", "--task", "test"]).agent;
+        let finish = json!({"summary":"Changed fixture"});
+        let memory_path = root.join("memory.json");
+        let rejected = handle_internal_tool("finish", &finish, &args, &mut state, &mut ctx, &memory_path, 3, 3);
+        assert!(rejected.unwrap().unwrap_err().to_string().contains("no_tests"));
+        assert!(state.finished.is_none());
+
+        let test = "import unittest\nimport main\n\nclass ValueTest(unittest.TestCase):\n    def test_value(self):\n        self.assertEqual(main.value, 42)\n";
+        fs::write(root.join("tests/test_value.py"), test.replace("42", "41")).unwrap();
+        let failed = handle_internal_tool("finish", &finish, &args, &mut state, &mut ctx, &memory_path, 4, 4);
+        let error = failed.unwrap().unwrap_err().to_string();
+        assert!(error.contains("tests/test_value.py:6") && error.contains("self.assertEqual"), "{error}");
+        assert!(state.finished.is_none());
+
+        fs::write(root.join("tests/test_value.py"), test).unwrap();
+        let accepted = handle_internal_tool("finish", &finish, &args, &mut state, &mut ctx, &memory_path, 5, 5);
+        assert!(accepted.unwrap().unwrap().contains("1 testes aprovados"));
+        assert_eq!(state.last_review_id, Some(5));
+        fs::remove_dir_all(root).unwrap();
+    }
 
     #[test]
     fn extracts_native_tool_calls_xml_and_json_fallbacks() {

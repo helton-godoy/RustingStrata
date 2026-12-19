@@ -7,7 +7,7 @@
 //! - Native MCP (`mcp::Hub`) tool schema export & dispatch
 
 use super::memory::write_atomic_private;
-use super::{now_unix, repomap, shorten, valid_name};
+use super::{checks, now_unix, repomap, shorten, valid_name};
 use anyhow::{Context, Result, bail, ensure};
 use rusting_strata::{mcp, sandbox};
 use serde_json::{Value, json};
@@ -402,10 +402,11 @@ impl ToolContext {
         let mut defs = vec![
             fn_def(
                 "plan_update",
-                "Create or update the dependency-aware DAG execution plan (1..=24 steps). Done steps require successful tool result IDs in `evidence` and all dependencies done.",
+                "Create or patch the dependency-aware plan (1..=24 steps). For existing steps send only id and changed fields. Other steps and fields stay in the plan. Done requires successful tool evidence and completed dependencies.",
                 json!({
                     "type": "object",
                     "properties": {
+                        "replace": {"type": "boolean", "description": "Replace the entire DAG only when intentionally replanning."},
                         "steps": {
                             "type": "array",
                             "items": {
@@ -419,7 +420,7 @@ impl ToolContext {
                                     "status": {"type": "string", "enum": ["pending", "in_progress", "done", "blocked", "failed"]},
                                     "evidence": {"type": "array", "items": {"type": "integer"}}
                                 },
-                                "required": ["id", "title", "phase", "acceptance", "status"]
+                                "required": ["id"]
                             }
                         }
                     },
@@ -660,6 +661,18 @@ impl ToolContext {
 
         if self.allow_run && self.exec_mode != ExecMode::Off {
             defs.push(fn_def(
+                "check_project",
+                "Run the project's real test suite and return counted tests and concise diagnostics. Defaults to test. Use this after code edits. Build, lint and format checks are separate actions.",
+                json!({
+                    "type": "object",
+                    "properties": {
+                        "action": {"type": "string", "enum": ["test", "check", "build", "lint", "format"]},
+                        "cwd": {"type": "string", "description": "Project directory relative to the workspace. Defaults to the root."},
+                        "ecosystem": {"type": "string", "enum": ["rust", "node", "python", "go", "cmake"]}
+                    }
+                }),
+            ));
+            defs.push(fn_def(
                 "run_cmd",
                 if self.exec_mode == ExecMode::ProjectChecks {
                     "Run an offline build, test or linter. The project is read-only; write generated files under /tmp. Only system-installed runtimes and project dependencies are visible. Each command starts a fresh sandbox."
@@ -851,6 +864,12 @@ impl ToolContext {
                 let out = git_rollback(&self.active_root, op, target, path)?;
                 Ok((op.to_string(), out))
             }
+            "check_project" => {
+                let action = args["action"].as_str().unwrap_or("test");
+                let cwd = args["cwd"].as_str().unwrap_or(".");
+                let report = self.check_project(cwd, action, args["ecosystem"].as_str())?;
+                Ok((format!("{cwd} {action}"), serde_json::to_string(&report)?))
+            }
             "run_cmd" => {
                 ensure!(
                     self.allow_run && self.exec_mode != ExecMode::Off,
@@ -864,7 +883,7 @@ impl ToolContext {
                     .clamp(1, MAX_CMD_TIMEOUT_SECS);
                 let network = args["network"].as_bool().unwrap_or(false);
                 let out = self.run_command(cmd_str, cwd_rel, timeout, network)?;
-                Ok((shorten(cmd_str, 64), shorten(&out, MAX_TOOL_OUTPUT)))
+                Ok((shorten(cmd_str, 64), out))
             }
             "web_service" => {
                 ensure!(
@@ -1036,6 +1055,13 @@ impl ToolContext {
         Ok(())
     }
 
+    pub(super) fn check_project(&mut self, cwd: &str, action: &str, ecosystem: Option<&str>) -> Result<checks::Report> {
+        ensure!(self.allow_run && self.exec_mode != ExecMode::Off, "permission denied: check_project requires --allow-run");
+        checks::run(&self.active_root.clone(), cwd, action, ecosystem, |command| {
+            self.run_command(command, cwd, MAX_CMD_TIMEOUT_SECS, false)
+        })
+    }
+
     fn run_command(&mut self, command: &str, cwd_rel: &str, timeout_secs: u64, network: bool) -> Result<String> {
         ensure!(
             !command.trim().is_empty() && !command.contains('\0') && command.len() <= 12_000,
@@ -1129,8 +1155,8 @@ impl ToolContext {
                     "exit_code": exit_code,
                     "timed_out": timed_out,
                     "elapsed_ms": start.elapsed().as_millis(),
-                    "stdout": shorten(&stdout, 6500),
-                    "stderr": shorten(&stderr, 4500),
+                    "stdout": checks::compact_log(&stdout, 6500),
+                    "stderr": checks::compact_log(&stderr, 4500),
                 })
                 .to_string())
             }
@@ -1168,6 +1194,7 @@ fn project_checks_command() -> Command {
         "--dev", "/dev", "--proc", "/proc", "--size", "268435456", "--tmpfs", "/tmp",
         "--clearenv", "--setenv", "HOME", "/tmp", "--setenv", "PATH", "/usr/local/bin:/usr/bin:/bin",
         "--setenv", "CARGO_TARGET_DIR", "/tmp/target", "--setenv", "PYTHONDONTWRITEBYTECODE", "1",
+        "--setenv", "NO_COLOR", "1", "--setenv", "CI", "1",
     ]);
     cmd
 }
@@ -1189,29 +1216,32 @@ pub(crate) fn project_checks_available() -> Result<()> {
 
 fn spawn_bounded_reader<R: Read + Send + 'static>(mut r: R) -> std::thread::JoinHandle<String> {
     std::thread::spawn(move || {
-        let mut buf = Vec::new();
+        let half = MAX_CMD_OUTPUT_BYTES / 2;
+        let mut head = Vec::new();
+        let mut tail = std::collections::VecDeque::<u8>::new();
+        let mut truncated = false;
         let mut chunk = [0u8; 4096];
         loop {
             match r.read(&mut chunk) {
                 Ok(0) | Err(_) => break,
                 Ok(n) => {
-                    let room = MAX_CMD_OUTPUT_BYTES.saturating_sub(buf.len());
-                    if room > 0 {
-                        buf.extend_from_slice(&chunk[..n.min(room)]);
+                    let keep = n.min(half.saturating_sub(head.len()));
+                    head.extend_from_slice(&chunk[..keep]);
+                    let remaining = &chunk[keep..n];
+                    let overflow = (tail.len() + remaining.len()).saturating_sub(half);
+                    if overflow > 0 {
+                        tail.drain(..overflow);
+                        truncated = true;
                     }
-                    if buf.len() >= MAX_CMD_OUTPUT_BYTES {
-                        // Drain remaining output to avoid broken pipe blocking chatty child, without buffering endlessly.
-                        while let Ok(k) = r.read(&mut chunk) {
-                            if k == 0 {
-                                break;
-                            }
-                        }
-                        break;
-                    }
+                    tail.extend(remaining);
                 }
             }
         }
-        String::from_utf8_lossy(&buf).into_owned()
+        if truncated {
+            head.extend_from_slice(b"\n[output truncated]\n");
+        }
+        head.extend(tail);
+        String::from_utf8_lossy(&head).into_owned()
     })
 }
 
@@ -1838,8 +1868,8 @@ fn run_in_docker(snap: &Path, command: &str, timeout_secs: u64) -> Result<String
         "exit_code": status.and_then(|s| s.code()).unwrap_or(-1),
         "timed_out": timed_out,
         "elapsed_ms": start.elapsed().as_millis(),
-        "stdout": shorten(&stdout, 6500),
-        "stderr": shorten(&stderr, 4500),
+        "stdout": checks::compact_log(&stdout, 6500),
+        "stderr": checks::compact_log(&stderr, 4500),
     })
     .to_string())
 }

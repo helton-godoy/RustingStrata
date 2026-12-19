@@ -199,7 +199,8 @@ fn native_tools_workflow_with_auto_model_discovery_and_verify_gate() {
     let state_home = temp_dir("state1");
     let repo = ws.join("proj");
     fs::create_dir_all(repo.join("src")).unwrap();
-    fs::write(repo.join("src/lib.rs"), "pub fn val_a() -> i32 { 1 }\npub fn val_b() -> i32 { 2 }\n").unwrap();
+    fs::write(repo.join("Cargo.toml"), "[package]\nname='agent-fixture'\nversion='0.1.0'\nedition='2024'\n").unwrap();
+    fs::write(repo.join("src/lib.rs"), "pub fn val_a() -> i32 { 1 }\npub fn val_b() -> i32 { 2 }\n#[test]\nfn values() { assert_eq!((val_a(), val_b()), (10, 42)); }\n").unwrap();
     init_git(&repo);
 
     let srv = MockServer::start(16384, 4, Arc::new(|idx, req| {
@@ -244,7 +245,7 @@ fn native_tools_workflow_with_auto_model_discovery_and_verify_gate() {
                 }))
             }
             3 => {
-                // Mark S2 done with edit evidence ID 4 and attempt finish BEFORE running tests.
+                // Patch the changed step and let finish run the test and review hooks.
                 json!({
                     "choices": [{
                         "index": 0,
@@ -254,29 +255,15 @@ fn native_tools_workflow_with_auto_model_discovery_and_verify_gate() {
                             "content": null,
                             "tool_calls": [
                                 {"id": "c5", "type": "function", "function": {"name": "plan_update", "arguments": json!({"steps": [
-                                    {"id": "S1", "title": "Inspect code", "phase": "explore", "acceptance": "Read", "status": "done", "evidence": [1, 2]},
-                                    {"id": "S2", "title": "Update values", "phase": "implement", "depends_on": ["S1"], "acceptance": "Changed", "status": "done", "evidence": [4]}
+                                    {"id": "S2", "status": "done", "evidence": [4]}
                                 ]}).to_string()}},
-                                {"id": "c6", "type": "function", "function": {"name": "finish", "arguments": "{\"summary\":\"premature\"}"}}
+                                {"id": "c6", "type": "function", "function": {"name": "finish", "arguments": "{\"summary\":\"Updated val_a=10 and val_b=42\"}"}}
                             ]
                         }
                     }]
                 })
             }
-            4 => {
-                // Verification gate must reject premature finish!
-                let err_txt = last_tool_result_text(req);
-                assert!(err_txt.contains("validation required after edits"), "got: {err_txt}");
-                tool_reply("c7", "run_cmd", json!({"command": "grep -q 'val_b() -> i32 { 42 }' src/lib.rs"}))
-            }
-            5 => tool_reply("c8", "finish", json!({"summary": "skip review"})),
-            6 => {
-                // Review gate must reject finish before review_work!
-                let err_txt = last_tool_result_text(req);
-                assert!(err_txt.contains("internal review required after edits"), "got: {err_txt}");
-                tool_reply("c9", "review_work", json!({"summary": "Verified updated values cleanly"}))
-            }
-            _ => tool_reply("c10", "finish", json!({"summary": "Updated val_a=10 and val_b=42 and verified via grep."})),
+            _ => panic!("expected the automatic finish hook to complete the task"),
         }
     }));
 
@@ -301,6 +288,7 @@ fn native_tools_workflow_with_auto_model_discovery_and_verify_gate() {
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(out.status.success(), "stdout={stdout}\nstderr={stderr}");
     assert!(stdout.contains("Updated val_a=10 and val_b=42"));
+    assert!(stdout.contains("1 testes aprovados"), "stdout={stdout}");
     let src = fs::read_to_string(repo.join("src/lib.rs")).unwrap();
     assert!(src.contains("val_a() -> i32 { 10 }") && src.contains("val_b() -> i32 { 42 }"));
 
@@ -739,6 +727,7 @@ fn auto_checkpoint_and_git_rollback_recover_from_regression() {
     let repo = ws.join("pyapp");
     fs::create_dir_all(&repo).unwrap();
     fs::write(repo.join("app.py"), "def add(a, b):\n    return 0\n").unwrap();
+    fs::write(repo.join("test_app.py"), "import unittest\nimport app\n\nclass AddTest(unittest.TestCase):\n    def test_add(self):\n        self.assertEqual(app.add(2, 3), 5)\n").unwrap();
     init_git(&repo);
 
     let srv = MockServer::start(16384, 4, Arc::new(|idx, req| match idx {

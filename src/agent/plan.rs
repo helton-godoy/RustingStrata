@@ -89,6 +89,28 @@ fn valid_step_id(id: &str) -> bool {
 }
 
 impl Plan {
+    /// Apply only the supplied fields of each step. A compact tool call typically
+    /// closes one step at a time and must retain the rest of the DAG and evidence.
+    pub fn revised(&self, updates: &serde_json::Value, replace: bool) -> Result<Self> {
+        let updates = updates.as_array().context("steps must be an array")?;
+        ensure!(!updates.is_empty() && updates.len() <= MAX_PLAN_STEPS, "invalid number of plan updates");
+        let mut steps = if replace { Vec::new() } else { self.steps.clone() };
+        let mut seen = HashSet::new();
+        for change in updates {
+            let id = change["id"].as_str().context("plan update requires a step id")?;
+            ensure!(seen.insert(id), "duplicate plan update for {id}");
+            if let Some(existing) = steps.iter_mut().find(|step| step.id == id) {
+                let mut merged = serde_json::to_value(&*existing)?;
+                merged.as_object_mut().context("invalid persisted plan step")?
+                    .extend(change.as_object().context("plan step must be an object")?.clone());
+                *existing = serde_json::from_value(merged).context("invalid plan step update")?;
+            } else {
+                steps.push(serde_json::from_value(change.clone()).context("new plan step requires title, phase, acceptance and status")?);
+            }
+        }
+        Ok(Self { steps, revision: self.revision.saturating_add(1) })
+    }
+
     /// Validates structural bounds, evidence grounding, dependency statuses, and DAG acyclicity.
     pub fn validate(&self, valid_evidence_ids: &BTreeSet<u64>) -> Result<()> {
         ensure!(
@@ -412,6 +434,24 @@ mod tests {
             revision: 1,
         };
         assert!(missing.validate(&ev).unwrap_err().to_string().contains("missing"));
+    }
+
+    #[test]
+    fn partial_plan_update_preserves_existing_dependencies_and_evidence() {
+        let plan = Plan {
+            steps: vec![
+                step("inspect", Phase::Explore, &[], StepStatus::Done, &[1]),
+                step("edit", Phase::Implement, &["inspect"], StepStatus::Done, &[2]),
+                step("verify", Phase::Verify, &["edit"], StepStatus::InProgress, &[]),
+            ],
+            revision: 1,
+        };
+        let revised = plan.revised(&serde_json::json!([{"id":"verify", "status":"done", "evidence":[3]}]), false).unwrap();
+        revised.validate(&[1, 2, 3].into_iter().collect()).unwrap();
+        assert_eq!(revised.steps.len(), 3);
+        assert_eq!(revised.steps[..2], plan.steps[..2]);
+        assert_eq!(revised.steps[2].depends_on, ["edit"]);
+        assert!(revised.can_finish(false, None, None, false, None).is_ok());
     }
 
     #[test]

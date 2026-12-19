@@ -93,6 +93,22 @@ Por padrão, o servidor WebUI em [`src/web/index.html`](../src/web/index.html) a
 
 O sandbox Docker em **Settings → Tools** é uma opção para conversas fora da fila de desenvolvimento. Na CLI nativa, `--allow-run --exec-mode project-checks` usa o mesmo executor offline. A pesquisa pública na CLI requer `--allow-web`. Serviços HTTP do host e commits ou reversões Git exigem permissões próprias no fluxo da CLI. O OpenCode gerencia suas ferramentas localmente e usa o RustingStrata como servidor de inferência.
 
+### Verificação de desenvolvimento
+
+`check_project` usa o runner do projeto e devolve o comando, o estado, a contagem de testes e trechos dos erros. Os adaptadores detectam Cargo, Node, Python, Go e CMake. A disponibilidade de compilação, lint e formatação varia com o projeto. Por exemplo, lint Python requer Ruff, e formatação Node exige o script `format:check`. Um HTML avulso precisa de uma suíte de testes própria.
+
+Ao receber `finish` depois de uma alteração, o harness exige testes com contagem positiva se houver permissão para executar comandos. Um código de saída zero com zero testes, um resultado sem contagem, um runtime ausente ou uma falha de verificação impedem a conclusão. Com a revisão habilitada, o mesmo gatilho verifica todos os arquivos modificados. Uma execução anterior da suíte padrão pode ser reaproveitada dentro da sessão se não houve novas edições ou comandos capazes de modificar a pasta. Na retomada, a evidência é renovada.
+
+`plan_update` aplica mudanças por ID. Em etapas existentes, basta enviar os campos alterados, como estado e IDs de evidência. As demais etapas e dependências são preservadas. Use `replace: true` para substituir deliberadamente o plano inteiro.
+
+Para escolher subprojetos ou tornar lint, formatação e build obrigatórios, mantenha um arquivo `.strata-checks.json` na raiz. Use nomes de ações e adaptadores, sem scripts shell no arquivo. Inclua pelo menos uma ação `test`. Sem esse arquivo, o gatilho roda os testes do ecossistema principal detectado na raiz.
+
+```json
+[
+  {"cwd": ".", "ecosystem": "python", "actions": ["lint", "format", "test"]}
+]
+```
+
 ---
 
 ## 5. Auditoria de Repositório e CI
