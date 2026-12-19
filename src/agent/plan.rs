@@ -249,6 +249,8 @@ impl Plan {
         last_write_id: Option<u64>,
         last_verify_pass_id: Option<u64>,
         last_verify_attempt_id: Option<u64>,
+        require_review: bool,
+        last_review_id: Option<u64>,
     ) -> Result<(), String> {
         if self.steps.is_empty() {
             return Err("finish requires a non-empty plan".into());
@@ -271,6 +273,15 @@ impl Plan {
             if !passed_after && !blocked_after_attempt {
                 return Err(
                     "validation required after edits: run tests/checks or mark step blocked after verification attempt"
+                        .into(),
+                );
+            }
+        }
+        if require_review && let Some(write_id) = last_write_id {
+            let reviewed_after = last_review_id.is_some_and(|r| r > write_id);
+            if !reviewed_after {
+                return Err(
+                    "internal review required after edits: call `review_work` before `finish`"
                         .into(),
                 );
             }
@@ -456,7 +467,7 @@ mod tests {
         assert_eq!(plan.steps[1].attempts, 1);
         assert_eq!(plan.recommended_effort(0, false), "high");
 
-        // Verify post-edit validation gate.
+        // Verify post-edit validation and review gates.
         let all_done = Plan {
             steps: vec![
                 step("S1", Phase::Explore, &[], StepStatus::Done, &[1]),
@@ -465,8 +476,10 @@ mod tests {
             ],
             revision: 3,
         };
-        assert!(all_done.can_finish(true, Some(5), Some(3), Some(3)).is_err());
-        assert!(all_done.can_finish(true, Some(5), Some(6), Some(6)).is_ok());
+        assert!(all_done.can_finish(true, Some(5), Some(3), Some(3), true, Some(7)).is_err());
+        assert!(all_done.can_finish(true, Some(5), Some(6), Some(6), true, Some(4)).is_err());
+        assert!(all_done.can_finish(true, Some(5), Some(6), Some(6), true, Some(7)).is_ok());
+        assert!(all_done.can_finish(true, Some(5), Some(6), Some(6), false, None).is_ok());
 
         let d0 = plan.compact_digest(0);
         let d1 = plan.compact_digest(1);

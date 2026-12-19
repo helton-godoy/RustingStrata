@@ -43,7 +43,7 @@ fn fnv1a_file(path: &Path) -> Option<FileFingerprint> {
     Some(FileFingerprint { len, hash })
 }
 
-fn safe_rel_path(rel: &str) -> bool {
+pub fn safe_rel_path(rel: &str) -> bool {
     let p = Path::new(rel);
     !rel.is_empty()
         && !p.is_absolute()
@@ -55,6 +55,10 @@ pub fn fingerprint_rel(root: &Path, rel: &str) -> Option<FileFingerprint> {
         return None;
     }
     fnv1a_file(&root.join(rel))
+}
+
+fn short_sha(sha: &str) -> String {
+    sha.chars().take(12).collect()
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -70,12 +74,32 @@ pub struct WorkingMemory {
     pub last_error: Option<String>,
     #[serde(default)]
     pub open_questions: Vec<String>,
+    #[serde(default)]
+    pub last_checkpoint_sha: Option<String>,
+    #[serde(default)]
+    pub file_contracts: Vec<(String, String)>,
 }
 
 impl WorkingMemory {
     pub fn note_modified(&mut self, rel: &str) {
         if !rel.is_empty() && !self.modified_files.iter().any(|f| f == rel) {
             self.modified_files.push(rel.to_string());
+        }
+    }
+
+    pub fn note_contract(&mut self, rel: &str, summary: &str) {
+        if rel.is_empty() || summary.trim().is_empty() {
+            return;
+        }
+        let compact = shorten(summary.trim(), 160);
+        if let Some(entry) = self.file_contracts.iter_mut().find(|(f, _)| f == rel) {
+            entry.1 = compact;
+        } else {
+            self.file_contracts.push((rel.to_string(), compact));
+            if self.file_contracts.len() > 16 {
+                let drop_n = self.file_contracts.len() - 16;
+                self.file_contracts.drain(0..drop_n);
+            }
         }
     }
 
@@ -88,9 +112,22 @@ impl WorkingMemory {
                 if self.active_worktree.is_empty() { "main" } else { &self.active_worktree }
             ));
         }
+        if let Some(sha) = &self.last_checkpoint_sha {
+            s.push_str(&format!("\nCheckpoint: {}", short_sha(sha)));
+        }
         if !self.modified_files.is_empty() {
             let files: Vec<&str> = self.modified_files.iter().rev().take(12).map(String::as_str).collect();
             s.push_str(&format!("\nModified: {}", files.join(", ")));
+        }
+        if !self.file_contracts.is_empty() {
+            let contracts: Vec<String> = self
+                .file_contracts
+                .iter()
+                .rev()
+                .take(8)
+                .map(|(f, c)| format!("{f}: {}", shorten(c, 90)))
+                .collect();
+            s.push_str(&format!("\nContracts:\n- {}", contracts.join("\n- ")));
         }
         if let Some(err) = &self.last_error {
             s.push_str(&format!("\nLast error: {}", shorten(err, 220)));
@@ -559,10 +596,20 @@ pub fn write_opencode_continuity(
             if working.active_worktree.is_empty() { "principal" } else { &working.active_worktree }
         ));
     }
+    if let Some(sha) = &working.last_checkpoint_sha {
+        doc.push_str(&format!("- Último checkpoint Git: `{}`\n\n", short_sha(sha)));
+    }
     if !working.modified_files.is_empty() {
         doc.push_str("## Arquivos modificados\n");
         for f in &working.modified_files {
             doc.push_str(&format!("- `{f}`\n"));
+        }
+        doc.push('\n');
+    }
+    if !working.file_contracts.is_empty() {
+        doc.push_str("## Contratos de Interface\n");
+        for (f, c) in &working.file_contracts {
+            doc.push_str(&format!("- `{f}`: {c}\n"));
         }
         doc.push('\n');
     }
@@ -624,6 +671,352 @@ pub fn write_atomic_private(path: &Path, bytes: &[u8]) -> Result<()> {
         let _ = fs::remove_file(&tmp);
     })?;
     Ok(())
+}
+
+fn push_unique(out: &mut Vec<String>, item: &str, max_items: usize) {
+    let trimmed = item.trim();
+    if trimmed.is_empty() || out.len() >= max_items || out.iter().any(|x| x == trimmed) {
+        return;
+    }
+    out.push(trimmed.to_string());
+}
+
+fn extract_quoted_after(text: &str, marker: &str, out: &mut Vec<String>, max_items: usize) {
+    let mut rest = text;
+    while let Some(pos) = rest.find(marker) {
+        rest = &rest[pos + marker.len()..];
+        let after = rest.trim_start();
+        let Some(q) = after.chars().next().filter(|c| *c == '"' || *c == '\'') else {
+            continue;
+        };
+        let tail = &after[q.len_utf8()..];
+        if let Some(end) = tail.find(q) {
+            let val = &tail[..end];
+            if !val.is_empty() && val.len() <= 80 && !val.contains('\n') {
+                push_unique(out, val, max_items);
+            }
+            rest = &tail[end + q.len_utf8()..];
+        } else {
+            break;
+        }
+    }
+}
+
+fn extract_ident_after_prefix(text: &str, prefixes: &[&str], out: &mut Vec<String>, max_items: usize) {
+    for line in text.lines() {
+        let trimmed = line.trim_start();
+        for p in prefixes {
+            if let Some(rest) = trimmed.strip_prefix(p) {
+                let ident: String = rest
+                    .chars()
+                    .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+                    .collect();
+                if !ident.is_empty() {
+                    push_unique(out, &ident, max_items);
+                }
+                break;
+            }
+        }
+    }
+}
+
+fn collect_html_ids_and_refs(text: &str) -> (Vec<String>, Vec<String>) {
+    let mut ids = Vec::new();
+    for m in ["id=\"", "id='", "id = \"", "id = '", ".id = \"", ".id = '", ".id=\"", ".id='"] {
+        let q = if m.ends_with('"') { '"' } else { '\'' };
+        let mut rest = text;
+        while let Some(pos) = rest.find(m) {
+            // Avoid matching `data-id="` or `grid="` as DOM `id=`.
+            let prev_ok = pos == 0
+                || !rest.as_bytes()[pos - 1].is_ascii_alphanumeric()
+                    && rest.as_bytes()[pos - 1] != b'-'
+                    && rest.as_bytes()[pos - 1] != b'_';
+            rest = &rest[pos + m.len()..];
+            if !prev_ok && !m.starts_with('.') {
+                continue;
+            }
+            if let Some(end) = rest.find(q) {
+                let val = &rest[..end];
+                if !val.is_empty()
+                    && val.len() <= 64
+                    && val.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+                {
+                    push_unique(&mut ids, val, 32);
+                }
+                rest = &rest[end + 1..];
+            } else {
+                break;
+            }
+        }
+    }
+    let mut refs = Vec::new();
+    extract_quoted_after(text, "src=", &mut refs, 8);
+    extract_quoted_after(text, "href=", &mut refs, 8);
+    (ids, refs)
+}
+
+fn collect_js_dom_queries(text: &str) -> Vec<String> {
+    let mut dom = Vec::new();
+    extract_quoted_after(text, "getElementById(", &mut dom, 24);
+    let mut selectors = Vec::new();
+    extract_quoted_after(text, "querySelector(", &mut selectors, 24);
+    for sel in selectors {
+        if let Some(stripped) = sel.strip_prefix('#') {
+            let id: String = stripped
+                .chars()
+                .take_while(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+                .collect();
+            push_unique(&mut dom, &id, 24);
+        }
+    }
+    dom
+}
+
+/// Builds a compact one-line structural interface summary of a source/asset file
+/// so cross-file names and DOM IDs survive short-context compactions.
+pub fn extract_file_contract(rel: &str, text: &str) -> String {
+    let ext = Path::new(rel)
+        .extension()
+        .and_then(|s| s.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_default();
+    let lines = text.lines().filter(|l| !l.trim().is_empty()).count();
+    let summary = match ext.as_str() {
+        "html" | "htm" => {
+            let (ids, refs) = collect_html_ids_and_refs(text);
+            let mut parts = Vec::new();
+            if !ids.is_empty() {
+                parts.push(format!("ids=[{}]", ids.into_iter().take(10).collect::<Vec<_>>().join(",")));
+            }
+            if !refs.is_empty() {
+                parts.push(format!("refs=[{}]", refs.join(",")));
+            }
+            if parts.is_empty() {
+                format!("html lines={lines}")
+            } else {
+                parts.join(" ")
+            }
+        }
+        "js" | "mjs" | "ts" | "jsx" | "tsx" => {
+            let dom = collect_js_dom_queries(text);
+            let mut defs = Vec::new();
+            extract_ident_after_prefix(
+                text,
+                &[
+                    "export function ",
+                    "export async function ",
+                    "export class ",
+                    "function ",
+                    "async function ",
+                    "class ",
+                ],
+                &mut defs,
+                10,
+            );
+            let mut parts = Vec::new();
+            if !dom.is_empty() {
+                parts.push(format!("dom=[{}]", dom.into_iter().take(10).collect::<Vec<_>>().join(",")));
+            }
+            if !defs.is_empty() {
+                parts.push(format!("defs=[{}]", defs.join(",")));
+            }
+            if parts.is_empty() {
+                format!("js lines={lines}")
+            } else {
+                parts.join(" ")
+            }
+        }
+        "rs" => {
+            let mut defs = Vec::new();
+            extract_ident_after_prefix(
+                text,
+                &["pub fn ", "pub async fn ", "pub struct ", "pub enum ", "pub trait ", "fn "],
+                &mut defs,
+                10,
+            );
+            if defs.is_empty() {
+                format!("rs lines={lines}")
+            } else {
+                format!("rust=[{}]", defs.join(","))
+            }
+        }
+        "py" => {
+            let mut defs = Vec::new();
+            extract_ident_after_prefix(text, &["def ", "async def ", "class "], &mut defs, 10);
+            if defs.is_empty() {
+                format!("py lines={lines}")
+            } else {
+                format!("py=[{}]", defs.join(","))
+            }
+        }
+        _ => format!("lines={lines}"),
+    };
+    shorten(&summary, 160)
+}
+
+/// Scans text for high-confidence credential or private key patterns.
+pub fn scan_text_for_secrets(text: &str) -> Vec<&'static str> {
+    let mut findings = Vec::new();
+    let bytes = text.as_bytes();
+    let is_token_char = |b: u8| b.is_ascii_alphanumeric() || b == b'_' || b == b'-';
+    let is_word_boundary = |idx: usize| idx == 0 || !is_token_char(bytes[idx - 1]);
+
+    let has_prefixed_token = |prefix: &str, min_tail: usize, allow_dash: bool| -> bool {
+        let mut offset = 0;
+        while let Some(pos) = text[offset..].find(prefix) {
+            let start = offset + pos;
+            if is_word_boundary(start) {
+                let tail = &bytes[start + prefix.len()..];
+                let count = tail
+                    .iter()
+                    .take_while(|&&b| b.is_ascii_alphanumeric() || (allow_dash && (b == b'_' || b == b'-')))
+                    .count();
+                if count >= min_tail {
+                    let preview = String::from_utf8_lossy(&tail[..count]).to_ascii_lowercase();
+                    if !preview.contains("example_placeholder") && !preview.chars().all(|c| c == 'x') {
+                        return true;
+                    }
+                }
+            }
+            offset = start + prefix.len();
+        }
+        false
+    };
+
+    if has_prefixed_token("AKIA", 16, false) {
+        findings.push("AWS access key (AKIA...)");
+    }
+    if has_prefixed_token("ghp_", 16, false)
+        || has_prefixed_token("gho_", 16, false)
+        || has_prefixed_token("github_pat_", 16, true)
+    {
+        findings.push("GitHub token");
+    }
+    if has_prefixed_token("hf_", 20, false) {
+        findings.push("HuggingFace token (hf_...)");
+    }
+    if has_prefixed_token("sk-", 20, true) {
+        findings.push("API secret key (sk-...)");
+    }
+    if text.contains("-----BEGIN ") && text.contains("PRIVATE KEY-----") {
+        findings.push("PEM private key");
+    }
+    findings
+}
+
+/// Detects unresolved Git merge conflict markers.
+pub fn has_conflict_markers(text: &str) -> bool {
+    let mut saw_ours = false;
+    for line in text.lines() {
+        if line.starts_with("<<<<<<< ") || line.starts_with(">>>>>>> ") {
+            return true;
+        }
+        if line.trim_end() == "=======" {
+            saw_ours = true;
+        } else if saw_ours && line.starts_with("||||||| ") {
+            return true;
+        }
+    }
+    false
+}
+
+/// Checks modified workspace files for secrets, merge conflict markers, and HTML/JS DOM mismatches.
+pub fn check_modified_contracts(root: &Path, modified_files: &[String]) -> (Vec<String>, Vec<String>) {
+    let mut blockers = Vec::new();
+    let mut warnings = Vec::new();
+    let mut html_ids = Vec::new();
+    let mut has_html = false;
+    let mut js_queries: Vec<(String, Vec<String>)> = Vec::new();
+
+    // Collect HTML files both from modified_files and top-level/subfiles (depth <= 2) if modified includes JS.
+    let mut html_candidates: Vec<String> = modified_files
+        .iter()
+        .filter(|f| {
+            let l = f.to_ascii_lowercase();
+            l.ends_with(".html") || l.ends_with(".htm")
+        })
+        .cloned()
+        .collect();
+    if html_candidates.is_empty()
+        && let Ok(rd) = fs::read_dir(root)
+    {
+        for ent in rd.flatten() {
+            if let Some(name) = ent.file_name().to_str() {
+                let l = name.to_ascii_lowercase();
+                if l.ends_with(".html") || l.ends_with(".htm") {
+                    html_candidates.push(name.to_string());
+                }
+            }
+        }
+    }
+
+    for rel in &html_candidates {
+        if !safe_rel_path(rel) {
+            continue;
+        }
+        let path = root.join(rel);
+        if let Ok(meta) = fs::metadata(&path)
+            && meta.is_file()
+            && meta.len() <= 512 * 1024
+            && let Ok(text) = fs::read_to_string(&path)
+        {
+            has_html = true;
+            let (ids, _) = collect_html_ids_and_refs(&text);
+            for id in ids {
+                push_unique(&mut html_ids, &id, 128);
+            }
+        }
+    }
+
+    for rel in modified_files {
+        if !safe_rel_path(rel) {
+            continue;
+        }
+        let path = root.join(rel);
+        let Ok(meta) = fs::metadata(&path) else {
+            continue;
+        };
+        if !meta.is_file() || meta.len() > 512 * 1024 {
+            continue;
+        }
+        let Ok(text) = fs::read_to_string(&path) else {
+            continue;
+        };
+        if has_conflict_markers(&text) {
+            blockers.push(format!("merge conflict marker found in `{rel}`"));
+        }
+        for secret_kind in scan_text_for_secrets(&text) {
+            blockers.push(format!("potential secret ({secret_kind}) found in `{rel}`"));
+        }
+        let lower = rel.to_ascii_lowercase();
+        if lower.ends_with(".js") || lower.ends_with(".mjs") || lower.ends_with(".ts") {
+            let (dyn_ids, _) = collect_html_ids_and_refs(&text);
+            for id in dyn_ids {
+                push_unique(&mut html_ids, &id, 128);
+            }
+            let queries = collect_js_dom_queries(&text);
+            if !queries.is_empty() {
+                js_queries.push((rel.clone(), queries));
+            }
+        }
+    }
+
+    if has_html && !html_ids.is_empty() {
+        for (rel, queries) in js_queries {
+            for q in queries {
+                if !html_ids.iter().any(|id| id == &q) {
+                    blockers.push(format!(
+                        "DOM mismatch in `{rel}`: queries `#{q}` not found in HTML `id=` attributes (defined: [{}])",
+                        html_ids.iter().take(10).cloned().collect::<Vec<_>>().join(", ")
+                    ));
+                }
+            }
+        }
+    } else if !js_queries.is_empty() && !has_html {
+        warnings.push("JS references DOM IDs but no `.html` file was checked in root/modified files".to_string());
+    }
+
+    (blockers, warnings)
 }
 
 #[cfg(test)]
@@ -741,6 +1134,56 @@ mod tests {
         let reloaded = ProjectMemory::load(&mem_path, &root);
         assert_eq!(reloaded.entries.len(), MAX_PROJECT_FACTS);
         assert!(reloaded.entries.iter().any(|e| e.key == "newest"));
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn working_memory_contracts_detect_dom_drift_conflicts_and_secrets() {
+        let root = temp_dir("contracts");
+        let html = r#"<html><body><canvas id="game-canvas"></canvas><span id="score"></span><script src="game.js"></script></body></html>"#;
+        let bad_js = r#"const c = document.getElementById("game"); function loop() {}"#;
+        fs::write(root.join("index.html"), html).unwrap();
+        fs::write(root.join("game.js"), bad_js).unwrap();
+
+        let mut wm = WorkingMemory {
+            goal: "Build racer".into(),
+            last_checkpoint_sha: Some("abcdef1234567890".into()),
+            ..Default::default()
+        };
+        wm.note_modified("index.html");
+        wm.note_contract("index.html", &extract_file_contract("index.html", html));
+        wm.note_modified("game.js");
+        wm.note_contract("game.js", &extract_file_contract("game.js", bad_js));
+
+        let rendered = wm.render(1200);
+        assert!(rendered.contains("Checkpoint: abcdef123456"));
+        assert!(rendered.contains("game-canvas"));
+        assert!(rendered.contains("dom=[game]"));
+
+        let (blockers, _warnings) =
+            check_modified_contracts(&root, &["index.html".into(), "game.js".into()]);
+        assert!(blockers.iter().any(|b| b.contains("DOM mismatch") && b.contains("game")));
+
+        // Fix DOM id and verify clean pass, then inject secret & conflict marker.
+        fs::write(
+            root.join("game.js"),
+            r#"const c = document.getElementById("game-canvas");"#,
+        )
+        .unwrap();
+        let (blockers_ok, _) =
+            check_modified_contracts(&root, &["index.html".into(), "game.js".into()]);
+        assert!(blockers_ok.is_empty(), "unexpected blockers: {blockers_ok:?}");
+
+        let synthetic_tok = ["ghp_", "0123456789abcdef012345"].concat();
+        fs::write(
+            root.join("game.js"),
+            format!("<<<<<<< HEAD\nconst tok = \"{synthetic_tok}\";\n"),
+        )
+        .unwrap();
+        let (blockers_bad, _) = check_modified_contracts(&root, &["game.js".into()]);
+        assert!(blockers_bad.iter().any(|b| b.contains("merge conflict")));
+        assert!(blockers_bad.iter().any(|b| b.contains("GitHub token")));
 
         let _ = fs::remove_dir_all(&root);
     }

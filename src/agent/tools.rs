@@ -378,6 +378,7 @@ impl ToolContext {
                 | "delete_or_move"
                 | "worktree_manage"
                 | "git_commit"
+                | "git_rollback"
                 | "web_search"
                 | "web_fetch"
         ) || name.starts_with("mcp__")
@@ -464,8 +465,20 @@ impl ToolContext {
                 }),
             ),
             fn_def(
+                "review_work",
+                "Run an automated internal review of modified files (secrets, conflict markers, HTML/JS DOM refs) and record findings before finishing.",
+                json!({
+                    "type": "object",
+                    "properties": {
+                        "summary": {"type": "string"},
+                        "findings": {"type": "array", "items": {"type": "string"}},
+                        "files": {"type": "array", "items": {"type": "string"}}
+                    }
+                }),
+            ),
+            fn_def(
                 "finish",
-                "Finish the task cleanly once all plan steps are done/blocked and edits are validated.",
+                "Finish the task cleanly once all plan steps are done/blocked, edits are validated, and review_work passes.",
                 json!({
                     "type": "object",
                     "properties": {
@@ -626,6 +639,19 @@ impl ToolContext {
                         "paths": {"type": "array", "items": {"type": "string"}}
                     },
                     "required": ["message"]
+                }),
+            ));
+            defs.push(fn_def(
+                "git_rollback",
+                "List local checkpoints or safely revert a file/commit without destructive reset (never pushes).",
+                json!({
+                    "type": "object",
+                    "properties": {
+                        "op": {"type": "string", "enum": ["list_checkpoints", "restore_file", "revert_commit"]},
+                        "target": {"type": "string"},
+                        "path": {"type": "string"}
+                    },
+                    "required": ["op"]
                 }),
             ));
         }
@@ -808,6 +834,14 @@ impl ToolContext {
                     .collect();
                 let out = git_commit(&self.active_root, msg, &paths)?;
                 Ok(("commit".to_string(), out))
+            }
+            "git_rollback" => {
+                ensure!(self.allow_git_write, "permission denied: git_rollback requires --allow-git-write");
+                let op = req_str(args, "op")?;
+                let target = args["target"].as_str();
+                let path = args["path"].as_str();
+                let out = git_rollback(&self.active_root, op, target, path)?;
+                Ok((op.to_string(), out))
             }
             "run_cmd" => {
                 ensure!(
@@ -1531,6 +1565,37 @@ fn git_inspect(root: &Path, op: &str, target: Option<&str>, lines: usize) -> Res
     }
 }
 
+fn git_exec_with_author(root: &Path, args: &[&str]) -> Result<String> {
+    let has_email = git_exec(root, &["config", "--get", "user.email"])
+        .is_ok_and(|s| !s.trim().is_empty());
+    let has_name = git_exec(root, &["config", "--get", "user.name"])
+        .is_ok_and(|s| !s.trim().is_empty());
+    if has_email && has_name {
+        return git_exec(root, args);
+    }
+    let out = Command::new("/usr/bin/git")
+        .arg("-C")
+        .arg(root)
+        .args([
+            "-c",
+            "core.hooksPath=/dev/null",
+            "-c",
+            "user.name=RustingStrata Agent",
+            "-c",
+            "user.email=agent@local",
+        ])
+        .args(args)
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .stdin(Stdio::null())
+        .output()
+        .context("failed to execute /usr/bin/git")?;
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    ensure!(out.status.success(), "git {:?} failed: {}", args, shorten(&stderr, 1000));
+    Ok(stdout.into_owned())
+}
+
 fn git_commit(root: &Path, message: &str, paths: &[String]) -> Result<String> {
     ensure!(!message.trim().is_empty() && message.len() <= 2000, "invalid commit message");
     if paths.is_empty() {
@@ -1545,7 +1610,81 @@ fn git_commit(root: &Path, message: &str, paths: &[String]) -> Result<String> {
         }
         git_exec(root, &add_args)?;
     }
-    git_exec(root, &["commit", "-m", message])
+    git_exec_with_author(root, &["commit", "-m", message])
+}
+
+/// Safely lists local checkpoints or restores a file / reverts a commit without force-resetting history.
+pub fn git_rollback(
+    root: &Path,
+    op: &str,
+    target: Option<&str>,
+    path: Option<&str>,
+) -> Result<String> {
+    match op {
+        "list_checkpoints" => match git_exec(root, &["log", "-n20", "--oneline", "--decorate"]) {
+            Ok(s) if !s.trim().is_empty() => Ok(s),
+            Ok(_) => Ok("No commits in repository yet.".into()),
+            Err(e) => {
+                if e.to_string().contains("does not have any commits yet") {
+                    Ok("No commits in repository yet.".into())
+                } else {
+                    Err(e)
+                }
+            }
+        },
+        "restore_file" => {
+            let rel = path.filter(|s| !s.trim().is_empty()).context("git_rollback restore_file requires `path`")?;
+            let _ = validate_rel_components(rel)?;
+            let rev = target.filter(|s| !s.trim().is_empty()).unwrap_or("HEAD");
+            ensure!(!rev.starts_with('-'), "invalid git revision target");
+            let spec = format!("{rev}^{{commit}}");
+            git_exec(root, &["rev-parse", "--verify", &spec])?;
+            git_exec(root, &["checkout", rev, "--", rel])?;
+            Ok(format!("Restored `{rel}` from checkpoint `{rev}`."))
+        }
+        "revert_commit" => {
+            let rev = target.filter(|s| !s.trim().is_empty()).unwrap_or("HEAD");
+            ensure!(!rev.starts_with('-'), "invalid git revision target");
+            let spec = format!("{rev}^{{commit}}");
+            let full = git_exec(root, &["rev-parse", "--verify", &spec])?.trim().to_string();
+            let out = git_exec_with_author(root, &["revert", "--no-edit", rev])?;
+            Ok(format!("Reverted commit `{full}` cleanly:\n{out}"))
+        }
+        _ => bail!("unknown git_rollback op {op:?} (expected list_checkpoints, restore_file, or revert_commit)"),
+    }
+}
+
+/// Creates a local auto-checkpoint commit inside a Git repo if tracked/untracked non-secret files changed.
+pub fn git_checkpoint_commit(root: &Path, message: &str) -> Result<Option<String>> {
+    ensure!(!message.trim().is_empty() && message.len() <= 2000, "invalid checkpoint commit message");
+    if git_exec(root, &["rev-parse", "--is-inside-work-tree"]).is_err() {
+        return Ok(None);
+    }
+    let stage_args = [
+        "add",
+        "-A",
+        "--",
+        ".",
+        ":!.env",
+        ":!.env.*",
+        ":!.strata",
+        ":!*.pem",
+        ":!*.key",
+    ];
+    let status = git_exec(root, &["status", "--porcelain=v1", "--", ".", ":!.env", ":!.strata"])?;
+    if status.trim().is_empty() {
+        return Ok(None);
+    }
+    git_exec(root, &stage_args)?;
+    let staged = git_exec(root, &["diff", "--cached", "--name-only"])?;
+    if staged.trim().is_empty() {
+        return Ok(None);
+    }
+    git_exec_with_author(root, &["commit", "-m", message])?;
+    let sha = git_exec(root, &["rev-parse", "--short", "HEAD"])?
+        .trim()
+        .to_string();
+    Ok(Some(sha))
 }
 
 fn collect_sys_info(root: &Path, kind: &str) -> Result<String> {
@@ -2143,6 +2282,37 @@ mod tests {
         ctx.execute_external("worktree_manage", &json!({"op": "remove", "name": "feat1", "force": true})).unwrap();
         assert_eq!(ctx.active_root, fs::canonicalize(&repo).unwrap());
         assert!(!wt_dir.exists());
+
+        let _ = fs::remove_dir_all(&repo);
+    }
+
+    #[test]
+    fn git_checkpoint_and_rollback_restore_and_revert() {
+        let repo = temp_git_repo("rollback");
+        fs::write(repo.join("main.rs"), "pub fn v() -> i32 { 2 }\n").unwrap();
+        let sha = git_checkpoint_commit(&repo, "chore(agent): step S1")
+            .unwrap()
+            .expect("checkpoint sha");
+        assert!(!sha.is_empty());
+        assert!(git_checkpoint_commit(&repo, "noop").unwrap().is_none());
+
+        fs::write(repo.join("main.rs"), "pub fn v() -> i32 { 999 }\n").unwrap();
+        let c2 = git_checkpoint_commit(&repo, "chore(agent): step S2")
+            .unwrap()
+            .expect("second checkpoint sha");
+        assert_ne!(sha, c2);
+
+        let log = git_rollback(&repo, "list_checkpoints", None, None).unwrap();
+        assert!(log.contains("step S2") && log.contains("step S1"));
+
+        let rev_out = git_rollback(&repo, "revert_commit", Some(&c2), None).unwrap();
+        assert!(rev_out.contains("Reverted commit"));
+        assert!(fs::read_to_string(repo.join("main.rs")).unwrap().contains("{ 2 }"));
+
+        fs::write(repo.join("main.rs"), "broken syntax {{{\n").unwrap();
+        let res_out = git_rollback(&repo, "restore_file", Some("HEAD"), Some("main.rs")).unwrap();
+        assert!(res_out.contains("Restored `main.rs`"));
+        assert!(fs::read_to_string(repo.join("main.rs")).unwrap().contains("{ 2 }"));
 
         let _ = fs::remove_dir_all(&repo);
     }

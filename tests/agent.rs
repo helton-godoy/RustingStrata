@@ -269,7 +269,14 @@ fn native_tools_workflow_with_auto_model_discovery_and_verify_gate() {
                 assert!(err_txt.contains("validation required after edits"), "got: {err_txt}");
                 tool_reply("c7", "run_cmd", json!({"command": "grep -q 'val_b() -> i32 { 42 }' src/lib.rs"}))
             }
-            _ => tool_reply("c8", "finish", json!({"summary": "Updated val_a=10 and val_b=42 and verified via grep."})),
+            5 => tool_reply("c8", "finish", json!({"summary": "skip review"})),
+            6 => {
+                // Review gate must reject finish before review_work!
+                let err_txt = last_tool_result_text(req);
+                assert!(err_txt.contains("internal review required after edits"), "got: {err_txt}");
+                tool_reply("c9", "review_work", json!({"summary": "Verified updated values cleanly"}))
+            }
+            _ => tool_reply("c10", "finish", json!({"summary": "Updated val_a=10 and val_b=42 and verified via grep."})),
         }
     }));
 
@@ -318,7 +325,8 @@ fn worktree_isolates_edits_from_primary_checkout() {
         1 => tool_reply("w2", "plan_update", json!({
             "steps": [{"id": "S1", "title": "Edit in worktree", "phase": "implement", "acceptance": "Modified file", "status": "done", "evidence": [1]}]
         })),
-        _ => tool_reply("w3", "finish", json!({"summary": "Done inside isolated worktree."})),
+        2 => tool_reply("w3", "review_work", json!({"summary": "Worktree edit clean"})),
+        _ => tool_reply("w4", "finish", json!({"summary": "Done inside isolated worktree."})),
     }));
 
     let out = Command::new(bin())
@@ -637,6 +645,172 @@ fn default_effort_and_append_only_messages_preserve_full_kv_prefix() {
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(out.status.success(), "stdout={stdout}\nstderr={stderr}");
     assert_eq!(seen_msgs.lock().unwrap().len(), 3);
+
+    let _ = fs::remove_dir_all(&ws);
+    let _ = fs::remove_dir_all(&state_home);
+}
+
+#[test]
+fn review_gate_catches_dom_mismatch_and_blocks_secrets() {
+    let ws = temp_dir("review_gate");
+    let state_home = temp_dir("state_rg");
+    let repo = ws.join("web");
+    fs::create_dir_all(&repo).unwrap();
+    fs::write(repo.join("README.md"), "# Demo\n").unwrap();
+    init_git(&repo);
+
+    let synthetic_tok = ["ghp_", "0123456789abcdef012345"].concat();
+    let tok_c = synthetic_tok.clone();
+    let srv = MockServer::start(16384, 4, Arc::new(move |idx, req| match idx {
+        0 => json!({
+            "choices": [{
+                "index": 0,
+                "finish_reason": "tool_calls",
+                "message": {
+                    "role": "assistant",
+                    "content": null,
+                    "tool_calls": [
+                        {
+                            "id": "g1",
+                            "type": "function",
+                            "function": {
+                                "name": "write_file",
+                                "arguments": json!({"path": "index.html", "content": "<canvas id=\"game-canvas\"></canvas><script src=\"game.js\"></script>", "overwrite": true}).to_string()
+                            }
+                        },
+                        {
+                            "id": "g2",
+                            "type": "function",
+                            "function": {
+                                "name": "write_file",
+                                "arguments": json!({"path": "game.js", "content": "const c = document.getElementById('game');", "overwrite": true}).to_string()
+                            }
+                        }
+                    ]
+                }
+            }]
+        }),
+        1 => tool_reply("g3", "plan_update", json!({
+            "steps": [{"id": "S1", "title": "Write HTML and JS", "phase": "implement", "acceptance": "Files saved", "status": "done", "evidence": [1, 2]}]
+        })),
+        2 => tool_reply("g4", "review_work", json!({"summary": "Initial check"})),
+        3 => {
+            let err_txt = last_tool_result_text(req);
+            assert!(err_txt.contains("DOM mismatch") && err_txt.contains("game"), "expected DOM mismatch, got: {err_txt}");
+            let bad_js = format!("const c = document.getElementById('game-canvas');\nconst tok = '{tok_c}';\n");
+            tool_reply("g5", "write_file", json!({"path": "game.js", "content": bad_js, "overwrite": true}))
+        }
+        4 => tool_reply("g6", "review_work", json!({"summary": "Recheck after DOM fix"})),
+        5 => {
+            let err_txt = last_tool_result_text(req);
+            assert!(err_txt.contains("GitHub token"), "expected secret blocker, got: {err_txt}");
+            tool_reply("g7", "write_file", json!({"path": "game.js", "content": "const c = document.getElementById('game-canvas');\n", "overwrite": true}))
+        }
+        6 => tool_reply("g8", "review_work", json!({"summary": "DOM contract and secret check pass cleanly"})),
+        _ => tool_reply("g9", "finish", json!({"summary": "Cleanly fixed DOM contract drift and removed secret before finish."})),
+    }));
+
+    let out = Command::new(bin())
+        .args([
+            "agent",
+            "--root", repo.to_str().unwrap(),
+            "--session", "s_review_gate",
+            "--port", &srv.port.to_string(),
+            "--allow-write",
+            "--task", "Build game UI and script cleanly",
+        ])
+        .env("XDG_STATE_HOME", &state_home)
+        .output()
+        .unwrap();
+
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "stdout={stdout}\nstderr={stderr}");
+    assert!(!fs::read_to_string(repo.join("game.js")).unwrap().contains("ghp_"));
+
+    let _ = fs::remove_dir_all(&ws);
+    let _ = fs::remove_dir_all(&state_home);
+}
+
+#[test]
+fn auto_checkpoint_and_git_rollback_recover_from_regression() {
+    let ws = temp_dir("rollback_flow");
+    let state_home = temp_dir("state_rb");
+    let repo = ws.join("pyapp");
+    fs::create_dir_all(&repo).unwrap();
+    fs::write(repo.join("app.py"), "def add(a, b):\n    return 0\n").unwrap();
+    init_git(&repo);
+
+    let srv = MockServer::start(16384, 4, Arc::new(|idx, req| match idx {
+        0 => tool_reply("r1", "write_file", json!({
+            "path": "app.py",
+            "content": "def add(a, b):\n    return a + b\n",
+            "overwrite": true
+        })),
+        1 => tool_reply("r2", "run_cmd", json!({"command": "python3 -B -c \"import app; assert app.add(2, 3) == 5\""})),
+        2 => tool_reply("r3", "plan_update", json!({
+            "steps": [
+                {"id": "S1", "title": "Implement add()", "phase": "implement", "acceptance": "add passes", "status": "done", "evidence": [1, 2]},
+                {"id": "S2", "title": "Refine add()", "phase": "verify", "depends_on": ["S1"], "acceptance": "Tests green", "status": "in_progress"}
+            ]
+        })),
+        3 => {
+            let txt = last_tool_result_text(req);
+            assert!(txt.contains("Checkpoint: "), "expected auto-checkpoint in plan_update: {txt}");
+            // Introduce a regression.
+            tool_reply("r4", "write_file", json!({
+                "path": "app.py",
+                "content": "def add(a, b):\n    return a - b - 10\n",
+                "overwrite": true
+            }))
+        }
+        4 => tool_reply("r5", "run_cmd", json!({"command": "python3 -B -c \"import app; assert app.add(2, 3) == 5\""})),
+        5 => tool_reply("r6", "run_cmd", json!({"command": "python3 -B -c \"import app; assert app.add(2, 3) == 5\""})),
+        6 => {
+            let txt = last_tool_result_text(req);
+            assert!(txt.contains("[RECOVERY HINT]") && txt.contains("git_rollback"), "expected rollback hint: {txt}");
+            tool_reply("r7", "git_rollback", json!({"op": "restore_file", "target": "HEAD", "path": "app.py"}))
+        }
+        7 => tool_reply("r8", "run_cmd", json!({"command": "python3 -B -c \"import app; assert app.add(2, 3) == 5\""})),
+        8 => tool_reply("r9", "plan_update", json!({
+            "steps": [
+                {"id": "S1", "title": "Implement add()", "phase": "implement", "acceptance": "add passes", "status": "done", "evidence": [1, 2]},
+                {"id": "S2", "title": "Refine add()", "phase": "verify", "depends_on": ["S1"], "acceptance": "Tests green", "status": "done", "evidence": [8]}
+            ]
+        })),
+        9 => tool_reply("r10", "review_work", json!({"summary": "Restored good checkpoint and re-verified add()"})),
+        _ => tool_reply("r11", "finish", json!({"summary": "Recovered from regression via git_rollback checkpoint."})),
+    }));
+
+    let out = Command::new(bin())
+        .args([
+            "agent",
+            "--root", repo.to_str().unwrap(),
+            "--session", "s_rb",
+            "--port", &srv.port.to_string(),
+            "--allow-write",
+            "--allow-run",
+            "--allow-git-write",
+            "--exec-mode", "local",
+            "--task", "Implement add() and keep tests passing",
+        ])
+        .env("XDG_STATE_HOME", &state_home)
+        .output()
+        .unwrap();
+
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "stdout={stdout}\nstderr={stderr}");
+    assert!(fs::read_to_string(repo.join("app.py")).unwrap().contains("a + b"));
+
+    let git_log = Command::new("/usr/bin/git")
+        .arg("-C")
+        .arg(&repo)
+        .args(["log", "--oneline"])
+        .output()
+        .unwrap();
+    let log_str = String::from_utf8_lossy(&git_log.stdout);
+    assert!(log_str.contains("chore(agent): checkpoint rev"), "git log missing auto-checkpoint: {log_str}");
 
     let _ = fs::remove_dir_all(&ws);
     let _ = fs::remove_dir_all(&state_home);
