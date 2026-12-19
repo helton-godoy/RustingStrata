@@ -59,8 +59,6 @@ UPSTREAM_VASYLT_PREFIXES = (
     "tests/",
 )
 SAFE_DOC_USERS = {"user", "runner", "ubuntu", "ci", "dev", "me", "example", "alice", "bob"}
-BLOCKED_EXACT_USERS = {"helton"}
-LOCAL_USERNAME_RE = re.compile(r"\bpara\s+`helton`\b", re.IGNORECASE)
 
 
 def git_tracked_files() -> list[str]:
@@ -145,16 +143,12 @@ def audit_repo(verbose: bool = False) -> list[str]:
             for m in HOST_PATH_RE.finditer(line):
                 user = m.group(2)
                 ul = user.lower()
-                if ul in BLOCKED_EXACT_USERS:
-                    errors.append(f"{rel}:{lineno}: unsanitized personal path /{m.group(1)}/{user}")
-                elif ul == "vasylt" and rel.startswith(UPSTREAM_VASYLT_PREFIXES):
+                if ul == "vasylt" and rel.startswith(UPSTREAM_VASYLT_PREFIXES):
                     continue
                 elif len(ul) <= 2 or ul in SAFE_DOC_USERS:
                     continue
                 else:
                     errors.append(f"{rel}:{lineno}: unsanitized host path /{m.group(1)}/{user}")
-            if LOCAL_USERNAME_RE.search(line):
-                errors.append(f"{rel}:{lineno}: local OS username reference detected")
 
     if verbose and not errors:
         print(f"repo_audit: scanned {len(tracked)} tracked files, 0 issues found.")

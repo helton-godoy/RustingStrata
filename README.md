@@ -155,7 +155,7 @@ usable GPU, use `--fast-cpu`. DeepSeek, GLM, Hy4 and Inkling 2 open the GPU by t
 
 ## Fork: otimizações para GTX 1650 4 GiB
 
-Este fork (`helton-godoy/RustingStrata`, branch `feat/qwen4-max-perf-gtx1650`)
+Este fork (branch `feat/qwen4-max-perf-gtx1650`)
 reúne otimizações e medições para executar o Qwen4-35B-A3B em uma GTX 1650 de
 4 GiB com desktop ativo: requantização de densos e arena dinâmica (M1),
 afinidade de CPU, T-MAC e roteador `DMA || CPU` (M2), cache de PLE e de blocos

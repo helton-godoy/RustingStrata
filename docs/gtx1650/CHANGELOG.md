@@ -1,7 +1,7 @@
 # Changelog — otimizações para GTX 1650 4 GiB
 
 Registro cronológico das campanhas e commits da branch
-`feat/qwen4-max-perf-gtx1650` do fork `helton-godoy/RustingStrata`, construída
+`feat/qwen4-max-perf-gtx1650` do fork, construída
 sobre o upstream `RustingStudio/RustingStrata` 1.8.6. Os hashes abaixo são os
 da branch atual, depois do rebase sobre `fork/main` (`0daaefff`); os textos em
 [`archive/`](archive/README.md) preservam os hashes anteriores ao rebase.

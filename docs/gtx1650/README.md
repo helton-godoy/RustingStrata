@@ -7,8 +7,7 @@ RAM** + SSD NVMe, com o desktop ativo. O objetivo foi executar o **Qwen4-35B-A3B
 (40 camadas, 256 especialistas, 8 ativos por camada; ≈ 31,7 GB em dois shards) em
 4 GiB de VRAM sem esconder os custos de qualidade e de memória.
 
-O trabalho está na branch `feat/qwen4-max-perf-gtx1650` do fork
-[`helton-godoy/RustingStrata`](https://github.com/helton-godoy/RustingStrata),
+O trabalho está na branch `feat/qwen4-max-perf-gtx1650` do fork,
 construída sobre o upstream `RustingStudio/RustingStrata` 1.8.6. O código de
 produção ficou em `src/`; os scripts e os dados brutos de cada campanha ficam em
 [`bench/gtx1650/`](../../bench/gtx1650/README.md).
