@@ -264,6 +264,10 @@ fn root_hash(path: &Path) -> u64 {
     h
 }
 
+pub(super) fn has_checkpoint(root: &Path, session: &str) -> Result<bool> {
+    Ok(state_dir(root)?.join(format!("{session}.json")).try_exists()?)
+}
+
 fn state_dir(primary_root: &Path) -> Result<PathBuf> {
     let base = std::env::var_os("XDG_STATE_HOME")
         .filter(|s| !s.is_empty())
@@ -342,7 +346,7 @@ fn agent_thinking_budget(max_tokens: usize, length_retries: usize) -> usize {
 }
 
 impl LlmClient {
-    fn new(args: &Args, tools_json: Vec<Value>) -> Result<Self> {
+    fn new(args: &Args, tools_json: Vec<Value>, server_key: Option<String>) -> Result<Self> {
         let base_url = if let Some(p) = args.port {
             format!("http://127.0.0.1:{p}")
         } else {
@@ -356,9 +360,7 @@ impl LlmClient {
             .timeout_global(Some(Duration::from_secs(1800)))
             .build()
             .into();
-        let api_key = std::env::var("STRATA_AGENT_API_KEY")
-            .ok()
-            .filter(|s| !s.is_empty());
+        let api_key = server_key.or_else(|| std::env::var("STRATA_AGENT_API_KEY").ok()).filter(|s| !s.is_empty());
 
         let model = match &args.model {
             Some(m) => m.clone(),
@@ -929,6 +931,10 @@ fn handle_internal_tool(
 }
 
 pub(super) fn run(args: Args) -> Result<()> {
+    run_controlled(args, None, &|| true).map(|_| ())
+}
+
+pub(super) fn run_controlled(args: Args, key: Option<String>, running: &dyn Fn() -> bool) -> Result<String> {
     ensure!(valid_name(&args.session), "invalid --session name {:?}", args.session);
     ensure!(args.ctx >= 1024, "--ctx must be >= 1024");
     ensure!(args.max_tokens >= 128 && args.max_tokens < args.ctx, "invalid --max-tokens budget");
@@ -975,9 +981,14 @@ pub(super) fn run(args: Args) -> Result<()> {
         )
     };
 
-    let active_lock = open_lock(&state.active_root.join(".git/strata-agent.lock"))
-        .or_else(|_| File::open(&state.active_root).and_then(|f| { f.try_lock()?; Ok(f) }))
-        .ok();
+    let git_dir = state.active_root.join(".git");
+    let active_lock = Some(if git_dir.is_dir() {
+        open_lock(&git_dir.join("strata-agent.lock"))?
+    } else {
+        let file = File::open(&state.active_root).context("cannot open workspace for locking")?;
+        file.try_lock().context("workspace is already in use by another agent")?;
+        file
+    });
     let mut ctx = ToolContext::new(
         state.primary_root.clone(),
         state.active_root.clone(),
@@ -1027,11 +1038,11 @@ pub(super) fn run(args: Args) -> Result<()> {
     }
     save_session(&checkpoint_path, &proj_mem_path, &state)?;
 
-    let client = LlmClient::new(&args, ctx.tool_schemas())?;
+    let client = LlmClient::new(&args, ctx.tool_schemas(), key)?;
     let sys_prompt = system_prompt(args.lang, args.protocol, &ctx);
 
     loop {
-        match run_task_loop(&args, &client, &sys_prompt, &mut state, &mut ctx, &checkpoint_path, &proj_mem_path) {
+        match run_task_loop(&args, &client, &sys_prompt, &mut state, &mut ctx, &checkpoint_path, &proj_mem_path, running) {
             Ok(summary) => {
                 println!("{summary}");
                 if let Some(change) = state.last_write_id
@@ -1040,11 +1051,11 @@ pub(super) fn run(args: Args) -> Result<()> {
                     println!("Warning: edits were applied without a passing post-edit verification command.");
                 }
                 if !args.interactive {
-                    return Ok(());
+                    return Ok(summary);
                 }
                 let next_task = prompt_user_task(args.lang)?;
                 if next_task.is_empty() {
-                    return Ok(());
+                    return Ok(summary);
                 }
                 state.conv.task = next_task.clone();
                 state.memory.working.goal = next_task;
@@ -1080,6 +1091,7 @@ fn run_task_loop(
     ctx: &mut ToolContext,
     checkpoint_path: &Path,
     proj_mem_path: &Path,
+    running: &dyn Fn() -> bool,
 ) -> Result<String> {
     let mut recent_sigs: Vec<String> = Vec::new();
     let mut invalid_streak = 0usize;
@@ -1088,6 +1100,7 @@ fn run_task_loop(
     let initial_decisions = state.decisions;
 
     loop {
+        ensure!(running(), "execution paused at checkpoint");
         if let Some(summary) = &state.finished {
             ensure!(
                 !state.plan.steps.iter().any(|s| matches!(s.status, StepStatus::Blocked | StepStatus::Failed)),
@@ -1329,6 +1342,7 @@ fn run_task_loop(
         let mut results = Vec::with_capacity(calls.len());
 
         for call in &calls {
+            if !running() { break; }
             let tid = next_tool_id(state);
             eprintln!("agent: turn={turn_id} effort={effort} ctx={}/{} tool={}", report.after_tokens, report.ctx, call.name);
 
@@ -1510,7 +1524,7 @@ fn run_task_loop(
             id: turn_id,
             assistant_content: assistant_text,
             reasoning_content,
-            tool_calls: calls.into_iter().map(|c| c.raw_json).collect(),
+            tool_calls: calls.into_iter().take(results.len()).map(|c| c.raw_json).collect(),
             tool_results: results,
             state_footer,
         });
@@ -1666,4 +1680,9 @@ mod tests {
         let s2 = agent_thinking_budget(256, 2);
         assert_eq!((s0, s1, s2), (128, 128, 128));
     }
+}
+
+pub(super) fn write_server_state(path: &Path, bytes: &[u8]) -> Result<()> {
+    create_private_dir(path.parent().context("state file lacks a parent")?)?;
+    write_atomic_private(path, bytes)
 }
