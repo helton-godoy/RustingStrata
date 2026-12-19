@@ -1704,7 +1704,7 @@ mod tests {
         let root = std::env::temp_dir().join(format!("strata-recover-write-{}", std::process::id()));
         fs::create_dir_all(&root).unwrap();
         fs::write(root.join("work.txt"), "saved").unwrap();
-        let mut state = SessionState::new(root.clone(), root.clone(), String::new(), "recover".into(), "goal".into(), ProjectMemory::default());
+        let mut state = SessionState::new(root.clone(), root.clone(), String::new(), "recover".into(), "goal".into(), ProjectMemory::new(root.clone()));
         state.pending_external = Some(PendingAction {
             id: 4, tool: "write_file".into(), args: json!({"path":"work.txt","content":"saved"}),
         });
