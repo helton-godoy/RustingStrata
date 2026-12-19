@@ -12,7 +12,7 @@ com essa referência. As calibrações permanecem fora da atualização.
 | 4. Contexto e memória | `f97afb93`, `fa37405f` e `9c5babbb` recuperam respostas truncadas, usam os mecanismos de compactação do agente no servidor e renovam a sessão diante de repetição. A reconstrução usa decisões e evidências relevantes recuperadas por BM25, omitindo resultados reconhecidos como desatualizados. |
 | 5. Revisão e a recuperação de efeitos | `df10d03a` impede concluir com etapas obrigatórias bloqueadas e preserva ações concluídas. `822d5877` confirma uma gravação interrompida quando o conteúdo já coincide com o solicitado. Efeitos que não podem ser confirmados ficam marcados como incertos. |
 | 6. Interfaces | `de8a5079`, `9c5babbb` e `e846fa60` encaminham pedidos de desenvolvimento pelo chat web, adicionam a CLI `agent-jobs` e permitem acompanhar a tarefa pelo supervisor do OpenCode. O OpenCode continua com sua própria integração de inferência e supervisão de sessões. |
-| 7. Validação | Testes de migração, Web, agente e ciclo da fila. Teste HTTP com um servidor separado, sem modelo, para configurar raiz, criar pasta e consultar a fila pela CLI. Teste do OpenCode instalado com provedor simulado. Dois pilotos com Qwen4 real usando o servidor de inferência existente. |
+| 7. Validação | Testes de migração, Web, agente e ciclo da fila. Teste HTTP com um servidor separado, sem modelo, para configurar raiz, criar pasta e consultar a fila pela CLI. Teste do OpenCode instalado com provedor simulado. Pilotos com Qwen4 real e [qualificação de decode por carga](../gtx1650/continuity-decode-qualification.md) em 39 rodadas válidas. |
 
 ## Uso
 
