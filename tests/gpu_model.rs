@@ -915,7 +915,7 @@ fn split_matches_single() {
     let _gpu = common::gpu_lock();
     let models = [
         common::model_path(),
-        Some("/home/vasylt/models/Qwen3-4B-Instruct-2507-Q4_K_M.gguf".into()),
+        Some("/home/user/models/Qwen3-4B-Instruct-2507-Q4_K_M.gguf".into()),
         Some("/mnt/ollama/qwen4exp/Qwen3.8-Flash-Next-UD-IQ2_XS-00001-of-00003.gguf".into()),
     ];
     // SAFETY: the GPU lock serializes every test that loads a model, the only readers of this variable.

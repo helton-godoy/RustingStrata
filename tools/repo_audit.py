@@ -52,12 +52,6 @@ SECRET_PATTERNS = [
 ]
 
 HOST_PATH_RE = re.compile(r"(?<![A-Za-z0-9_.])/(home|media|Users)/([A-Za-z0-9_.-]+)")
-UPSTREAM_VASYLT_PREFIXES = (
-    "tools/glm_ref/",
-    "tools/deepseek_ref/",
-    "src/gemma4/",
-    "tests/",
-)
 SAFE_DOC_USERS = {"user", "runner", "ubuntu", "ci", "dev", "me", "example", "alice", "bob"}
 
 
@@ -143,9 +137,7 @@ def audit_repo(verbose: bool = False) -> list[str]:
             for m in HOST_PATH_RE.finditer(line):
                 user = m.group(2)
                 ul = user.lower()
-                if ul == "vasylt" and rel.startswith(UPSTREAM_VASYLT_PREFIXES):
-                    continue
-                elif len(ul) <= 2 or ul in SAFE_DOC_USERS:
+                if len(ul) <= 2 or ul in SAFE_DOC_USERS:
                     continue
                 else:
                     errors.append(f"{rel}:{lineno}: unsanitized host path /{m.group(1)}/{user}")

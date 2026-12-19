@@ -625,8 +625,8 @@ mod tests {
     /// 26B with experts; a model that is not on this machine is skipped).
     #[test]
     fn chunked_prefill_matches_token_by_token() {
-        for path in ["/home/vasylt/models/gemma4-uv-0.8b/gemma-4-unified-0.8B-tiny.Q2_K.gguf", "/home/vasylt/models/gemma4-26b/gemma-4-26B-A4B-it-UD-Q4_K_XL.gguf",
-            "/home/vasylt/models/gemma4-e2b/gemma-4-E2B-it-Q4_0.gguf"] {
+        for path in ["/home/user/models/gemma4-uv-0.8b/gemma-4-unified-0.8B-tiny.Q2_K.gguf", "/home/user/models/gemma4-26b/gemma-4-26B-A4B-it-UD-Q4_K_XL.gguf",
+            "/home/user/models/gemma4-e2b/gemma-4-E2B-it-Q4_0.gguf"] {
             let Ok(g) = Gguf::open(std::path::Path::new(path)) else { continue };
             let toks: Vec<u32> = (0..12).map(|i| 2 + i * 977).collect();
             let (mut a, mut b) = (Gemma4Model::new(&g).unwrap(), Gemma4Model::new(&g).unwrap());

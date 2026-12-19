@@ -9,9 +9,9 @@ use rusting_strata::vision::{PreprocessedImage, VisionProjector, expand_images};
 use std::path::{Path, PathBuf};
 
 const MMPROJ: &str = "/mnt/ollama/models/.studio_links/9a9ae26c56/qwen3.5-2b-mmproj.gguf";
-const GEMMA4_MMPROJ: &str = "/home/vasylt/models/gemma4-26b/mmproj-F16.gguf";
-const GEMMA4UV_MMPROJ: &str = "/home/vasylt/models/gemma4-uv-0.8b/gemma-4-unified-0.8B-tiny.mmproj-f16.gguf";
-const GEMMA4UV_MODEL: &str = "/home/vasylt/models/gemma4-uv-0.8b/gemma-4-unified-0.8B-tiny.Q2_K.gguf";
+const GEMMA4_MMPROJ: &str = "/home/user/models/gemma4-26b/mmproj-F16.gguf";
+const GEMMA4UV_MMPROJ: &str = "/home/user/models/gemma4-uv-0.8b/gemma-4-unified-0.8B-tiny.mmproj-f16.gguf";
+const GEMMA4UV_MODEL: &str = "/home/user/models/gemma4-uv-0.8b/gemma-4-unified-0.8B-tiny.Q2_K.gguf";
 const TEXT_MODEL: &str = "/mnt/ollama/models/.studio_links/9a9ae26c56/qwen3.5-2b.gguf";
 
 fn text_model() -> Option<PathBuf> {

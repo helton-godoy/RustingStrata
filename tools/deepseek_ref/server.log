@@ -1,7 +1,7 @@
 0.00.205.185 I srv  llama_server: initializing ...
 0.00.205.194 I cmn  common_param: common_params_print_info: verbosity = 3 (adjust with the `-lv N` CLI arg)
 0.00.205.445 W srv  server_setup: security: no API key is set and CORS allows all origins (see https://github.com/ggml-org/llama.cpp/pull/25655)
-0.00.207.047 I srv    load_model: loading model '/home/vasylt/models/deepseek-v4.1/DeepSeek-V4.1-Flash-1017-GSQ-RCO-IQ2_XXS-00001-of-00006.gguf'
+0.00.207.047 I srv    load_model: loading model '/home/user/models/deepseek-v4.1/DeepSeek-V4.1-Flash-1017-GSQ-RCO-IQ2_XXS-00001-of-00006.gguf'
 0.00.574.501 W llama_model_loader: tensor overrides to CPU are used with mmap enabled - consider using --load-mode none for better performance
 1.25.105.699 I cmn          init: llama threadpool init, n_threads = 6
 1.32.115.924 I srv    load_model: initializing, n_slots = 4, n_ctx_slot = 4096, kv_unified = 'true'

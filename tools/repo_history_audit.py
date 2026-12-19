@@ -37,7 +37,8 @@ def audit_revision(revision: str) -> list[str]:
                 continue
             content = data.decode("utf-8", errors="replace")
             labels = [label for label, pattern in SECRET_PATTERNS if pattern.search(content)]
-            if any(match.group(2).lower() not in SAFE_DOC_USERS for match in HOST_PATH_RE.finditer(content)):
+            if any(len(match.group(2)) > 2 and match.group(2).lower() not in SAFE_DOC_USERS
+                   for match in HOST_PATH_RE.finditer(content)):
                 labels.append("personal host path")
             for label in labels:
                 findings.append(f"{object_id.decode()}: {label}")
