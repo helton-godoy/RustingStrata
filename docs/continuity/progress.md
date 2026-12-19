@@ -74,11 +74,10 @@ revisou na rodada 15 e concluiu na 17. Os dois testes externos passaram.
 A renovação automática diante de falhas e a segunda compactação ainda não
 foram observadas nesse piloto.
 
-A execução persistente foi testada sem uma conexão de navegador, e a
-recuperação usou uma fila persistida com estado de interrupção. Ainda faltam
-um ensaio de queda do processo completo com GPU, o cenário prolongado do
-Turbo Racer atravessando duas compactações com Qwen4 real e um benchmark
-de decode por carga. A configuração vencedora permanece a referência.
+A [qualificação real do Turbo Racer](turbo-live-qualification.md) confirmou a
+retomada após queda do servidor com GPU ativa e seis compactações na mesma
+tarefa, com revisão e dez verificações externas aprovadas. A configuração
+vencedora permanece a referência.
 
 Faça backup de `agent-jobs/`, dos registros de projetos e do estado XDG do
 agente antes de alternar versões. Pare a fila antes de reverter o código.
