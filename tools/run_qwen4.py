@@ -24,6 +24,7 @@ def main():
             env.setdefault(key, value)
     elif 'STRATA_PREFERENCES' in env:
         raise FileNotFoundError(f'Explicit preferences file missing: {config}')
+    env['STRATA_PREFERENCES_LOADED'] = '1'
     launcher = root / 'bench/gtx1650/scripts/run-qwen4-optimized.sh'
     os.execvpe('bash', ['bash', str(launcher), *sys.argv[1:]], env)
 

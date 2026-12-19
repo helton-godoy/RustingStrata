@@ -94,3 +94,14 @@ MODEL="$MODELO_GGUF" bench/gtx1650/scripts/run-qwen4-optimized.sh serve --agent-
 ```
 
 O [benchmark local do Swift](../../docs/swift-qwen4-iq4-xs.md) mede desempenho com prompts de até 2048 tokens e [`docs/LOCAL_AGENT.md`](../../docs/LOCAL_AGENT.md) documenta a análise de janela de contexto e o sweep em `tools/agent-context-sweep.sh`. Para decidir qual checkpoint usar como padrão, compare os dois com as mesmas tarefas em PT-BR, ferramentas e orçamento de contexto. Registre acerto do patch, verificações executadas, chamadas válidas e tempo total por tarefa.
+
+## Preferências persistentes no launcher
+
+O comando `MODEL="$MODELO_GGUF" bench/gtx1650/scripts/run-qwen4-optimized.sh serve --agent-serve`
+carrega automaticamente as preferências locais antes dos padrões validados.
+O mesmo ocorre em `bench/gtx1650/scripts/run-qwen4-optimized.sh agent`.
+O OpenCode recebe esses ajustes pelo servidor RustingStrata ao qual se conecta.
+Reinicie o servidor para aplicar mudanças. Não é necessário alterar o comando
+de carregamento existente. O ambiente explícito, incluindo `MODEL`, prevalece
+sobre o arquivo persistente. Consulte o
+[procedimento de persistência e atualização](../../docs/gtx1650/update-continuity.md).

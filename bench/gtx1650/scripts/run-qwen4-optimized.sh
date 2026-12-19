@@ -55,6 +55,12 @@ if [[ -z "${ROOT:-}" ]]; then
   fi
 fi
 
+# Load persistent preferences before detecting explicit overrides or applying defaults.
+if [[ "${STRATA_PREFERENCES_LOADED:-}" != "1" ]]; then
+  exec python3 "$SCRIPT_DIR/../../../tools/run_qwen4.py" "$@"
+fi
+unset STRATA_PREFERENCES_LOADED
+
 # Registra variáveis definidas pelo usuário no ambiente antes dos defaults,
 # garantindo aplicação de perfis independente da ordem na CLI.
 ENV_KV_SET=0;          [[ "${KV+set}" == "set" && -n "${KV:-}" ]] && ENV_KV_SET=1
