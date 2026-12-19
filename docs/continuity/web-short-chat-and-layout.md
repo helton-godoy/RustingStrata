@@ -59,3 +59,54 @@ checksums dos arquivos do projeto, do cadastro e da conversa original
 permaneceram iguais. O HTML do jogo na cópia também ficou intacto. O perfil
 vencedor, o launcher e as preferências de inferência mantiveram os valores
 anteriores.
+
+## Piloto autônomo com o projeto recriado pela Web
+
+O servidor usou o Swift Qwen4 35B A3B IQ4_XS na GTX 1650, com a janela de
+16.384 tokens. Para testar as correções de interface enquanto o binário
+local era recompilado, a interface atual foi servida por um proxy local
+para o servidor de inferência. Nenhuma requisição do teste saiu do
+computador. O fluxo selecionou um diretório temporário, criou Turbo Racer
+com o botão de novo projeto e enviou uma cópia de `Turbo_Racer-v1.html`
+e o teste de foco pelo painel de arquivos. Uma mensagem comum iniciada
+por “Melhore” entrou na fila com comandos isolados explicitamente
+habilitados e sem operações de escrita Git.
+
+A aba foi fechada com a tarefa em execução. O agente avançou até a rodada
+7 e compactou de 14.562 para 7.220 tokens antes de gravar o checkpoint.
+O processo de teste foi então encerrado com a GPU ativa e reiniciado
+com o mesmo diretório de estado. A fila preservou o identificador,
+mudou da geração 1 para a 2 e avançou na rodada 8, sem outro envio.
+Houve seis compactações adicionais nas rodadas 9, 11, 13, 15, 19 e 20,
+e a tarefa concluiu na rodada 22. Ao reabrir a página, o projeto mostrou
+esta mesma tarefa como concluída.
+
+O agente adicionou `tabindex="0"` ao canvas e uma regra de foco visível.
+A comparação confirmou que somente o HTML da cópia mudou, com o
+JavaScript idêntico. O teste de foco falhou na cópia de referência e
+passou na edição, com códigos de saída conferidos separadamente.
+No Chromium, Tab colocou o foco em `gameCanvas` e o estilo calculado
+mostrou contorno sólido de 3 px. Os checksums do cadastro, da conversa
+e dos arquivos originais permaneceram iguais.
+
+| Componente | Evidência desta validação |
+| --- | --- |
+| Memória | Consulta e gravação foram chamadas. A regra de preservar o original persistiu. Testes unitários cobriram recuperação BM25 e detecção de arquivos alterados. |
+| Compactação | O Qwen4 comprimiu o contexto e retomou ferramentas na mesma tarefa. O fallback e a renovação de contexto também passaram em testes automatizados isolados. |
+| Planejamento | O agente atualizou etapas e registrou evidências de edição, teste e revisão. O checkpoint final guardou só a etapa de revisão no plano ativo. A trilha de ações continuou disponível, mas a substituição do plano pode apagar etapas da visualização corrente. |
+| Ferramentas | Leitura, edição, comando Bubblewrap, inspeção Git e revisão foram executados. Worktree, checkpoints e reversão passaram em testes nativos isolados, fora da tarefa web. |
+| Mapa do repositório | `repo_map` foi chamado no Turbo Racer. O teste unitário de classificação e referências cruzadas passou. |
+| Sandbox | O painel fez upload para a cópia e os comandos rodaram com Bubblewrap. As validações de pasta, caminhos e links passaram em testes automatizados. Docker não estava instalado. |
+| Servidor e interface | Criação, fila, avanço sem navegador, recuperação após reinicialização e visualização do estado final passaram. |
+
+O perfil de tarefas web não expôs pesquisa na internet, gravações Git,
+reversão ou mudança de worktree. Não havia servidor MCP configurado.
+Esses itens ficaram fora da validação ponta a ponta pela Web.
+
+Para desbloquear o piloto, duas correções locais foram registradas.
+`deefec50` separa a função que monta o prompt da caixa de diálogo do
+navegador. `4e8ab491` exibe o controle de ferramentas do projeto mesmo
+sem Docker ou MCP, pois a fila usa um executor diferente. Os dez testes
+Node passaram, incluindo regressões para essas duas falhas. Também
+passaram os testes selecionados do agente, da integração nativa, do
+sandbox e do armazenamento de chats e projetos.
