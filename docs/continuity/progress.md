@@ -56,6 +56,10 @@ interna continua ativa e a validação por comando pode ser feita externamente.
 
 ## Evidências e limites da validação
 
+Com o Qwen4 ativo no servidor local, execute
+`bash tools/test_agent_queue_live.sh` para reproduzir a retomada da fila.
+O teste usa uma pasta temporária e registra o caminho dos artefatos.
+
 O piloto da CLI foi interrompido após uma rodada e retomado com `--resume`.
 No piloto da fila, um novo controlador leu um registro persistido em execução
 e carregou o checkpoint existente na geração seguinte. O Qwen4 corrigiu
