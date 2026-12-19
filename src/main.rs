@@ -2463,6 +2463,8 @@ enum Cmd {
     },
     /// Run a resumable local coding agent session against a RustingStrata server.
     Agent(agent::Args),
+    /// Control persistent development tasks owned by a RustingStrata server.
+    AgentJobs(agent_jobs::ClientArgs),
 }
 
 /// `rustingstrata calibrate spec …`: sweep speculative-decoding settings per task.
@@ -2868,6 +2870,7 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
     }
     match cmd {
         Cmd::Agent(args) => agent::run(args)?,
+        Cmd::AgentJobs(args) => agent_jobs::client(args)?,
         Cmd::Stats => {
             let f = usage_file();
             let u = serve::Usage::load(&f)?;

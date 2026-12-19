@@ -169,6 +169,8 @@ struct SessionState {
     decisions: u64,
     next_tool_id: u64,
     handoffs: usize,
+    #[serde(default)]
+    stagnation_handoff: bool,
     last_write_id: Option<u64>,
     last_verify_pass_id: Option<u64>,
     last_verify_attempt_id: Option<u64>,
@@ -199,6 +201,7 @@ impl SessionState {
             decisions: 0,
             next_tool_id: 1,
             handoffs: 0,
+            stagnation_handoff: false,
             last_write_id: None,
             last_verify_pass_id: None,
             last_verify_attempt_id: None,
@@ -931,10 +934,10 @@ fn handle_internal_tool(
 }
 
 pub(super) fn run(args: Args) -> Result<()> {
-    run_controlled(args, None, &|| true).map(|_| ())
+    run_controlled(args, None, false, &|| true, &|_, _| {}).map(|_| ())
 }
 
-pub(super) fn run_controlled(args: Args, key: Option<String>, running: &dyn Fn() -> bool) -> Result<String> {
+pub(super) fn run_controlled(args: Args, key: Option<String>, confined: bool, running: &dyn Fn() -> bool, progress: &dyn Fn(u64, &str)) -> Result<String> {
     ensure!(valid_name(&args.session), "invalid --session name {:?}", args.session);
     ensure!(args.ctx >= 1024, "--ctx must be >= 1024");
     ensure!(args.max_tokens >= 128 && args.max_tokens < args.ctx, "invalid --max-tokens budget");
@@ -985,9 +988,7 @@ pub(super) fn run_controlled(args: Args, key: Option<String>, running: &dyn Fn()
     let active_lock = Some(if git_dir.is_dir() {
         open_lock(&git_dir.join("strata-agent.lock"))?
     } else {
-        let file = File::open(&state.active_root).context("cannot open workspace for locking")?;
-        file.try_lock().context("workspace is already in use by another agent")?;
-        file
+        open_lock(&state_dir(&state.active_root)?.join("workspace.lock"))?
     });
     let mut ctx = ToolContext::new(
         state.primary_root.clone(),
@@ -1038,11 +1039,14 @@ pub(super) fn run_controlled(args: Args, key: Option<String>, running: &dyn Fn()
     }
     save_session(&checkpoint_path, &proj_mem_path, &state)?;
 
-    let client = LlmClient::new(&args, ctx.tool_schemas(), key)?;
+    let tools = ctx.tool_schemas().into_iter().filter(|schema| {
+        !confined || schema["function"]["name"] != "worktree_manage"
+    }).collect();
+    let client = LlmClient::new(&args, tools, key)?;
     let sys_prompt = system_prompt(args.lang, args.protocol, &ctx);
 
     loop {
-        match run_task_loop(&args, &client, &sys_prompt, &mut state, &mut ctx, &checkpoint_path, &proj_mem_path, running) {
+        match run_task_loop(&args, &client, &sys_prompt, &mut state, &mut ctx, &checkpoint_path, &proj_mem_path, confined, running, progress) {
             Ok(summary) => {
                 println!("{summary}");
                 if let Some(change) = state.last_write_id
@@ -1091,7 +1095,9 @@ fn run_task_loop(
     ctx: &mut ToolContext,
     checkpoint_path: &Path,
     proj_mem_path: &Path,
+    confined: bool,
     running: &dyn Fn() -> bool,
+    progress: &dyn Fn(u64, &str),
 ) -> Result<String> {
     let mut recent_sigs: Vec<String> = Vec::new();
     let mut invalid_streak = 0usize;
@@ -1305,7 +1311,13 @@ fn run_task_loop(
         let identical_streak = recent_sigs.iter().rev().take_while(|s| *s == &sig).count() + 1;
         recent_sigs.push(sig);
         if identical_streak >= 4 {
-            bail!("agent repeated the exact same tool action 4 times; checkpoint saved for --resume");
+            ensure!(!state.stagnation_handoff, "agent repeated an action without progress after session renewal");
+            state.stagnation_handoff = true;
+            state.memory.working.last_error = Some("Repeated action without progress. Inspect the latest evidence and choose an independent ready step if blocked.".into());
+            perform_handoff(args, state, ctx, checkpoint_path, proj_mem_path)?;
+            recent_sigs.clear();
+            recovering = true;
+            continue;
         }
         if identical_streak == 3 {
             let turn_id = state.decisions;
@@ -1374,6 +1386,15 @@ fn run_task_loop(
                 continue;
             }
 
+            if confined && call.name == "worktree_manage" {
+                let msg = "Persistent server jobs cannot switch project roots.";
+                results.push(ToolResultRecord {
+                    id: tid, tool: call.name.clone(), target: "project root".into(),
+                    raw_len: msg.len(), content: msg.into(), pruned: false,
+                });
+                continue;
+            }
+
             if state.uncertain_ops.iter().any(|u| u.tool == call.name && u.args == call.args) {
                 let msg = "Blocked: identical external operation was interrupted earlier. Inspect status/files before continuing.";
                 results.push(ToolResultRecord {
@@ -1415,6 +1436,7 @@ fn run_task_loop(
             };
 
             if matches!(call.name.as_str(), "edit_file" | "write_file" | "delete_or_move") && ok {
+                state.stagnation_handoff = false;
                 state.last_write_id = Some(tid);
                 state.memory.working.note_modified(&target);
                 if call.name != "delete_or_move"
@@ -1529,6 +1551,8 @@ fn run_task_loop(
             state_footer,
         });
         save_session(checkpoint_path, proj_mem_path, state)?;
+        let next = state.plan.ready_steps().first().map_or("", |step| step.id.as_str());
+        progress(state.decisions, next);
     }
 }
 
@@ -1578,11 +1602,20 @@ fn perform_handoff(
         .map(|(_, s)| shorten(&s, 500))
         .unwrap_or_default();
 
+    let recovery_query = state.memory.working.last_error.as_deref()
+        .unwrap_or(&state.conv.task);
+    let evidence = state.memory.search(&ctx.active_root, recovery_query, 4)
+        .into_iter()
+        .filter(|hit| !hit.stale)
+        .map(|hit| format!("- {}: {}", hit.title, shorten(&hit.text, 180)))
+        .collect::<Vec<_>>()
+        .join("\n");
     state.conv.compacted_summary = format!(
-        "=== AUTO-HANDOFF #{} ===\n{}\n\nGit snapshot:\n{}",
+        "=== AUTO-HANDOFF #{} ===\n{}\n\nGit snapshot:\n{}\n\nRelevant project evidence:\n{}",
         state.handoffs,
         shorten(&summary, 2200),
-        git_st
+        git_st,
+        shorten(&evidence, 850)
     );
     state.conv.omitted_turns += n_dropped as u64;
     state.memory.push_episodic(

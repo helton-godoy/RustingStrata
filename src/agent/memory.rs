@@ -670,6 +670,8 @@ pub fn write_atomic_private(path: &Path, bytes: &[u8]) -> Result<()> {
     fs::rename(&tmp, path).inspect_err(|_| {
         let _ = fs::remove_file(&tmp);
     })?;
+    #[cfg(unix)]
+    fs::File::open(parent)?.sync_all()?;
     Ok(())
 }
 
