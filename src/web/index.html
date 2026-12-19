@@ -610,7 +610,8 @@ progress { width: 100%; height: 6px; accent-color: var(--accent); margin-top: 10
       <div><label for="topk">top_k <output id="topk-o"></output></label><input id="topk" type="range" min="0" max="200" step="1" value="0"></div>
     </div>
     <div class="row">
-      <div><label for="maxtok">max tokens</label><input id="maxtok" type="number" min="1" step="1" value="4096"></div>
+      <div><label for="maxtok">max tokens</label><input id="maxtok" type="number" min="1" step="1" value="8192"></div>
+      <div><label for="thinkbudget">thinking budget (0 = unlimited)</label><input id="thinkbudget" type="number" min="0" step="128" placeholder="server (2048)"></div>
       <div><label for="seed">seed</label><input id="seed" type="number" min="0" step="1" placeholder="random"></div>
     </div>
     <div class="row">
@@ -648,7 +649,7 @@ progress { width: 100%; height: 6px; accent-color: var(--accent); margin-top: 10
       <p class="note">Off: every call waits for your answer. A tool can read and change things outside this page.</p>
     </div>
     <div class="row" style="gap:12px">
-      <div><label for="mcprounds">tool rounds per reply</label><input id="mcprounds" type="number" min="1" max="50" step="1" value="8"></div>
+      <div><label for="mcprounds">tool rounds per reply</label><input id="mcprounds" type="number" min="1" max="100" step="1" value="30"></div>
       <div><label for="mcpmax">longest tool result, characters</label><input id="mcpmax" type="number" min="1000" step="1000" value="16000"></div>
     </div>
   </div>
@@ -745,7 +746,7 @@ progress { width: 100%; height: 6px; accent-color: var(--accent); margin-top: 10
   </div>
   <div class="tab" id="tab-chatset" hidden>
     <div class="srv">
-      <header><label><input id="acon" type="checkbox"><span>compact by itself</span></label><span class="tags"><i>/compact</i><i>/autocompact</i></span></header>
+      <header><label><input id="acon" type="checkbox" checked><span>compact by itself</span></label><span class="tags"><i>/compact</i><i>/autocompact</i></span></header>
       <p class="note">When a chat fills the context window up to the mark, the model first sums up the older messages, then your message goes. The old messages stay on screen.</p>
       <div class="f">
         <div class="row">
@@ -754,6 +755,16 @@ progress { width: 100%; height: 6px; accent-color: var(--accent); margin-top: 10
         </div>
         <label for="acextra">extra instructions for the summary (also for /compact)</label>
         <textarea id="acextra" rows="2" placeholder="Keep every file name and command."></textarea>
+      </div>
+    </div>
+    <div class="srv">
+      <header><label><input id="acont" type="checkbox" checked><span>auto-continue truncated replies</span></label><span class="tags"><i>/continue</i></span></header>
+      <p class="note">When a reply stops at the max tokens limit before finishing, the page continues it seamlessly using the cached prefix instead of waiting for you to click continue.</p>
+      <div class="f">
+        <div class="row">
+          <div><label for="acontmax">most automatic continuations per reply</label><input id="acontmax" type="number" min="0" max="16" step="1" value="8"></div>
+        </div>
+        <label style="display:flex;align-items:center;gap:6px;margin-top:8px"><input id="aauto" type="checkbox" checked><span>instruct model to finish tasks completely without pausing</span></label>
       </div>
     </div>
     <div class="srv">
@@ -863,7 +874,7 @@ document.addEventListener('click', e => { for (const l of document.querySelector
 // Sliders show their value next to the label; top_p and top_k at 0 mean "not sent".
 const SHOW = { ectx: v => v + ' tokens', emtp: v => v || 'off', temp: v => v ? v.toFixed(2) : '0 (greedy)', topp: v => v ? v.toFixed(2) : 'server', topk: v => v || 'server' };
 const setv = (id, v) => { $(id).value = $(id).type === 'range' && v === '' ? 0 : v; if (SHOW[id]) $(id + '-o').textContent = SHOW[id](Number($(id).value)); };
-for (const id of ['system', 'temp', 'maxtok', 'topp', 'topk', 'seed', 'minp', 'pres', 'rep', 'stop', 'key']) { setv(id, store.get(id, $(id).value)); $(id).addEventListener('input', () => { store.set(id, $(id).value); setv(id, $(id).value); }); }
+for (const id of ['system', 'temp', 'maxtok', 'thinkbudget', 'topp', 'topk', 'seed', 'minp', 'pres', 'rep', 'stop', 'key']) { setv(id, store.get(id, $(id).value)); $(id).addEventListener('input', () => { store.set(id, $(id).value); setv(id, $(id).value); }); }
 if (['0', '1'].includes(store.get('think', 'off'))) store.set('think', store.get('think', 'off') === '1' ? 'high' : 'off');   // the old checkbox
 $('think').value = store.get('think', 'off');
 if (!$('think').value) $('think').value = 'off';   // a level of another model: `thinkOpts` takes it from the store
@@ -1295,7 +1306,8 @@ function projView(p) {
 
 // Request fields from the settings (or from `get`, such as a preset's values); empty ones are left to the server's flags.
 function sampler(get = id => $(id).value) {
-  const v = id => String(get(id) ?? '').trim(), o = { temperature: Number(v('temp')) || 0, max_tokens: Number(v('maxtok')) || 4096 };
+  const v = id => String(get(id) ?? '').trim(), o = { temperature: Number(v('temp')) || 0, max_tokens: Number(v('maxtok')) || 8192 };
+  if (v('thinkbudget') !== '') o.thinking_budget = Number(v('thinkbudget'));
   if (+v('topp')) o.top_p = Number(v('topp'));
   if (+v('topk')) o.top_k = Number(v('topk'));
   if (v('seed')) o.seed = Number(v('seed'));
@@ -1315,7 +1327,7 @@ function fields({ think, system, ...o }) {
   return { ...o, reasoning_effort: think, chat_template_kwargs: { enable_thinking: !['off', 'none'].includes(think) } };
 }
 // Presets: named sets of the system prompt and sampler values.
-const PF = ['system', 'temp', 'maxtok', 'topp', 'topk', 'seed', 'minp', 'pres', 'rep', 'stop'];
+const PF = ['system', 'temp', 'maxtok', 'thinkbudget', 'topp', 'topk', 'seed', 'minp', 'pres', 'rep', 'stop'];
 let presets = [];
 try { presets = JSON.parse(store.get('presets', '[]')); } catch {}
 function presetList() { $('preset').replaceChildren(opt('', presets.length ? 'choose a preset' : 'no presets yet'), ...presets.map((p, i) => opt(i, p.name))); }
@@ -1955,15 +1967,32 @@ function wire(msgs, open) {
     return x === open && x.think ? { role: x.role, content: x.content, reasoning_content: x.think } : { role: x.role, content: x.content };
   });
 }
+const AUTO_SYS = 'Complete every request in full without stopping midway or asking the user to confirm continuation. Deliver complete, working code rather than partial stubs or placeholders.';
+function continueMaxTokens(want, used, ctxLim) {
+  if (!ctxLim || !used) return want;
+  const room = ctxLim - used - 32;
+  return room > 0 ? Math.min(want, room) : want;
+}
+function shouldAutoContinue(m, o) {
+  if (!o || o.again || o.sum || o.err || !o.sameChat || o.finish !== 'length') return false;
+  if (m?.calls?.length || !m?.content) return false;
+  if (o.cont && m.content.length <= o.prevLen) return false;
+  if ((o.contRound || 0) >= (o.maxCont || 0)) return false;
+  return !o.ctxLim || !o.used || o.used + 128 < o.ctxLim;
+}
 // `round` counts the tool rounds of this reply: after the model's tool calls ran, `reply` asks again with the results.
 // `set` (from `runSet`) gives the settings of this reply only; by default the current ones. With `sum` {extra, keep,
 // before} the reply is a summary of the chat instead (`compact`): a node {compact, keep, n} that later requests start from.
-async function reply(cont, round = 0, set = runSet(), sum) {
-  const chat = cur, base = sysJoin(projOf(chat)?.system, chat.system?.trim() || (set.system ?? $('system').value));
+async function reply(cont, round = 0, set = runSet(), sum, contRound = 0) {
+  const chat = cur;
+  const rawBase = sysJoin(projOf(chat)?.system, chat.system?.trim() || (set.system ?? $('system').value));
+  const base = !sum && $('aauto').checked ? sysJoin(rawBase, AUTO_SYS) : rawBase;
   delete path(chat).findLast(n => n.role === 'user')?.cmp;   // the reply streams into the plain view of its turn
   const { sys, msgs } = prompt(chat, base), pick0 = node(chat, chat.leaf)?.pick;
   const m = cont ? path(chat).at(-1) : { role: 'assistant', content: '', think: '', model: $('model').value, set, ...(sum ? { compact: true, keep: sum.keep, n: msgs.length } : {}) };
   if (cont) m.content = m.content.trimEnd();
+  const prevLen = m.content.length;
+  const reqSet = cont ? { ...set, max_tokens: continueMaxTokens(set.max_tokens, m.used, lastStats?.ctx || 0) } : set;
   const history = wire(msgs, m).concat(sum ? [{ role: 'user', content: SUMQ + (sum.extra ? '\n\n' + sum.extra : '') }] : []);
   const ts = !cont && !sum && $('tools').checked ? toolset() : { defs: [], by: {} };
   if (!cont) add(chat, m);
@@ -1978,7 +2007,7 @@ async function reply(cont, round = 0, set = runSet(), sum) {
   try {
     const r = await fetch('/v1/chat/completions', { method: 'POST', headers: headers(), signal: busy.signal, body: JSON.stringify({
       messages: sys ? [{ role: 'system', content: sys }, ...history] : history,
-      stream: true, stream_options: { include_usage: true }, ...fields(set), ...(ts.defs.length ? { tools: ts.defs } : {}),
+      stream: true, stream_options: { include_usage: true }, ...fields(reqSet), ...(ts.defs.length ? { tools: ts.defs } : {}),
     }) });
     if (!r.ok) { const j = await r.json().catch(() => ({})); throw new Error(j.error?.message || r.statusText); }
     const rd = r.body.getReader(), dec = new TextDecoder();
@@ -2022,7 +2051,7 @@ async function reply(cont, round = 0, set = runSet(), sum) {
   if (err && !m.content && !m.think) { m.error = true; m.content = why; }
   else {
     m.finish = finish;
-    if (finish === 'length' && set?.max_tokens) m.limit = set.max_tokens; else delete m.limit;
+    if (finish === 'length' && reqSet?.max_tokens) m.limit = reqSet.max_tokens; else delete m.limit;
     if (tr && !t1) m.thinkS = (performance.now() - tr) / 1000;
     const first = tr || t1;   // first token of any kind: usage counts thinking tokens too
     if (usage && first) {
@@ -2042,7 +2071,7 @@ async function reply(cont, round = 0, set = runSet(), sum) {
   // the calls are dropped then.
   let again = false;
   if (m.calls?.length) {
-    const max = +$('mcprounds').value || 8, cap = +$('mcpmax').value, results = [];
+    const max = +$('mcprounds').value || 30, cap = +$('mcpmax').value, results = [];
     if (err || finish !== 'tool_calls') {}
     else if (round >= max) status(`Stopped after ${max} tool rounds. Raise the limit in run, tools.`, true);
     else {
@@ -2068,6 +2097,11 @@ async function reply(cont, round = 0, set = runSet(), sum) {
   if (chat === cur) show(); else list();
   stats();
   if (again) return reply(false, round + 1, set);
+  const maxCont = $('acont').checked ? Math.max(0, +$('acontmax').value || 0) : 0;
+  if (shouldAutoContinue(m, { again, sum, err, finish, cont, prevLen, contRound, maxCont, used: m.used, ctxLim: lastStats?.ctx || 0, sameChat: chat === cur })) {
+    status(`continuing automatically (${contRound + 1}/${maxCont})…`);
+    return reply(true, round, set, undefined, contRound + 1);
+  }
 }
 // Runs one tool call `c` {id, name, args} of a reply in `chat`: the tool message for it {role, id, name, content, error},
 // with `files` (paths) when the sandbox made or changed files. `ts` is the `toolset` of the reply; `signal` stops the
@@ -2453,8 +2487,10 @@ function cmdShow() {
 }
 const cmdPick = c => { $('input').value = '/' + c.name + (c.args ? ' ' : ''); $('input').focus(); cmdSel = 0; cmdShow(); };
 // Settings, chat tab.
-for (const id of ['acpct', 'ackeep', 'acextra', 'goalmax', 'loopmax']) { $(id).value = store.get(id, $(id).value); $(id).oninput = () => { store.set(id, $(id).value); ctxShow(); }; }
-$('acon').checked = store.get('acon', '') === '1'; $('acon').onchange = () => store.set('acon', $('acon').checked ? '1' : '');
+for (const id of ['acpct', 'ackeep', 'acextra', 'acontmax', 'goalmax', 'loopmax']) { $(id).value = store.get(id, $(id).value); $(id).oninput = () => { store.set(id, $(id).value); ctxShow(); }; }
+$('acon').checked = store.get('acon', '1') === '1'; $('acon').onchange = () => store.set('acon', $('acon').checked ? '1' : '0');
+$('acont').checked = store.get('acont', '1') === '1'; $('acont').onchange = () => store.set('acont', $('acont').checked ? '1' : '0');
+$('aauto').checked = store.get('aauto', '1') === '1'; $('aauto').onchange = () => store.set('aauto', $('aauto').checked ? '1' : '0');
 function cmdRows() {
   $('cmdrows').replaceChildren(...mine.map(c => {
     const r = el('div', 't cmd'), t = el('small'), ed = act('edit', '', 'Edit /' + c.name), del = act('trash', '', 'Delete /' + c.name);
@@ -3003,6 +3039,20 @@ function selftest() {
         const cleared = !box.querySelector('.cut');
         return ok1 && noneLive && hasDone && openedRun && cleared;
       } finally { document.body.className = was; }
+    }],
+    ['auto continue guard', () => {
+      const m = { role: 'assistant', content: 'abc', finish: 'length' };
+      const base = { again: false, sum: undefined, err: null, finish: 'length', cont: false, prevLen: 0, contRound: 0, maxCont: 4, used: 1000, ctxLim: 16384, sameChat: true };
+      return shouldAutoContinue(m, base)
+        && shouldAutoContinue({ ...m, content: 'abcdef' }, { ...base, cont: true, prevLen: 3, contRound: 1 })
+        && !shouldAutoContinue(m, { ...base, finish: 'stop' })
+        && !shouldAutoContinue(m, { ...base, err: 'boom' })
+        && !shouldAutoContinue(m, { ...base, cont: true, prevLen: 3 })
+        && !shouldAutoContinue(m, { ...base, contRound: 4 })
+        && !shouldAutoContinue(m, { ...base, used: 16300 })
+        && !shouldAutoContinue({ ...m, calls: [{ id: 'c1', name: 'x', args: '{}' }] }, base)
+        && continueMaxTokens(8192, 14000, 16384) === 2352
+        && continueMaxTokens(8192, 2000, 16384) === 8192;
     }],
   ];
   const bad = tests.filter(([, f]) => { try { return !f(); } catch { return true; } }).map(([n]) => 'selftest: FAIL ' + n);

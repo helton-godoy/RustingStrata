@@ -428,11 +428,12 @@ Modos:
 Perfis de trabalho e contexto (combináveis; flags explícitas sempre vencem):
   --coding                Perfil de agente no serve (--agent-serve) ou task=coding no calibrate
   --coding-quality        Equivale ao preset OpenCode GTX 1650 (REQUANT=off, KV=q5,
-  (ou --opencode)         --cache-ram 2048, --max-tokens 3072, --reasoning-effort high,
+  (ou --opencode)         --cache-ram 2048, --max-tokens 12288, --min-output-tokens 3072,
+                          --thinking-budget 2048, --reasoning-effort high,
                           --preserve-thinking=true)
-  --agent-serve           Perfil contínuo no serve (--max-tokens 3072 --min-output-tokens 3072
-                          --parallel 1 --alias qwen4-devops-ptbr --cache-ram 2048
-                          --reasoning-effort high --preserve-thinking=true)
+  --agent-serve           Perfil contínuo no serve (--max-tokens 12288 --min-output-tokens 3072
+                          --thinking-budget 2048 --parallel 1 --alias qwen4-devops-ptbr
+                          --cache-ram 2048 --reasoning-effort high --preserve-thinking=true)
   --long-ctx              KV em RAM (STRATA_KV_HOST=all), --kv f16, --kv-block-cache-mib 64
   --ctx-24k               Define --ctx 24576 + --long-ctx
   --ctx-32k               Define --ctx 32768 + --long-ctx (teto prático em 32 GiB RAM)
@@ -1117,8 +1118,9 @@ if [[ "$PROFILE_LOW_RAM" -eq 1 ]]; then
 fi
 
 if [[ "$AGENT_SERVE" -eq 1 ]]; then
-  MAX_TOKENS="${MAX_TOKENS:-3072}"
+  MAX_TOKENS="${MAX_TOKENS:-12288}"
   MIN_OUTPUT_TOKENS="${MIN_OUTPUT_TOKENS:-3072}"
+  THINKING_BUDGET="${THINKING_BUDGET:-2048}"
   PARALLEL="${PARALLEL:-1}"
   ALIAS="${ALIAS:-qwen4-devops-ptbr}"
   if [[ "$CACHE_RAM_EXPLICIT" -eq 0 ]]; then CACHE_RAM="${CACHE_RAM:-2048}"; fi
@@ -1610,7 +1612,7 @@ case "$MODE" in
       FLAGS+=(--ctx "$CTX")
     fi
     if ! has_arg --max-tokens; then
-      FLAGS+=(--max-tokens "${MAX_TOKENS:-3072}")
+      FLAGS+=(--max-tokens "${MAX_TOKENS:-4608}")
     fi
     if [[ -n "$AGENT_SAMPLING" ]] && ! has_arg --sampling; then
       FLAGS+=(--sampling "$AGENT_SAMPLING")
@@ -1861,7 +1863,7 @@ fi
 case "$MODE" in
   agent)
     say "Servidor: http://$ADDR"
-    say "Agente  : ctx=$CTX max-tokens=${MAX_TOKENS:-3072} effort=${AGENT_EFFORT:-$( [[ "${EFF_SAMPLING:-qwen}" == "control" ]] && echo off || echo high )} sampling=${EFF_SAMPLING:-qwen}"
+    say "Agente  : ctx=$CTX max-tokens=${MAX_TOKENS:-4608} effort=${AGENT_EFFORT:-$( [[ "${EFF_SAMPLING:-qwen}" == "control" ]] && echo off || echo high )} sampling=${EFF_SAMPLING:-qwen}"
     ;;
   probe)
     say "Servidor: http://$ADDR"
@@ -1883,7 +1885,7 @@ case "$MODE" in
       serve)
         say "Endereço: $ADDR"
         if [[ "$AGENT_SERVE" -eq 1 ]]; then
-          say "Agente  : alias=${ALIAS:-qwen4-devops-ptbr} max-tokens=${MAX_TOKENS:-} min-output-tokens=${MIN_OUTPUT_TOKENS:-} parallel=${PARALLEL:-} cache-ram=${CACHE_RAM:-} effort=${REASONING_EFFORT:-} preserve_thinking=${PRESERVE_THINKING:-}"
+          say "Agente  : alias=${ALIAS:-qwen4-devops-ptbr} max-tokens=${MAX_TOKENS:-} min-output-tokens=${MIN_OUTPUT_TOKENS:-} thinking-budget=${THINKING_BUDGET:-} parallel=${PARALLEL:-} cache-ram=${CACHE_RAM:-} effort=${REASONING_EFFORT:-} preserve_thinking=${PRESERVE_THINKING:-}"
         fi
         ;;
       calibrate|calibrate-spec)

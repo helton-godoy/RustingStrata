@@ -16,7 +16,7 @@
           "name": "Qwen4 35B A3B · DevOps PT-BR",
           "limit": {
             "context": 16384,
-            "output": 3072
+            "output": 6144
           },
           "capabilities": {
             "tools": true

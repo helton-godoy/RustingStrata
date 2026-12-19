@@ -279,8 +279,9 @@ struct Engine {
     /// built-in renderer (chat and `serve`).
     #[arg(long)]
     jinja: bool,
-    /// Cap tokens inside `<think>` in `chat` and `serve`, then insert the template’s closing `</think>` tag (0 = unlimited). A request's `thinking_budget` overrides it.
-    #[arg(long, default_value_t = 0)]
+    /// Cap tokens inside `<think>` in `chat`, `generate` and `serve`, then insert the template’s closing `</think>` tag
+    /// (default `2048`, adaptively capped at `n/2` when output budget is smaller; pass `0` for unlimited). A request's `thinking_budget` overrides it.
+    #[arg(long, default_value_t = 2048)]
     thinking_budget: usize,
     /// `serve`: the reasoning effort of a request that names none, as its `reasoning_effort`: none, off, minimal,
     /// low, medium, high, xhigh, max, or a number from 0 to 0.99 (Inkling 2). A request's own value wins.
@@ -2182,7 +2183,7 @@ enum Cmd {
         #[arg(long)]
         system: Option<String>,
         /// Max tokens per reply.
-        #[arg(short, default_value_t = 2048)]
+        #[arg(short, default_value_t = 8192)]
         n: usize,
         /// Image path, data URL or http(s) URL (repeatable), attached to the conversation. Needs --mmproj (or a
         /// sibling mmproj next to the model).
@@ -3064,7 +3065,8 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
             let (cpu0, split0) = (r.cpu_secs(), r.split_secs());
             let cap = room(&engine, n_prompt, n);
             let tpl = Template::detect(g.meta.get("tokenizer.chat_template").and_then(|v| v.as_str()));
-            let think_cap = Some((prompt.trim_end().ends_with("<think>"), engine.thinking_budget, tpl.think_close_newlines()));
+            let think_budget = effective_thinking_budget(None, engine.thinking_budget, cap);
+            let think_cap = Some((prompt.trim_end().ends_with("<think>"), think_budget, tpl.think_close_newlines()));
             let (out, _) = decode(&mut r, &tok, engine.mtp() > 0, &mut engine.sampler(), logits, cap, think_cap, &mut |t| { print!("{t}"); std::io::stdout().flush()?; Ok(false) })?;
             let (pp, tg) = ((t1 - t0).as_secs_f64(), t1.elapsed().as_secs_f64());
             if out.len() == cap && cap < n { eprint!("\n(stopped: the context is full at {} tokens; raise --ctx)", engine.ctx); }
@@ -3556,13 +3558,14 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
                         }
                     },
                 };
-                let think_cap = Some((prompt.trim_end().ends_with("<think>"), engine.thinking_budget, tpl.think_close_newlines()));
+                let cap = room(&engine, ids.len(), n);
+                let think_budget = effective_thinking_budget(None, engine.thinking_budget, cap);
+                let think_cap = Some((prompt.trim_end().ends_with("<think>"), think_budget, tpl.think_close_newlines()));
                 smp.hist.clear();  // the penalties count this reply only, not the earlier turns
                 // The reasoning is dim on a terminal; it starts in the prompt when the template opens the block itself.
                 let dim = term::out();
                 if dim && think_cap.is_some_and(|c| c.0) { print!("\x1b[2m"); }
                 let (h0, t0) = (r.expert_summary(), Instant::now());
-                let cap = room(&engine, ids.len(), n);
                 let (out, _) = decode(&mut r, &tok, engine.mtp() > 0, &mut smp, logits, cap, think_cap, &mut |t| {
                     if dim { print!("{}", t.replace("<think>", "\x1b[2m<think>").replace("</think>", "</think>\x1b[0m")); } else { print!("{t}"); }
                     std::io::stdout().flush()?;
@@ -5291,6 +5294,18 @@ fn reply_keep_len(fed: &[u32], out_len: usize, fed_eos: bool, ends_ws: impl Fn(&
 /// (Qwen4), or `</think>\n\n` / `\n</think>\n\n` for newline-delimited templates (Qwen3.6 / Xml).
 fn think_close_str(close_nl: bool, tail: &str) -> &'static str {
     if !close_nl { "</think>" } else if tail.ends_with('\n') { "</think>\n\n" } else { "\n</think>\n\n" }
+}
+
+/// Resolve the effective `<think>` token budget for a decode capped at `n` output tokens.
+/// An explicit request `thinking_budget` (including `Some(0)`) always wins; when falling back
+/// to the server default (`default_budget > 0`), cap it at half of `n` so reasoning cannot
+/// starve the visible answer on smaller `max_tokens` requests or tight remaining context.
+fn effective_thinking_budget(req_budget: Option<usize>, default_budget: usize, n: usize) -> usize {
+    match req_budget {
+        Some(b) => b,
+        None if default_budget == 0 => 0,
+        None => default_budget.min(n / 2).max(usize::from(n >= 2)),
+    }
 }
 
 /// Decoding of up to `n` tokens after `logits`; `emit` gets each new complete piece of text and returns true to stop.
@@ -7076,7 +7091,8 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, l: Option<&mut Lo
                     }
                 }
                 let mut last_stream_activity = Instant::now();
-                let think_cap = Some((think_open, req.thinking_budget.unwrap_or(e.thinking_budget), tpl.think_close_newlines()));
+                let think_budget = effective_thinking_budget(req.thinking_budget, e.thinking_budget, n);
+                let think_cap = Some((think_open, think_budget, tpl.think_close_newlines()));
                 decode(r, tok, e.mtp() > 0, &mut smp, logits, n, think_cap, &mut |t| {
                     s.stats.lock().unwrap().live_tokens += 1;
                     // A client that left stops the reply (a stream notices on the next write; held text writes nothing).
@@ -9223,7 +9239,7 @@ mod dockerignore_tests {
 
 #[cfg(test)]
 mod reply_cache_tests {
-    use super::{reply_keep_len, think_close_str};
+    use super::{effective_thinking_budget, reply_keep_len, think_close_str};
     use rusting_strata::chat::Template;
 
     #[test]
@@ -9247,5 +9263,16 @@ mod reply_cache_tests {
         assert_eq!(think_close_str(true, "hello\n"), "</think>\n\n");
         assert!(!Template::Qwen4 { effort: None }.think_close_newlines());
         assert!(Template::Xml.think_close_newlines());
+    }
+
+    #[test]
+    fn effective_thinking_budget_preserves_answer_room() {
+        assert_eq!(effective_thinking_budget(Some(0), 2048, 4096), 0);
+        assert_eq!(effective_thinking_budget(Some(4096), 2048, 4096), 4096);
+        assert_eq!(effective_thinking_budget(None, 0, 12288), 0);
+        assert_eq!(effective_thinking_budget(None, 2048, 12288), 2048);
+        assert_eq!(effective_thinking_budget(None, 2048, 3072), 1536);
+        assert_eq!(effective_thinking_budget(None, 2048, 1024), 512);
+        assert_eq!(effective_thinking_budget(None, 2048, 1), 0);
     }
 }
