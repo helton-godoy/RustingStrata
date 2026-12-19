@@ -187,3 +187,19 @@ test('new project button invokes the browser name prompt', async () => {
   await button.onclick();
   assert.deepEqual(names, ['Turbo Racer']);
 });
+
+
+test('project development tools remain available without Docker or MCP', () => {
+  const start = html.indexOf('function syncToolsControl()');
+  const end = html.indexOf('function mcpShow()', start);
+  const indicator = {};
+  const label = {};
+  const context = vm.createContext({
+    cur: null, projNow: () => ({id: 'turboracer'}),
+    $: id => id === 'toolsl' ? indicator : label,
+    toolset: () => ({defs: []}), sbx: {ready: false}, mcp: {servers: []},
+  });
+  vm.runInContext(html.slice(start, end) + '\nsyncToolsControl()', context);
+  assert.equal(indicator.hidden, false);
+  assert.equal(label.textContent, 'development tools');
+});
