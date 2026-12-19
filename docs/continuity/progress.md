@@ -2,28 +2,73 @@
 
 A referência local `safety/autonomous-continuity` aponta para `45d86ae1`.
 O perfil vencedor, o launcher e o carregador de preferências foram comparados
-com essa referência e mantêm os mesmos conteúdos.
+com essa referência. As calibrações permanecem fora da atualização.
 
-| Fase | Resultado registrado |
+| Fase | Implementação e evidência |
 | --- | --- |
-| 1. Diagnóstico | `e561ced4` reproduz a parada em 16.384 tokens com SSE simulado e compara as ferramentas anteriores. Ver [diagnóstico](diagnosis.md). A sessão original do Turbo Racer ainda precisa de validação com o modelo real. |
-| 2. Persistência por projeto | `d15171da` grava metadados em arquivo privado, com sincronização e troca atômica. Faltam configuração inicial de raiz, provisionamento e adoção ou migração assistida de homônimos. |
-| 3. Controlador no servidor | Pendente. O servidor ainda depende da aba para o ciclo web. Faltam a fila persistente, reconexão, pausa e retomada automática após reiniciar o servidor. |
-| 4. Memória e recuperação | `f97afb93` e `fa37405f` usam uma entrada limitada para o resumo quando falta espaço e retomam em nova rodada com as ferramentas habilitadas pelo usuário. Faltam memória adaptativa compartilhada com o servidor e renovação automática de sessão após falha de resumo. |
-| 5. Planejamento e revisão | `df10d03a` registra o resultado de operações persistentes antes de seguir. Etapas independentes continuam elegíveis e etapas bloqueadas impedem declarar sucesso. A retomada da CLI ainda exige `--resume`. |
-| 6. Interfaces | O fluxo web de truncamento foi corrigido. Pendente a adoção do mesmo controlador pela Web, CLI e OpenCode e a identificação automática de tarefas de desenvolvimento. |
-| 7. Qualificação | `dd68bfc1` adiciona as verificações Web e de preferências à CI. Faltam a campanha real de continuidade e as medições de desempenho após integrar o controlador. |
+| 1. Diagnóstico | `e561ced4` reproduz a interrupção em 16.384 tokens com SSE simulado e compara o histórico das ferramentas. [Diagnóstico](diagnosis.md). |
+| 2. Pastas persistentes | `d15171da` e `d888d203` persistem metadados, pedem confirmação antes de gravar a primeira raiz e provisionam uma pasta por projeto. A migração de um workspace interno compara os arquivos copiados antes de publicar o vínculo e mantém o original. Um projeto externo existente pode ser adotado. |
+| 3. Controlador no servidor | `9a1d7f38` adiciona fila persistente, execução única, comandos de controle e recuperação de tarefas que estavam em execução. Nos testes, o controlador retomou um checkpoint contra o Qwen4 real, com uma entrada de fila previamente marcada como interrompida. |
+| 4. Contexto e memória | `f97afb93`, `fa37405f` e `9c5babbb` recuperam respostas truncadas, usam os mecanismos de compactação do agente no servidor e renovam a sessão diante de repetição. A reconstrução usa decisões e evidências relevantes recuperadas por BM25, omitindo resultados reconhecidos como desatualizados. |
+| 5. Revisão e a recuperação de efeitos | `df10d03a` impede concluir com etapas obrigatórias bloqueadas e preserva ações concluídas. `822d5877` confirma uma gravação interrompida quando o conteúdo já coincide com o solicitado. Efeitos que não podem ser confirmados ficam marcados como incertos. |
+| 6. Interfaces | `de8a5079`, `9c5babbb` e `e846fa60` encaminham pedidos de desenvolvimento pelo chat web, adicionam a CLI `agent-jobs` e permitem acompanhar a tarefa pelo supervisor do OpenCode. O OpenCode continua com sua própria integração de inferência e supervisão de sessões. |
+| 7. Validação | Testes de migração, Web, agente e ciclo da fila. Teste HTTP com um servidor separado, sem modelo, para configurar raiz, criar pasta e consultar a fila pela CLI. Teste do OpenCode instalado com provedor simulado. Dois pilotos com Qwen4 real usando o servidor de inferência existente. |
 
-## Verificação local
+## Uso
 
-- Cinco cenários Web com SSE simulado. Incluem resumo bem-sucedido, resumo
-  truncado, continuação por prefixo, ferramentas desligadas e cancelamento.
-- Quatro testes de armazenamento de chats e projetos.
-- 23 testes unitários do agente e nove testes de integração.
-- Teste de preservação das preferências ao trocar de checkout.
-- Auditoria de arquivos e conferência do diff com a referência de segurança.
+Continue iniciando o servidor com o launcher habitual e `serve --agent-serve`.
+A versão nova entra em uso na próxima inicialização. No chat web, selecione o
+projeto, habilite as ferramentas e descreva a alteração. O encaminhamento
+automático cobre pedidos de desenvolvimento reconhecidos pela interface, como
+“Melhore a renderização do jogo”. A página do projeto mostra tarefas e controles.
+Fechar a aba não encerra a fila. Uma pausa ou um cancelamento explícito é
+atendido no próximo limite de execução e não desfaz alterações já aplicadas.
 
-Para desfazer uma entrega, reverta seus commits na ordem inversa de
-dependências. Preserve o armazenamento dos projetos e os checkpoints do
-agente ao alternar versões. Os resultados acima não incluem um benchmark
-com o Qwen4 nem um teste com a aba fechada.
+No primeiro projeto novo, confirme o diretório base ou informe outro caminho.
+Se o nome já existir, a interface permite adotar o projeto encontrado, escolher
+um nome de diretório diferente ou migrar o workspace interno. A migração
+recusa links e arquivos especiais e preserva a origem como backup. Se uma
+cópia foi interrompida antes da publicação do vínculo, examine o destino
+parcial antes de reutilizá-lo. Uma pasta externa vinculada continua disponível
+para adoção e o fluxo de migração implementado cobre workspaces internos.
+
+A CLI usa a mesma fila. Escolha um identificador de 6 a 40 letras minúsculas
+ou dígitos. Para um servidor autenticado, use `STRATA_AGENT_API_KEY`.
+
+```sh
+rustingstrata agent-jobs start --id gamefix01 --project PROJECT_ID --task 'Corrija as colisões'
+rustingstrata agent-jobs list
+rustingstrata agent-jobs pause gamefix01
+rustingstrata agent-jobs resume gamefix01
+rustingstrata agent-jobs cancel gamefix01
+python3 tools/opencode_continuity.py --server-job gamefix01
+```
+
+No modo `--server-job`, o supervisor acompanha a fila sem criar uma segunda
+sessão de edição. Use o modo nativo de sessões do OpenCode para tarefas que
+ele próprio controla. Evite executar dois agentes sobre os mesmos arquivos.
+
+As tarefas da fila podem editar a raiz aprovada. Pesquisa externa, commits
+Git e troca de worktree ficam desabilitados nessas tarefas. A execução de
+testes requer autorização na página do projeto ou `--run-checks` na CLI e
+usa Bubblewrap. Quando a execução de testes está desabilitada, a revisão
+interna continua ativa e a validação por comando pode ser feita externamente.
+
+## Evidências e limites da validação
+
+O piloto da CLI foi interrompido após uma rodada e retomado com `--resume`.
+No piloto da fila, um novo controlador leu um registro persistido em execução
+e carregou o checkpoint existente na geração seguinte. O Qwen4 corrigiu
+`calc.py`, executou a revisão e concluiu. Dois testes externos verificaram
+a função. O piloto da fila chegou a cerca de 5.600 tokens de contexto.
+A cobertura de compactação e troca de sessão vem de testes simulados.
+
+A execução persistente foi testada sem uma conexão de navegador, e a
+recuperação usou uma fila persistida com estado de interrupção. Ainda faltam
+um ensaio de queda do processo completo com GPU, o cenário prolongado do
+Turbo Racer atravessando duas compactações com Qwen4 real e um benchmark
+de decode por carga. A configuração vencedora permanece a referência.
+
+Faça backup de `agent-jobs/`, dos registros de projetos e do estado XDG do
+agente antes de alternar versões. Pare a fila antes de reverter o código.
+O histórico local conserva o checkpoint inicial e cada entrega.
