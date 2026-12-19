@@ -1968,6 +1968,7 @@ function wire(msgs, open) {
   });
 }
 const AUTO_SYS = 'Complete every request in full without stopping midway or asking the user to confirm continuation. Deliver complete, working code rather than partial stubs or placeholders.';
+const RECOVERY_REQUEST = 'Resume the unfinished task using this summary. Verify existing files and tool results before changing anything. Continue from the first unfinished step.';
 function continueMaxTokens(want, used, ctxLim) {
   if (!ctxLim || !used) return want;
   const room = ctxLim - used - 32;
@@ -2118,7 +2119,7 @@ async function reply(cont, round = 0, set = runSet(), sum, contRound = 0) {
   if ($('acon').checked && contextExhausted(recovery) && canAutoRecover(interrupted, recovery)) {
     const compacted = await compact('', { bounded: true, set });
     if (compacted && chat === cur && !flow?.signal.aborted) {
-      add(chat, { role: 'user', content: 'Resume the unfinished task using this summary. Verify existing files and tool results before changing anything. Continue from the first unfinished step.' });
+      add(chat, { role: 'user', content: RECOVERY_REQUEST });
       save(chat);
       return reply(false, round, set, undefined, contRound + 1);
     }
@@ -2353,7 +2354,7 @@ function boundedSummaryInput(msgs, sum) {
     return new TextDecoder().decode(tail ? encoded.slice(-limit) : encoded.slice(0, limit));
   };
   const budget = Math.max(128, (sum.context || 4096) - 1400);
-  const task = msgs.findLast(n => n.role === 'user')?.content || '';
+  const task = msgs.findLast(n => n.role === 'user' && n.content !== RECOVERY_REQUEST)?.content || '';
   let recent = '';
   const limit = Math.floor(budget / 2);
   for (let i = msgs.length - 1; i >= 0 && bytes.encode(recent).length < limit; i--) {
@@ -2382,8 +2383,9 @@ async function compact(extra = '', { bounded = false, set = runSet() } = {}) {
 }
 // Before a message goes: a summary first when auto compact is on and the chat is full enough.
 async function autoCompact() {
-  if (!autoDue(ctxUse(), $('acon').checked, acPct()) || path(cur).at(-1)?.compact) return true;
-  return compact();
+  const usage = ctxUse();
+  if (!autoDue(usage, $('acon').checked, acPct()) || path(cur).at(-1)?.compact) return true;
+  return compact('', { bounded: usage.ctx - usage.used < 1400 });
 }
 // Goal and loop bars above the composer.
 let loop = null;   // the running /loop {prompt, count, every, round, max, at, timer, wake}; a reload ends it

@@ -6,7 +6,7 @@ const vm = require('node:vm');
 
 const html = fs.readFileSync(path.join(__dirname, '../src/web/index.html'), 'utf8');
 const summarySource = html.slice(html.indexOf('function boundedSummaryInput('), html.indexOf('// Goal and loop bars'));
-const replySource = html.slice(html.indexOf('function continueMaxTokens('), html.indexOf('// Runs one tool call'));
+const replySource = html.slice(html.indexOf('const RECOVERY_REQUEST ='), html.indexOf('// Runs one tool call'));
 const response = (finish, used, text) => new Response(
   'data: ' + JSON.stringify({
     choices: [{finish_reason: finish, delta: {content: text}}],
