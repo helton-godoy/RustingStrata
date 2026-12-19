@@ -1,4 +1,5 @@
 mod agent;
+mod agent_jobs;
 
 use clap::{Args, Parser, Subcommand};
 use anyhow::Context;
@@ -3701,6 +3702,9 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
                 Err(e) if open && e.kind() == std::io::ErrorKind::AddrInUse => { open_browser(&url); return Ok(()); }
                 l => l?,
             };
+            let agent_queue = agent_jobs::Queue::open(&store, listener.local_addr()?, keys.clone())
+                .map_err(|error| { eprintln!("Persistent agent tasks unavailable: {error:#}"); error })
+                .ok();
             // Connections are read on their own threads, so a client that is slow to send its request does not hold
             // up the others; complete requests run one at a time, in arrival order.
             let (tx, rx) = std::sync::mpsc::channel();
@@ -3759,6 +3763,7 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
                     }
                 }
                 let (tx, oc, st, a, k, allowed, held, hub, offer, store) = (tx.clone(), open_conns.clone(), st.clone(), a.clone(), k.clone(), allowed.clone(), held.clone(), hub.clone(), offer.clone(), store.clone());
+                let agent_queue = agent_queue.clone();
                 std::thread::spawn(move || {
                     // The guard of the MCP, sandbox and chat routes (see below). `local`: without keys only this
                     // computer, not through a proxy; `tools_ok`: that, the Host (or a key), an admin key, and JSON for a
@@ -3825,11 +3830,23 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
                     // docs/USAGE.md says to set a key there.
                     if let Ok(r) = &q && let route = r.path.split('?').next().unwrap_or_default()
                         && (matches!((r.method.as_str(), route), ("GET", "/api/mcp") | ("POST", "/api/mcp/reload" | "/api/mcp/call"))
-                            || rusting_strata::sandbox::route(&r.method, route) || rusting_strata::chats::route(&r.method, route)) {
+                            || rusting_strata::sandbox::route(&r.method, route) || rusting_strata::chats::route(&r.method, route) || route == "/api/agent/jobs") {
                         if !local(r) {
                             return reply(json!({"error": {"message": "tools and saved chats need an API key (--api-key) for requests from another computer or through a proxy", "type": "forbidden"}}), "403 Forbidden");
                         }
                         if tools_ok(r) {
+                            if route == "/api/agent/jobs" {
+                                let Some(queue) = &agent_queue else {
+                                    return reply(json!({"error": {"message": "Persistent agent queue unavailable"}}), "503 Service Unavailable");
+                                };
+                                if !matches!(r.method.as_str(), "GET" | "POST") {
+                                    return reply(json!({"error": {"message": "Unsupported method"}}), "405 Method Not Allowed");
+                                }
+                                return match queue.answer(&r.method, &r.body) {
+                                    Ok(value) => reply(value, "200 OK"),
+                                    Err(error) => reply(json!({"error": {"message": format!("{error:#}")}}), "400 Bad Request"),
+                                };
+                            }
                             if rusting_strata::chats::route(&r.method, route) {
                                 let (status, v) = rusting_strata::chats::answer(&store, &r.method, &r.path, &r.body);
                                 return reply(v, status);
