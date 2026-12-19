@@ -31,7 +31,9 @@ padrões do launcher. As opções da linha de comando seguem a precedência do
 launcher. Use `STRATA_PREFERENCES` para selecionar outro arquivo. Um caminho
 explícito ausente, JSON inválido ou versão desconhecida interrompe a execução.
 O carregador nunca grava, migra ou redefine esse arquivo. A execução direta do
-launcher continua compatível e não carrega as preferências JSON.
+launcher também carrega as preferências JSON antes de aplicar seus padrões.
+Isso inclui os modos `serve --agent-serve` e `agent`. O binário Rust chamado
+diretamente continua usando seus próprios argumentos e presets.
 
 Guarde configurações locais, modelos, cache e calibrações fora do checkout.
 Preserve também o diretório de cache configurado no launcher e os arquivos
