@@ -15,3 +15,23 @@ __pycache__/
 .bench_cache/
 bench/gtx1650/runs/
 bench/gtx1650/scripts/hw_ceiling_probe
+
+# Segredos, estado local do agente e pesos/artefatos pesados
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.p12
+*.pfx
+*.gguf
+*.safetensors
+*.pt
+*.pth
+*.onnx
+*.bin
+*.bak
+.strata/
+.opencode/
+models/
+

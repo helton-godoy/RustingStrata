@@ -1,7 +1,7 @@
 [18:46:35] warning: this binary was built without AVX2 but this CPU has it: CPU work is about 10x slower. Rebuild with RUSTFLAGS="-C target-cpu=native" (or x86-64-v3), or use a release binary.
 [18:46:35] reading 22717 MB of full-bench-00001-of-00002.gguf into the page cache in the background
 [18:46:36] cuda device 0: NVIDIA GeForce GTX 1650, sm_75 (Turing, CUDA-core FMA)
-[18:46:36] note: not calibrated on this machine, the defaults are used. Run `rustingstrata calibrate --model /home/helton/git/inference_engine/.bench_cache/full-bench-00001-of-00002.gguf` once to tune them.
+[18:46:36] note: not calibrated on this machine, the defaults are used. Run `rustingstrata calibrate --model <WORKSPACE>/.bench_cache/full-bench-00001-of-00002.gguf` once to tune them.
 [18:46:37] VRAM: a 16 MiB buffer uses part of the 256 MiB --vram-margin (264 MiB free)
 [18:46:37] prefill buffer for 16384 tokens leaves too little VRAM, loading again with 8192 (STRATA_CHUNK_MAX bounds it): out of memory: 32 MiB requested with 131 MiB of VRAM free would cut into the 256 MiB --vram-margin
 [18:46:37] cuda device 0: NVIDIA GeForce GTX 1650, sm_75 (Turing, CUDA-core FMA)

@@ -1,4 +1,4 @@
-   Compiling rusting_strata v1.8.6 (/home/helton/git/inference_engine/RustingStrata)
+   Compiling rusting_strata v1.8.6 (<WORKSPACE>/RustingStrata)
 error[E0063]: missing field `adapt` in initializer of `expert_cache::ExpertCache`
     --> src/expert_cache.rs:1066:21
      |

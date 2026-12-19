@@ -1,7 +1,7 @@
 [21:10:02] reading 20640 MB of full-mixed-00001-of-00002.gguf into the page cache in the background
 [21:10:02] cuda device 0: NVIDIA GeForce GTX 1650, sm_75 (Turing, CUDA-core FMA)
-[21:10:03] note: not calibrated on this machine, the defaults are used. Run `rustingstrata calibrate --model /home/helton/git/inference_engine/.bench_cache/full-mixed-00001-of-00002.gguf` once to tune them.
-[21:10:03] STRP expert profile: /home/helton/git/inference_engine/Strata/terminal/data/qwen4_strp_ranks.bin
+[21:10:03] note: not calibrated on this machine, the defaults are used. Run `rustingstrata calibrate --model <WORKSPACE>/.bench_cache/full-mixed-00001-of-00002.gguf` once to tune them.
+[21:10:03] STRP expert profile: <WORKSPACE>/Strata/terminal/data/qwen4_strp_ranks.bin
 [21:10:04] prefill host cache: 174 MB of RAM reserved, page-locked (0.1 s)
 [21:10:04] --chunk dynamic: arena 1464 MB of VRAM (expert pool 1383 MB; 530 MB kept outside it for the attention buffers of a deep pass), host cache 174 MB of RAM reserved; VRAM 571 MB free
 [21:10:04] GPU memory: 3113 MB for weights and state (KV 110 MB for 16384 tokens, prefill 107 MB); plus 820 of 10240 experts on the GPU in 1384 MB

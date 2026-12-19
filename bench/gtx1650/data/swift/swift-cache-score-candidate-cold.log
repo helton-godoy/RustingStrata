@@ -1,7 +1,7 @@
 [09:26:20] reading 19565 MB of Swift-Qwen4-35B-A3B-IQ4_XS-00001-of-00002.gguf into the page cache in the background
 [09:26:20] cuda device 0: NVIDIA GeForce GTX 1650, sm_75 (Turing, CUDA-core FMA)
-[09:26:21] note: not calibrated on this machine, the defaults are used. Run `rustingstrata calibrate --model /home/helton/git/inference_engine/.bench_cache/Swift-Qwen4-660ec6cb/IQ4_XS/Swift-Qwen4-35B-A3B-IQ4_XS-00001-of-00002.gguf` once to tune them.
-[09:26:22] expert profile: /home/helton/git/inference_engine/.bench_cache/runs/swift-cache-score-candidate-cold/rusting_strata/profile-qwen4exp-40x256-37f742a3e57f0f66.f32 (none yet: written when the run ends)
+[09:26:21] note: not calibrated on this machine, the defaults are used. Run `rustingstrata calibrate --model <WORKSPACE>/.bench_cache/Swift-Qwen4-660ec6cb/IQ4_XS/Swift-Qwen4-35B-A3B-IQ4_XS-00001-of-00002.gguf` once to tune them.
+[09:26:22] expert profile: <WORKSPACE>/.bench_cache/runs/swift-cache-score-candidate-cold/rusting_strata/profile-qwen4exp-40x256-37f742a3e57f0f66.f32 (none yet: written when the run ends)
 [09:26:22] bus probe: DMA 2.55 GB/s alone, 1.44 GB/s contended, 39.80 GB/s joint (DMA||CPU)
 [09:26:22] GPU memory: 2432 MB for weights and state (KV 110 MB for 16384 tokens, prefill 182 MB); plus 550 of 10240 experts on the GPU in 894 MB
 [09:26:22] settings: ctx 16384, kv q5, chunk 512 (flag), mtp 0 (flag), short 32 (default), threads 4 (flag), cache-ram 4096 MB

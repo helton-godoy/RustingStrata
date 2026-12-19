@@ -1,8 +1,8 @@
 [00:07:18] reading 20640 MB of full-mixed-00001-of-00002.gguf into the page cache in the background
 [00:08:32] T-MAC cold LUT: packed 120 expert tensors (13440 MB)
 [00:08:32] cuda device 0: NVIDIA GeForce GTX 1650, sm_75 (Turing, CUDA-core FMA)
-[00:08:32] note: not calibrated on this machine, the defaults are used. Run `rustingstrata calibrate --model /home/helton/git/inference_engine/.bench_cache/full-mixed-00001-of-00002.gguf` once to tune them.
-[00:08:32] STRP expert profile: /home/helton/git/inference_engine/Strata/terminal/data/qwen4_strp_ranks.bin
+[00:08:32] note: not calibrated on this machine, the defaults are used. Run `rustingstrata calibrate --model <WORKSPACE>/.bench_cache/full-mixed-00001-of-00002.gguf` once to tune them.
+[00:08:32] STRP expert profile: <WORKSPACE>/Strata/terminal/data/qwen4_strp_ranks.bin
 [00:08:35] bus probe: DMA 2.62 GB/s alone, 0.72 GB/s contended, 32.80 GB/s joint (DMA||CPU)
 [00:08:35] cpu pin: PhysicalAll -> workers [0, 1, 2, 3]
 [00:08:35] GPU memory: 1777 MB for weights and state (KV 110 MB for 16384 tokens, prefill 173 MB); plus 840 of 10240 experts on the GPU in 1418 MB

@@ -108,6 +108,6 @@
     Checking minijinja-contrib v3.1.0
     Checking tokenizers v0.20.4
     Checking image v0.25.10
-    Checking rusting_strata v1.8.6 (/home/helton/git/inference_engine/RustingStrata)
+    Checking rusting_strata v1.8.6 (<WORKSPACE>/RustingStrata)
     Finished `dev` profile [unoptimized + debuginfo] target(s) in 54.30s
 EXIT=0

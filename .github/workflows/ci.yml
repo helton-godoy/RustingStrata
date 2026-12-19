@@ -2,11 +2,25 @@
 name: ci
 on:
   push:
-    branches: [main]
+    branches: [main, 'feat/**']
   pull_request:
 permissions:
   contents: read
 jobs:
+  hygiene-and-tests:
+    runs-on: ubuntu-22.04
+    env:
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_PROFILE_TEST_DEBUG: '0'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: python3 tools/repo_audit.py --verbose
+      - run: python3 tests/test_opencode_continuity.py -v
+      - run: rustup update stable
+      - run: cargo test --locked --bin rustingstrata agent
+      - run: cargo test --locked --test agent
   build:
     strategy:
       matrix:

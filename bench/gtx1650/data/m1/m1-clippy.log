@@ -1,4 +1,4 @@
-    Checking rusting_strata v1.8.6 (/home/helton/git/inference_engine/RustingStrata)
+    Checking rusting_strata v1.8.6 (<WORKSPACE>/RustingStrata)
 warning: empty line after doc comment
     --> src/vulkan/mod.rs:1126:1
      |

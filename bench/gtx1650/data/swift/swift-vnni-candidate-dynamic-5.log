@@ -1,7 +1,7 @@
 [08:01:14] reading 19565 MB of Swift-Qwen4-35B-A3B-IQ4_XS-00001-of-00002.gguf into the page cache in the background
 [08:01:15] cuda device 0: NVIDIA GeForce GTX 1650, sm_75 (Turing, CUDA-core FMA)
-[08:01:15] note: not calibrated on this machine, the defaults are used. Run `rustingstrata calibrate --model /home/helton/git/inference_engine/.bench_cache/Swift-Qwen4-660ec6cb/IQ4_XS/Swift-Qwen4-35B-A3B-IQ4_XS-00001-of-00002.gguf` once to tune them.
-[08:01:16] expert profile: /home/helton/git/inference_engine/.bench_cache/runs/swift-vnni-candidate-dynamic-5/rusting_strata/profile-qwen4exp-40x256-912.f32 (none yet: written when the run ends)
+[08:01:15] note: not calibrated on this machine, the defaults are used. Run `rustingstrata calibrate --model <WORKSPACE>/.bench_cache/Swift-Qwen4-660ec6cb/IQ4_XS/Swift-Qwen4-35B-A3B-IQ4_XS-00001-of-00002.gguf` once to tune them.
+[08:01:16] expert profile: <WORKSPACE>/.bench_cache/runs/swift-vnni-candidate-dynamic-5/rusting_strata/profile-qwen4exp-40x256-912.f32 (none yet: written when the run ends)
 [08:01:17] prefill host cache: 47 MB of RAM reserved, page-locked (0.0 s)
 [08:01:17] --chunk dynamic: arena 820 MB of VRAM (expert pool 747 MB; 519 MB kept outside it for the attention buffers of a deep pass), host cache 47 MB of RAM reserved; VRAM 569 MB free
 [08:01:17] bus probe: DMA 2.79 GB/s alone, 1.73 GB/s contended, 38.89 GB/s joint (DMA||CPU)

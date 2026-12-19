@@ -1,4 +1,4 @@
-   Compiling rusting_strata v1.8.6 (/home/helton/git/inference_engine/RustingStrata)
+   Compiling rusting_strata v1.8.6 (<WORKSPACE>/RustingStrata)
 warning: function `ptq1r_tiles` is never used
     --> src/cpu_moe.rs:4426:4
      |

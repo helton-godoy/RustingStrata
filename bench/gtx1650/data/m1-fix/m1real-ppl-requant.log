@@ -1,6 +1,6 @@
 [22:05:37] reading 19565 MB of Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf into the page cache in the background
 [22:05:38] cuda device 0: NVIDIA GeForce GTX 1650, sm_75 (Turing, CUDA-core FMA)
-[22:05:38] calibration: /home/helton/.cache/rusting_strata/strata-Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.json
+[22:05:38] calibration: <HOME>/.cache/rusting_strata/strata-Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.json
 [22:05:41] note: STRATA_EXPERT_MB=845 override active (reported free device heap: 1949 MB)
 [22:05:41] GPU memory: 1684 MB for weights and state (KV 28 MB for 4096 tokens, prefill 182 MB); plus 520 of 10240 experts on the GPU in 845 MB
 [22:05:41] dense requant Q4_0: 649.5 MiB smaller uploaded weights
