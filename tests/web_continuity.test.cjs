@@ -209,6 +209,34 @@ test('project development tools remain available without Docker or MCP', () => {
   assert.equal(label.textContent, 'development tools');
 });
 
+test('project tools show the server check capability without changing saved consent', async () => {
+  const start = html.indexOf('function projectJobs(');
+  const end = html.indexOf('// The project of the open chat', start);
+  const make = (tag, _, textContent) => ({
+    tag, textContent, children: [],
+    append(...children) { this.children.push(...children); },
+    replaceChildren() { this.children.length = 0; },
+    get childElementCount() { return this.children.length; },
+  });
+  let checks = {available: false, error: 'Bubblewrap namespaces unavailable'};
+  const context = vm.createContext({
+    el: make,
+    store: {get: () => '1', set: () => assert.fail('refresh must preserve consent')},
+    document: {createTextNode: text => text},
+    api: async () => ({jobs: [], checks}),
+  });
+  const box = vm.runInContext(html.slice(start, end) + '\nprojectJobs({id: "turboracer"})', context);
+  const [head, note] = box.children;
+  const checkbox = head.children[1].children[0];
+  const refresh = head.children[2].onclick;
+  await refresh();
+  assert.match(note.textContent, /Bubblewrap namespaces unavailable/);
+  assert.equal(checkbox.checked, true);
+  checks = {available: true};
+  await refresh();
+  assert.match(note.textContent, /offline, with a read-only project/);
+  assert.equal(checkbox.checked, true);
+});
 
 test('project bug report requires tools and preserves the draft before any inference', async () => {
   const text = 'O jogo não inicia, verifique o problema e corrija.';

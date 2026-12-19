@@ -84,6 +84,15 @@ Por padrão, o servidor WebUI em [`src/web/index.html`](../src/web/index.html) a
 - Orçamento estendido compatível com Qwen4 (`max_tokens = 12288`, `min_output_tokens = 3072`, `thinking_budget = 2048`)
 - `auto_continue = true`, até **12 continuações automáticas** (`max_auto_continues = 12`) e limpeza automática de cache/prefixo quando o modelo atinge o teto de saída (`finish_reason = "length"`), entregando respostas longas completas sem exigir "continue" manual do usuário.
 
+### Desenvolvimento Web sem Docker
+
+1. Inicie o servidor com o comando habitual `run-qwen4-optimized.sh serve --agent-serve`. Abra ou crie um projeto, vincule a pasta do projeto e ative **development tools** abaixo da caixa de mensagem. Envie uma solicitação comum, por exemplo “O jogo não inicia, verifique o problema e corrija”. A interface deve informar que a tarefa entrou na fila do servidor.
+2. A fila fornece `repo_map`, `search_files`, `read_file`, `write_file`, `edit_file`, planejamento, memória e revisão sem Docker e sem MCP. A conta do servidor precisa ler e gravar na pasta vinculada. Para conferir o que foi executado, veja o progresso da tarefa e as evidências da revisão.
+3. Para conceder `run_cmd`, habilite **Allow isolated test commands for new tasks** na seção **Development tasks** antes do envio. No Linux, o mínimo é Bubblewrap recente em `/usr/bin/bwrap`, Bash em `/bin/bash` e namespaces de usuário, rede e processos permitidos para a conta do servidor. O diagnóstico nessa seção usa o mesmo isolamento do executor. Reinicie o servidor após instalar dependências ou mudar a política de namespaces para atualizar o diagnóstico. Se o executor estiver indisponível, desative a opção para continuar com inspeção, edição e revisão.
+4. Disponibilize os runtimes que o projeto usa em `/usr/bin` ou `/usr/local/bin` e as dependências do projeto na pasta vinculada. Por exemplo, para `node --check`, tenha Node.js instalado em um desses diretórios. O executor tem rede desativada, projeto em modo somente leitura e um `/tmp` temporário de 256 MiB. Direcione artefatos e caches ao `/tmp`. Testes que exigem gravar ao lado dos fontes podem copiar os arquivos necessários para lá no mesmo comando. Toolchains instalados apenas na pasta pessoal e dependências que exigem download ficam fora desse ambiente.
+
+O sandbox Docker em **Settings → Tools** é uma opção para conversas fora da fila de desenvolvimento. Na CLI nativa, `--allow-run --exec-mode project-checks` usa o mesmo executor offline. A pesquisa pública na CLI requer `--allow-web`. Serviços HTTP do host e commits ou reversões Git exigem permissões próprias no fluxo da CLI. O OpenCode gerencia suas ferramentas localmente e usa o RustingStrata como servidor de inferência.
+
 ---
 
 ## 5. Auditoria de Repositório e CI

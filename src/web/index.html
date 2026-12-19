@@ -572,7 +572,7 @@ progress { width: 100%; height: 6px; accent-color: var(--accent); margin-top: 10
         <button id="attach" type="button" title="Attach an image" data-ic="image">image</button>
         <input id="file" type="file" accept="image/*" hidden>
         <span class="opt"><label>think<select id="think" aria-label="Thinking"><option value="off">off</option><option value="low">low</option><option value="high">high</option><option value="xhigh">xhigh</option></select></label><button class="info" type="button" aria-label="About think" aria-describedby="tip-think">i<span class="tip" id="tip-think" role="tooltip"><b>think</b>How much the model reasons before it answers. Higher is slower and often better on hard questions. The lowest level turns thinking off.</span></button></span>
-        <span class="opt" id="toolsl" hidden><label><input id="tools" type="checkbox"><span id="toolsn">tools</span></label><button class="info" type="button" aria-label="About tools" aria-describedby="tip-tools">i<span class="tip" id="tip-tools" role="tooltip"><b>tools</b>Development requests in a project run as persistent server tasks with permission to edit its files. Test commands require separate permission in the project. In ordinary chat, configure Docker or MCP tools under "run", Tools.</span></button></span>
+        <span class="opt" id="toolsl" hidden><label><input id="tools" type="checkbox"><span id="toolsn">tools</span></label><button class="info" type="button" aria-label="About tools" aria-describedby="tip-tools">i<span class="tip" id="tip-tools" role="tooltip"><b>tools</b>Project tasks can inspect and edit project files without Docker or MCP. Enable isolated test commands separately in Development tasks. For standalone chats, enable optional Docker or MCP tools in Settings.</span></button></span>
         <span class="opt"><label><input id="cmpon" type="checkbox">compare</label><button class="info" type="button" aria-label="About compare" aria-describedby="tip-cmp">i<span class="tip" id="tip-cmp" role="tooltip"><b>compare</b>Answers your next message twice and shows both side by side. A uses the model and settings in use. B uses the ones you choose in the row below.</span></button></span>
         <button id="ctxm" type="button" hidden aria-describedby="tip-ctx"><span id="ctxv"></span><i class="cbar"><i></i></i><span class="tip" id="tip-ctx" role="tooltip"><b>context</b>How much of the model's memory this chat fills, from its last reply. When it is full the model cannot read the start of the chat. Auto compact sums up older messages at the mark set in settings, chat. Click for details.</span></button>
         <span class="hint">Enter sends, Shift+Enter adds a line, / for commands</span>
@@ -652,7 +652,7 @@ progress { width: 100%; height: 6px; accent-color: var(--accent); margin-top: 10
   </div>
   <div id="tab-tools">
     <h4>Tools</h4>
-    <h5>Run commands and files</h5>
+    <h5>Optional Docker sandbox for standalone chat</h5>
     <div class="srv">
       <header><label><input id="sbxon" type="checkbox"><span>sandbox</span></label><span class="tags"><i>run_command</i><i>write_file</i></span><span id="sbxstate" class="state"></span></header>
       <p class="note" id="sbxnote">looking for Docker…</p>
@@ -997,7 +997,7 @@ function sbxShow() {
   $('sbxsetup').hidden = !sbx.available || sbx.ready;
   $('sbxstate').className = 'state ' + (sbx.ready ? 'ready' : sbx.available ? '' : 'bad'); $('sbxstate').textContent = sbx.ready ? 'ready' : sbx.available ? 'not set up' : 'no Docker';
   if (!$('sbxsetup').disabled) $('sbxnote').textContent = sbx.forbidden ? sbx.error
-    : !sbx.available ? 'Docker is not installed here, or it does not answer, so the model cannot run commands. Install Docker and open this page again.'
+    : !sbx.available ? 'Docker is unavailable for standalone chat. Project development tools work without it. For project test commands, check Development tasks.'
     : !sbx.ready ? 'The model can run commands in a locked-down container with no network, one folder per chat. Set it up once: it makes a small image, about a minute.'
     : 'Commands run in a container with no network. Each chat has its own folder: see "files" at the top.';
   mcpShow();
@@ -1407,10 +1407,16 @@ function projectJobs(project) {
   option.onchange = () => store.set('agent.sandbox-checks', option.checked ? '1' : '');
   checks.append(option, document.createTextNode(' Allow isolated test commands for new tasks'));
   head.append(checks); box.append(head);
+  const checksNote = el('p', 'note');
+  checksNote.textContent = 'Project inspection and editing need no Docker. Checking isolated test availability…';
+  box.append(checksNote);
   const tasks = el('div'); box.append(tasks);
   const refresh = async () => {
     try {
-      const { jobs } = await api('/api/agent/jobs');
+      const { jobs, checks: capability } = await api('/api/agent/jobs');
+      checksNote.textContent = capability?.available
+        ? 'Bubblewrap checks are available. Commands run offline, with a read-only project and temporary output.'
+        : capability?.error || 'This server does not report isolated test availability. Project inspection and editing need no Docker.';
       tasks.replaceChildren();
       for (const job of jobs.filter(j => j.project === project.id).slice(-10).reverse()) {
         const row = el('div', 'prow');
@@ -1430,6 +1436,7 @@ function projectJobs(project) {
       }
       if (!tasks.childElementCount) tasks.append(el('p', 'note', 'No development tasks yet.'));
     } catch (e) {
+      checksNote.textContent = 'Could not check development capabilities: ' + e.message;
       tasks.textContent = e.message;
     }
   };
@@ -2065,7 +2072,7 @@ function show() {
       h.innerHTML = '<h2>start a chat</h2><p>Everything runs on this computer. Nothing you type leaves it.</p>';
       const can = el('ul', 'can');
       for (const [b, t] of [['Ask and write', 'Markdown, code, tables and math come out formatted.'], ['Attach images', 'With a model that reads them: "image" below.'],
-        ['Run commands', 'Turn on tools: the model works in a folder of its own, see "files".'], ['Compare', 'Answer twice, side by side, with another model or settings.']]) {
+        ['Development tools', 'Open a project and turn on tools to inspect and edit its files.'], ['Compare', 'Answer twice, side by side, with another model or settings.']]) {
         const li = el('li'), x = el('b'); x.textContent = b; li.append(x, t); can.append(li);
       }
       h.append(can);

@@ -7,7 +7,7 @@ use serde_json::{Value, json};
 use std::{
     fs,
     path::{Path, PathBuf},
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, OnceLock},
     time::Duration,
 };
 
@@ -45,6 +45,7 @@ pub(super) struct Queue {
     state: PathBuf,
     store: PathBuf,
     jobs: Mutex<Vec<Job>>,
+    checks: OnceLock<std::result::Result<(), String>>,
     _lock: fs::File,
 }
 
@@ -73,6 +74,7 @@ impl Queue {
             state,
             store: store.to_owned(),
             jobs: Mutex::new(jobs),
+            checks: OnceLock::new(),
             _lock: lock,
         });
         queue.update(|jobs| {
@@ -215,7 +217,8 @@ impl Queue {
             "--allow-write",
         ];
         if job.run_checks {
-            cmd.extend(["--allow-run", "--exec-mode", "bwrap"]);
+            self.require_checks()?;
+            cmd.extend(["--allow-run", "--exec-mode", "project-checks"]);
         }
         if agent::has_checkpoint(&job.root, &job.id)? {
             cmd.push("--resume");
@@ -269,10 +272,22 @@ impl Queue {
         )
     }
 
+    fn checks(&self) -> &std::result::Result<(), String> {
+        self.checks.get_or_init(|| agent::tools::project_checks_available().map_err(|err| format!("{err:#}")))
+    }
+
+    fn require_checks(&self) -> Result<()> {
+        self.checks().as_ref().map(|_| ()).map_err(|err| anyhow::anyhow!("{err}"))
+    }
+
     pub(super) fn answer(&self, method: &str, body: &[u8]) -> Result<Value> {
         if method == "GET" {
+            let checks = self.checks();
             let jobs = self.jobs.lock().unwrap_or_else(|e| e.into_inner());
-            return Ok(json!({"jobs": *jobs}));
+            return Ok(json!({
+                "jobs": *jobs,
+                "checks": {"available": checks.is_ok(), "error": checks.as_ref().err()}
+            }));
         }
         let data: Value = serde_json::from_slice(body)?;
         let id = data["id"]
@@ -287,15 +302,19 @@ impl Queue {
                 .filter(|t| !t.trim().is_empty() && t.len() <= 32000)
                 .context("invalid task")?;
             let root = self.project_root(project)?;
+            let run_checks = data["run_checks"] == true;
             return self.update(|jobs| {
                 if let Some(job) = jobs.iter().find(|job| job.id == id) {
                     ensure!(
                         job.project == project
                             && job.task == task
-                            && job.run_checks == (data["run_checks"] == true),
+                            && job.run_checks == run_checks,
                         "job id belongs to another request"
                     );
                     return Ok(json!(job));
+                }
+                if run_checks {
+                    self.require_checks()?;
                 }
                 ensure!(
                     !jobs.iter().any(|job| job.project == project
@@ -310,7 +329,7 @@ impl Queue {
                     project: project.into(),
                     root,
                     task: task.into(),
-                    run_checks: data["run_checks"] == true,
+                    run_checks,
                     status: Status::Queued,
                     message: "Queued".into(),
                     generation: 0,
@@ -360,8 +379,12 @@ mod tests {
             store: store.clone(),
             state: store.join("queue.json"),
             jobs: Mutex::new(Vec::new()),
+            checks: OnceLock::from(Err("Bubblewrap unavailable on test host".into())),
             _lock: fs::File::create(store.join("test.lock")).unwrap(),
         };
+        assert_eq!(queue.answer("GET", b"").unwrap()["checks"]["available"], false);
+        let rejected = queue.answer("POST", br#"{"action":"start","id":"checkjob","project":"pilotproject","task":"Run tests","run_checks":true}"#);
+        assert!(rejected.unwrap_err().to_string().contains("Bubblewrap unavailable"));
         let start =
             br#"{"action":"start","id":"pilotjob","project":"pilotproject","task":"Edit fixture"}"#;
         assert_eq!(

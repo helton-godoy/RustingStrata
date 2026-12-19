@@ -33,6 +33,8 @@ pub enum ExecMode {
     Auto,
     /// Require Bubblewrap (`bwrap`) filesystem/namespace isolation.
     Bwrap,
+    /// Run offline project checks with a read-only workspace and temporary output.
+    ProjectChecks,
     /// Supervised host execution in isolated process group with sanitized environment.
     Local,
     /// Disposable offline Docker container via `sandbox::agent_test`.
@@ -659,7 +661,11 @@ impl ToolContext {
         if self.allow_run && self.exec_mode != ExecMode::Off {
             defs.push(fn_def(
                 "run_cmd",
-                "Run a build, test, linter, or shell command in supervised execution with persistent build cache.",
+                if self.exec_mode == ExecMode::ProjectChecks {
+                    "Run an offline build, test or linter. The project is read-only; write generated files under /tmp. Only system-installed runtimes and project dependencies are visible. Each command starts a fresh sandbox."
+                } else {
+                    "Run a build, test, linter, or shell command in supervised execution with persistent build cache."
+                },
                 json!({
                     "type": "object",
                     "properties": {
@@ -671,6 +677,8 @@ impl ToolContext {
                     "required": ["command"]
                 }),
             ));
+        }
+        if self.allow_run && !matches!(self.exec_mode, ExecMode::Off | ExecMode::ProjectChecks) {
             defs.push(fn_def(
                 "web_service",
                 "Start, inspect, read live logs of, or stop a background local HTTP/web service.",
@@ -860,8 +868,8 @@ impl ToolContext {
             }
             "web_service" => {
                 ensure!(
-                    self.allow_run && self.exec_mode != ExecMode::Off,
-                    "permission denied: web_service requires --allow-run"
+                    self.allow_run && !matches!(self.exec_mode, ExecMode::Off | ExecMode::ProjectChecks),
+                    "permission denied: web_service requires host service permission"
                 );
                 let op = req_str(args, "op")?;
                 let out = match op {
@@ -896,7 +904,8 @@ impl ToolContext {
                 Ok((op.to_string(), shorten(&out.to_string(), MAX_TOOL_OUTPUT)))
             }
             "http_request" => {
-                ensure!(self.allow_run, "permission denied: http_request requires --allow-run");
+                ensure!(self.allow_run && self.exec_mode != ExecMode::ProjectChecks,
+                    "permission denied: http_request requires host HTTP permission");
                 let method = req_str(args, "method")?;
                 let url = req_str(args, "url")?;
                 let expect = args["expect_status"].as_u64().map(|n| n as u16);
@@ -1042,9 +1051,16 @@ impl ToolContext {
                 let copy = snapshot_workspace(&self.active_root)?;
                 run_in_docker(&copy.0, command, timeout_secs)
             }
-            ExecMode::Bwrap | ExecMode::Local | ExecMode::Auto => {
-                let cache_dir = build_cache_dir()?;
-                let mut cmd = if mode == ExecMode::Bwrap {
+            ExecMode::Bwrap | ExecMode::Local | ExecMode::Auto | ExecMode::ProjectChecks => {
+                let mut cmd = if mode == ExecMode::ProjectChecks {
+                    let cwd = work_dir.strip_prefix(&self.active_root)?;
+                    let mut c = project_checks_command();
+                    c.arg("--ro-bind").arg(&self.active_root).arg("/workspace")
+                        .arg("--chdir").arg(Path::new("/workspace").join(cwd))
+                        .args(["--", "/bin/bash", "-c", command]);
+                    c
+                } else if mode == ExecMode::Bwrap {
+                    let cache_dir = build_cache_dir()?;
                     let mut c = Command::new("/usr/bin/bwrap");
                     c.args([
                         "--ro-bind", "/", "/",
@@ -1065,13 +1081,14 @@ impl ToolContext {
                         c.arg("--unshare-net");
                     }
                     c.args(["/bin/bash", "-lc", command]);
+                    sanitize_child_env(&mut c, &cache_dir);
                     c
                 } else {
                     let mut c = Command::new("/bin/bash");
                     c.arg("-lc").arg(command).current_dir(&work_dir);
+                    sanitize_child_env(&mut c, &build_cache_dir()?);
                     c
                 };
-                sanitize_child_env(&mut cmd, &cache_dir);
                 cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
                 #[cfg(unix)]
                 {
@@ -1104,7 +1121,11 @@ impl ToolContext {
                 let exit_code = status.and_then(|s| s.code()).unwrap_or(-1);
 
                 Ok(json!({
-                    "mode": match mode { ExecMode::Bwrap => "bwrap", _ => "local" },
+                    "mode": match mode {
+                        ExecMode::ProjectChecks => "project-checks",
+                        ExecMode::Bwrap => "bwrap",
+                        _ => "local",
+                    },
                     "exit_code": exit_code,
                     "timed_out": timed_out,
                     "elapsed_ms": start.elapsed().as_millis(),
@@ -1136,6 +1157,34 @@ impl ToolContext {
         };
         if ok { ExecMode::Bwrap } else { ExecMode::Local }
     }
+}
+
+fn project_checks_command() -> Command {
+    let mut cmd = Command::new("/usr/bin/bwrap");
+    cmd.env_clear().args([
+        "--unshare-all", "--unshare-user", "--disable-userns", "--die-with-parent", "--new-session",
+        "--ro-bind", "/usr", "/usr", "--ro-bind", "/bin", "/bin",
+        "--ro-bind-try", "/lib", "/lib", "--ro-bind-try", "/lib64", "/lib64",
+        "--dev", "/dev", "--proc", "/proc", "--size", "268435456", "--tmpfs", "/tmp",
+        "--clearenv", "--setenv", "HOME", "/tmp", "--setenv", "PATH", "/usr/local/bin:/usr/bin:/bin",
+        "--setenv", "CARGO_TARGET_DIR", "/tmp/target", "--setenv", "PYTHONDONTWRITEBYTECODE", "1",
+    ]);
+    cmd
+}
+
+/// Probe under the server's user and security policy using the same isolation as project checks.
+pub(crate) fn project_checks_available() -> Result<()> {
+    let output = project_checks_command()
+        .args(["--", "/bin/bash", "-c", ":"])
+        .stdin(Stdio::null())
+        .output()
+        .context("Isolated checks require Linux with Bubblewrap at /usr/bin/bwrap and Bash at /bin/bash")?;
+    ensure!(
+        output.status.success(),
+        "Isolated checks could not start. Check Bubblewrap support and the server user's namespace permissions. {}",
+        String::from_utf8_lossy(&output.stderr).trim()
+    );
+    Ok(())
 }
 
 fn spawn_bounded_reader<R: Read + Send + 'static>(mut r: R) -> std::thread::JoinHandle<String> {
@@ -2214,6 +2263,46 @@ mod tests {
         git_exec(&p, &["add", "main.rs"]).unwrap();
         git_exec(&p, &["commit", "-q", "-m", "init"]).unwrap();
         p
+    }
+
+    #[test]
+    fn project_checks_expose_only_offline_commands_when_permitted() {
+        let repo = TempSnapshot(temp_git_repo("project-checks"));
+        let root = repo.0.canonicalize().unwrap();
+        let mut ctx = ToolContext::new(
+            root.clone(), root.clone(), None, true, false, false, false,
+            ExecMode::ProjectChecks, None,
+        );
+        let has = |ctx: &ToolContext, name: &str| {
+            ctx.tool_schemas().iter().any(|tool| tool["function"]["name"] == name)
+        };
+        for name in ["repo_map", "search_files", "read_file", "edit_file", "write_file"] {
+            assert!(has(&ctx, name), "{name}");
+        }
+        assert!(!has(&ctx, "run_cmd"));
+        ctx.allow_run = true;
+        assert!(has(&ctx, "run_cmd"));
+        for name in ["web_service", "http_request"] {
+            assert!(!has(&ctx, name), "{name}");
+            assert!(ctx.execute_external(name, &json!({})).unwrap_err().to_string().contains("permission denied"));
+        }
+        if let Err(error) = project_checks_available() {
+            eprintln!("Skipping live Bubblewrap assertion: {error:#}");
+            return;
+        }
+        fs::create_dir(root.join("src")).unwrap();
+        let (_, output) = ctx.execute_external("run_cmd", &json!({
+            "cwd": "src",
+            "network": true,
+            "command": "test \"$PWD\" = /workspace/src && test \"$HOME\" = /tmp && test -r ../main.rs && ! touch ../host-output && touch /tmp/test-output && readlink /proc/self/ns/net"
+        })).unwrap();
+        let result: Value = serde_json::from_str(&output).unwrap();
+        assert_eq!(result["exit_code"], 0, "{result}");
+        let host_net = fs::read_link("/proc/self/ns/net").unwrap();
+        let sandbox_net = result["stdout"].as_str().unwrap().trim();
+        assert!(sandbox_net.starts_with("net:["));
+        assert_ne!(sandbox_net, host_net.to_str().unwrap());
+        assert!(!root.join("host-output").exists());
     }
 
     #[test]
