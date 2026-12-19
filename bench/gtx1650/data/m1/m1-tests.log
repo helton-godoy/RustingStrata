@@ -1,0 +1,25 @@
+   Compiling rusting_strata v1.8.6 (<WORKSPACE>/RustingStrata)
+error[E0063]: missing field `adapt` in initializer of `expert_cache::ExpertCache`
+    --> src/expert_cache.rs:1066:21
+     |
+1066 | ...   let mut c = ExpertCache { pools: vec![pool], specs: vec![(128, layers * n)], margin: 0, full: (layers * n * 128, layers * n)...
+     |                   ^^^^^^^^^^^ missing `adapt`
+
+error[E0063]: missing field `adapt` in initializer of `expert_cache::ExpertCache`
+    --> src/expert_cache.rs:1099:21
+     |
+1099 |         let mut c = ExpertCache {
+     |                     ^^^^^^^^^^^ missing `adapt`
+
+warning: function `ptq1r_tiles` is never used
+    --> src/cpu_moe.rs:4426:4
+     |
+4426 | fn ptq1r_tiles(ty: GgmlType) -> bool {
+     |    ^^^^^^^^^^^
+     |
+     = note: `#[warn(dead_code)]` (part of `#[warn(unused)]`) on by default
+
+For more information about this error, try `rustc --explain E0063`.
+error: could not compile `rusting_strata` (lib test) due to 2 previous errors
+warning: build failed, waiting for other jobs to finish...
+warning: `rusting_strata` (lib) generated 1 warning

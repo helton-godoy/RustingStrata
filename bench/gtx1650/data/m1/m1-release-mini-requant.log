@@ -1,0 +1,17 @@
+[19:09:13] warning: this binary was built without AVX2 but this CPU has it: CPU work is about 10x slower. Rebuild with RUSTFLAGS="-C target-cpu=native" (or x86-64-v3), or use a release binary.
+[19:09:13] reading 42 MB of mini-00001-of-00002.gguf into the page cache in the background
+[19:09:13] cuda device 0: NVIDIA GeForce GTX 1650, sm_75 (Turing, CUDA-core FMA)
+[19:09:13] note: not calibrated on this machine, the defaults are used. Run `rustingstrata calibrate --model .bench_cache/mini-00001-of-00002.gguf` once to tune them.
+[19:09:13] STRP expert profile: .bench_cache/mini-m1.strp
+[19:09:13] output head: 1 MiB in mapped host memory
+[19:09:13] prefill host cache: 248 MB of RAM reserved, page-locked (0.1 s)
+[19:09:13] --chunk dynamic: arena 2829 MB of VRAM (expert pool 13 MB; 778 MB kept outside it for the attention buffers of a deep pass), host cache 248 MB of RAM reserved; VRAM 784 MB free
+[19:09:13] GPU memory: 2854 MB for weights and state (KV 4 MB for 4096 tokens, prefill 22 MB); plus 64 of 64 experts on the GPU in 14 MB
+[19:09:13] dense requant Q4_0: 15.2 MiB smaller uploaded weights
+[19:09:13] prefill chunk: dynamic, 256 tokens at rest and up to 4096 for a prompt (STRATA_CHUNK_MIN/MAX bound it)
+[19:09:13] settings: ctx 4096, kv f16, chunk 256 (flag), mtp 0 (flag), short 32 (default), threads 4 (flag), cache-ram 4096 MB
+[19:09:13] prefill buffer: 512 tokens, 33 MB at 0x3b1ee6e10; expert slots 64; VRAM 777 MB free (0 ms)
+[19:09:13] prefill buffer: 256 tokens, 16 MB at 0x3b2f77e10; expert slots 64; VRAM 777 MB free (0 ms)
+[1]4067.4062,
+PPL = 4067.4062 over 1 chunks of 576 tokens (287 scored)
+[19:09:14] expert hit rate 100.0% (0 misses), cache swaps 0

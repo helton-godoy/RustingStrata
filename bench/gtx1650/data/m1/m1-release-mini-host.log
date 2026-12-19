@@ -1,0 +1,10 @@
+[19:09:12] warning: this binary was built without AVX2 but this CPU has it: CPU work is about 10x slower. Rebuild with RUSTFLAGS="-C target-cpu=native" (or x86-64-v3), or use a release binary.
+[19:09:12] reading 42 MB of mini-00001-of-00002.gguf into the page cache in the background
+[19:09:12] cuda device 0: NVIDIA GeForce GTX 1650, sm_75 (Turing, CUDA-core FMA)
+[19:09:12] note: not calibrated on this machine, the defaults are used. Run `rustingstrata calibrate --model .bench_cache/mini-00001-of-00002.gguf` once to tune them.
+[19:09:12] output head: 4 MiB in mapped host memory
+[19:09:12] GPU memory: 40 MB for weights and state (KV 4 MB for 4096 tokens, prefill 9 MB); plus 64 of 64 experts on the GPU in 14 MB
+[19:09:12] settings: ctx 4096, kv f16, chunk 64 (flag), mtp 0 (flag), short 32 (default), threads 4 (flag), cache-ram 4096 MB
+[1]4037.1761,
+PPL = 4037.1761 over 1 chunks of 576 tokens (287 scored)
+[19:09:13] expert hit rate 100.0% (0 misses), cache swaps 0

@@ -1,0 +1,10 @@
+[23:38:56] reading 20640 MB of full-mixed-00001-of-00002.gguf into the page cache in the background
+[23:38:57] cuda device 0: NVIDIA GeForce GTX 1650, sm_75 (Turing, CUDA-core FMA)
+[23:38:57] note: not calibrated on this machine, the defaults are used. Run `rustingstrata calibrate --model <WORKSPACE>/.bench_cache/full-mixed-00001-of-00002.gguf` once to tune them.
+[23:38:57] STRP expert profile: <WORKSPACE>/Strata/terminal/data/qwen4_strp_ranks.bin
+[23:38:59] bus probe: DMA 2.33 GB/s alone, 1.16 GB/s contended, 23.32 GB/s joint (DMA||CPU)
+[23:38:59] cpu pin: PhysicalAll -> workers [0, 1, 2, 3]
+[23:38:59] GPU memory: 1777 MB for weights and state (KV 110 MB for 16384 tokens, prefill 173 MB); plus 840 of 10240 experts on the GPU in 1418 MB
+[23:38:59] dense requant Q4_0: 1015.6 MiB smaller uploaded weights
+[23:38:59] settings: ctx 16384, kv q5, chunk 512 (flag), mtp 0 (flag), short 32 (default), threads 4 (flag), cache-ram 4096 MB
+[23:39:01] error: DriverError(CUDA_ERROR_OUT_OF_MEMORY, "out of memory")

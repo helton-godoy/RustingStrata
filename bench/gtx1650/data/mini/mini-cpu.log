@@ -1,0 +1,5 @@
+[18:37:49] warning: this binary was built without AVX2 but this CPU has it: CPU work is about 10x slower. Rebuild with RUSTFLAGS="-C target-cpu=native" (or x86-64-v3), or use a release binary.
+[18:37:49] reading 42 MB of mini-00001-of-00002.gguf into the page cache in the background
+[18:37:49] settings: ctx 4096, kv f16, chunk 0 (default), mtp 0 (default), short 32 (default), threads 4 (flag), cache-ram 4096 MB
+
+[18:37:50] prompt 13 tok 127.01 tok/s | gen 8 tok 112.26 tok/s

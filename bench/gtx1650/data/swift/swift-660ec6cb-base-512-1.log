@@ -1,0 +1,13 @@
+[01:48:48] reading 19565 MB of Swift-Qwen4-35B-A3B-IQ4_XS-00001-of-00002.gguf into the page cache in the background
+[01:48:49] cuda device 0: NVIDIA GeForce GTX 1650, sm_75 (Turing, CUDA-core FMA)
+[01:48:49] compiling CUDA kernels for sm_75 with NVRTC 13.5 (first run only)
+[01:52:59] note: not calibrated on this machine, the defaults are used. Run `rustingstrata calibrate --model <WORKSPACE>/.bench_cache/Swift-Qwen4-660ec6cb/IQ4_XS/Swift-Qwen4-35B-A3B-IQ4_XS-00001-of-00002.gguf` once to tune them.
+[01:53:01] expert profile: <WORKSPACE>/.bench_cache/runs/swift-660ec6cb-base-512-1/rusting_strata/profile-qwen4exp-40x256-912.f32 (none yet: written when the run ends)
+[01:53:01] bus probe: DMA 2.71 GB/s alone, 1.75 GB/s contended, 39.12 GB/s joint (DMA||CPU)
+[01:53:01] GPU memory: 2432 MB for weights and state (KV 110 MB for 16384 tokens, prefill 182 MB); plus 550 of 10240 experts on the GPU in 894 MB
+[01:53:01] settings: ctx 16384, kv q5, chunk 512 (flag), mtp 0 (flag), short 32 (default), threads 4 (flag), cache-ram 4096 MB
+pp    512: prefill 23.9 (23.9-23.9) tok/s | tg 64: decode 2.5 (2.5-2.5) tok/s
+[01:53:48] expert traffic: 520.0 MB/token -> 1.4 GB/s at 2.5 tok/s
+pp   2048: prefill 38.7 (38.7-38.7) tok/s | tg 64: decode 4.2 (4.2-4.2) tok/s
+[01:54:56] expert traffic: 520.0 MB/token -> 2.3 GB/s at 4.2 tok/s
+[01:54:56] expert hit rate 52.5% (19458 misses), cache swaps 676

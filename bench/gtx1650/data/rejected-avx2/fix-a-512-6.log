@@ -1,0 +1,12 @@
+[21:13:06] warning: this binary was built without AVX2 but this CPU has it: CPU work is about 10x slower. Rebuild with RUSTFLAGS="-C target-cpu=native" (or x86-64-v3), or use a release binary.
+[21:13:06] reading 20640 MB of full-mixed-00001-of-00002.gguf into the page cache in the background
+[21:13:06] cuda device 0: NVIDIA GeForce GTX 1650, sm_75 (Turing, CUDA-core FMA)
+[21:13:06] note: not calibrated on this machine, the defaults are used. Run `rustingstrata calibrate --model <WORKSPACE>/.bench_cache/full-mixed-00001-of-00002.gguf` once to tune them.
+[21:13:07] expert profile: <WORKSPACE>/.bench_cache/runs/fix-a-512-6/rusting_strata/profile-qwen4exp-40x256-882.f32 (none yet: written when the run ends)
+[21:13:07] GPU memory: 2833 MB for weights and state (KV 110 MB for 16384 tokens, prefill 214 MB); plus 290 of 10240 experts on the GPU in 489 MB
+[21:13:07] settings: ctx 16384, kv q5, chunk 512 (flag), mtp 0 (flag), short 32 (default), threads 4 (flag), cache-ram 4096 MB
+pp    512: prefill 122.9 (122.9-122.9) tok/s | tg 64: decode 26.8 (26.8-26.8) tok/s
+[21:13:14] expert traffic: 540.0 MB/token -> 15.2 GB/s at 26.8 tok/s
+pp   2048: prefill 240.0 (240.0-240.0) tok/s | tg 64: decode 27.5 (27.5-27.5) tok/s
+[21:13:25] expert traffic: 540.0 MB/token -> 15.6 GB/s at 27.5 tok/s
+[21:13:25] expert hit rate 83.9% (6584 misses), cache swaps 318

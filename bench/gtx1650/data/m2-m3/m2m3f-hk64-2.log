@@ -1,0 +1,13 @@
+[00:11:25] reading 20640 MB of full-mixed-00001-of-00002.gguf into the page cache in the background
+[00:11:25] cuda device 0: NVIDIA GeForce GTX 1650, sm_75 (Turing, CUDA-core FMA)
+[00:11:25] note: not calibrated on this machine, the defaults are used. Run `rustingstrata calibrate --model <WORKSPACE>/.bench_cache/full-mixed-00001-of-00002.gguf` once to tune them.
+[00:11:25] STRP expert profile: <WORKSPACE>/Strata/terminal/data/qwen4_strp_ranks.bin
+[00:11:27] host KV block cache: 10/10 QSA layers, 16 sets x 32 + 305 bypass slots/layer (64.0 MiB)
+[00:11:28] bus probe: DMA 2.51 GB/s alone, 1.46 GB/s contended, 35.25 GB/s joint (DMA||CPU)
+[00:11:28] cpu pin: PhysicalAll -> workers [0, 1, 2, 3]
+[00:11:28] GPU memory: 1763 MB for weights and state (KV 320 MB for 16384 tokens, prefill 173 MB); plus 850 of 10240 experts on the GPU in 1434 MB
+[00:11:28] dense requant Q4_0: 1015.6 MiB smaller uploaded weights
+[00:11:28] settings: ctx 16384, kv f16, chunk 512 (flag), mtp 0 (flag), short 32 (default), threads 4 (flag), cache-ram 4096 MB
+pp   4096: prefill 264.2 (264.2-264.2) tok/s | tg 64: decode 34.2 (34.2-34.2) tok/s
+[00:11:45] expert traffic: 540.0 MB/token -> 19.4 GB/s at 34.2 tok/s
+[00:11:45] expert hit rate 97.4% (535 misses), cache swaps 361

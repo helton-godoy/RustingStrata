@@ -1,0 +1,11 @@
+   Compiling rusting_strata v1.8.6 (<WORKSPACE>/RustingStrata)
+warning: function `ptq1r_tiles` is never used
+    --> src/cpu_moe.rs:4426:4
+     |
+4426 | fn ptq1r_tiles(ty: GgmlType) -> bool {
+     |    ^^^^^^^^^^^
+     |
+     = note: `#[warn(dead_code)]` (part of `#[warn(unused)]`) on by default
+
+warning: `rusting_strata` (lib) generated 1 warning
+    Finished `release` profile [optimized + debuginfo] target(s) in 3m 12s

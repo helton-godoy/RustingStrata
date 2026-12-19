@@ -1,0 +1,101 @@
+# Harness Autônomo para Contexto Curto (Qwen4 35B A3B + GTX 1650)
+
+Este documento descreve a arquitetura de execução autônoma do `rustingstrata agent` (implementada em [`src/agent/`](../src/agent/mod.rs)) e as garantias equivalentes da interface Web para operar de ponta a ponta em **janelas de contexto curtas** (padrão `16.384` tokens, `--max-tokens 4608`) sobre hardware limitado (`GTX 1650 4 GiB VRAM`, `32 GiB RAM`, `NVMe 256 GiB`).
+
+O objetivo central é permitir que modelos locais como o **Qwen4-35B-A3B** (e perfis `--swift` / `--qwen`) concluam projetos multiarquivo e ciclos longos de desenvolvimento **como se a limitação de contexto não existisse**, preservando contratos entre arquivos, rastreabilidade e capacidade de reversão contra regressões.
+
+---
+
+## 1. Arquitetura do Loop Autônomo
+
+Cada tarefa executa um ciclo estruturado com travas verificáveis em código:
+
+```text
+Explore (repo_map / search_files / read_file)
+   │
+   ▼
+Plan (plan_update DAG: phase, depends_on, acceptance, evidence IDs)
+   │
+   ▼
+Act (write_file / edit_file multi-hunk / worktree_manage / web_search / web_fetch)
+   │         └─ extrai file_contracts automaticamente para sobreviver à compactação
+   ▼
+Verify (run_cmd / web_service + http_request / sys_info)
+   │         ├─ >= 2 falhas seguidas -> [RECOVERY HINT] sugere git_rollback + plan_reflect
+   │         └─ etapa marcada `done` + --allow-git-write -> auto-checkpoint Git local
+   ▼
+Review (review_work)
+   │         ├─ verifica conflitos (<<<<<<< / >>>>>>>), segredos e contratos HTML/JS DOM
+   │         └─ bloqueia `finish` até que a revisão passe APÓS a última edição
+   ▼
+Finish (finish -> resumo final + .opencode/CONTINUITY.md atualizado)
+```
+
+---
+
+## 2. Mitigação de Contexto Curto (Anti-Deriva & Reúso de KV)
+
+| Mecanismo | Módulo | O que garante na janela de 16K |
+|---|---|---|
+| **Prefixo KV *append-only*** | [`src/agent/compact.rs`](../src/agent/compact.rs) | Turnos já emitidos (incluindo `reasoning_content` + `preserve_thinking: true`) permanecem idênticos em bytes; estado dinâmico só entra em resultados novos (`<runtime_state>`), preservando ~85–99% de reúso KV em continuações. |
+| **Compactação em 4 estágios + auto-handoff** | [`src/agent/compact.rs`](../src/agent/compact.rs), [`src/agent/mod.rs`](../src/agent/mod.rs) | Poda incremental de saídas antigas, resumo estruturado e até `--max-handoffs 12` handoffs limpos por sessão (`--ctx 16384`). |
+| **Contratos automáticos (`file_contracts`)** | [`src/agent/memory.rs`](../src/agent/memory.rs) | Toda escrita/edição via `write_file` ou `edit_file` extrai assinaturas compactas (IDs/scripts de HTML, seletores DOM/funções JS/TS, símbolos `pub fn`/`struct` Rust, `def`/`class` Python) e as mantém no bloco compacto de memória mesmo após compressão de turnos antigos. |
+| **Memória em 3 camadas (BM25 + stale check)** | [`src/agent/memory.rs`](../src/agent/memory.rs) | `WorkingMemory` (estado ativo + último checkpoint Git), `EpisodicMemory` (decisões e falhas) e `ProjectMemory` (fatos com fingerprint FNV-1a que sinaliza `[stale: file changed]` se o arquivo mudar). |
+| **Continuidade cross-sessão** | [`src/agent/memory.rs`](../src/agent/memory.rs), [`tests/test_opencode_continuity.py`](../tests/test_opencode_continuity.py) | Atualiza atomicamente `.opencode/CONTINUITY.md` em `plan_update`, `perform_handoff` e `finish`, e mantém continuidade no cliente OpenCode via `POST /v1/chat/completions`. |
+
+---
+
+## 3. Ferramentas Embutidas e Reversão Segura
+
+- **Planejamento e reflexão:** `plan_update` (DAG acíclico com dependências e IDs reais em `evidence`), `plan_reflect` (crítica estruturada e adaptação de estratégia).
+- **Edição e código:** `list_dir`, `read_file` (até 300 linhas por chamada), `search_files`, `repo_map`, `edit_file` (multi-hunk atômico), `write_file`, `delete_or_move`, `worktree_manage` (isolamento por worktree Git).
+- **Pesquisa local e na internet:** `search_files`/`repo_map` localmente; `web_search` e `web_fetch` com proteção SSRF (bloqueia loopback, redes privadas RFC1918 e metadados cloud) quando `--allow-web` estiver habilitado.
+- **Execução e verificação web:** `run_cmd` (sandbox `bwrap` quando disponível ou grupo local), `web_service` (`start`/`status`/`logs`/`stop`), `http_request`, `sys_info` (RAM/VRAM/disco/portas).
+- **Qualidade e reversão (`review_work` & `git_rollback`):**
+  - `review_work`: valida automaticamente arquivos modificados contra marcadores de conflito Git, vazamento de credenciais (`AKIA...`, `ghp_...`, `hf_...`, `sk-...`, chaves PEM privadas) e desalinhamento de IDs DOM entre HTML e JS/TS antes de liberar `finish`.
+  - `--auto-checkpoint` (padrão `true`): sempre que `--allow-git-write` estiver ativo e uma etapa nova do plano for concluída (`done`), cria um commit local (`chore(agent): checkpoint rev ...`) e salva o SHA curto em `WorkingMemory::last_checkpoint_sha`.
+  - `git_rollback`: permite listar checkpoints (`list_checkpoints`), restaurar um arquivo pontualmente (`restore_file`) ou reverter um commit sem reescrever histórico (`revert_commit`, nunca faz push). Após 2 falhas consecutivas em `run_cmd`/`web_service`/`http_request`, o harness injeta `[RECOVERY HINT]` sugerindo inspeção de diff e `git_rollback`.
+
+---
+
+## 4. Comandos de Uso e WebUI
+
+### 4.1 Modo Agente CLI (recomendado para desenvolvimento autônomo)
+
+```sh
+# Sessão autônoma completa em worktree isolado, checkpoints Git e revisão obrigatória:
+bench/gtx1650/scripts/run-qwen4-optimized.sh agent \
+  --root /caminho/do/projeto \
+  --session feature-xyz \
+  --worktree feat-xyz \
+  --allow-write --allow-run --allow-web --allow-git-write
+```
+
+Flags principais do subcomando `rustingstrata agent`:
+- `--ctx 16384` (padrão), `--max-tokens 4608` (padrão), `--max-handoffs 12` (padrão)
+- `--require-review[=true|false]` (padrão `true`): exige `review_work` após a última edição antes de aceitar `finish`
+- `--auto-checkpoint[=true|false]` (padrão `true`): cria commit local automático quando etapas do plano atingem `done` (exige `--allow-git-write`)
+- `--resume`: retoma sessão interrompida sem reexecutar efeito colateral incerto (`pending_external -> uncertain_ops`)
+
+### 4.2 Interface Web (`serve`) e Continuidade
+
+Por padrão, o servidor WebUI em [`src/web/index.html`](../src/web/index.html) aplica:
+- Orçamento estendido compatível com Qwen4 (`max_tokens = 12288`, `min_output_tokens = 3072`, `thinking_budget = 2048`)
+- `auto_continue = true`, até **12 continuações automáticas** (`max_auto_continues = 12`) e limpeza automática de cache/prefixo quando o modelo atinge o teto de saída (`finish_reason = "length"`), entregando respostas longas completas sem exigir "continue" manual do usuário.
+
+---
+
+## 5. Auditoria de Repositório e CI
+
+Antes de publicar commits no GitHub, execute a auditoria estática sem dependências externas:
+
+```sh
+python3 tools/repo_audit.py --verbose
+```
+
+O script verifica todos os arquivos rastreados e não-ignorados no Git contra:
+- credenciais e chaves privadas (`PEM`, `AKIA...`, `ghp_...`, `github_pat_...`, `hf_...`, `sk-...`)
+- caminhos pessoais de máquina (`/home/<user>`, `/media/<user>`, `/Users/<user>`) fora de logs upstream permitidos
+- conflitos com `.gitignore`, extensões pesadas/sensíveis (`.gguf`, `.safetensors`, `.bin`, `.pem`, `.key`, `.env*`) e arquivos acima de `10 MiB`.
+
+O mesmo check roda automaticamente em Pull Requests e pushes no workflow [`.github/workflows/ci.yml`](../.github/workflows/ci.yml).
