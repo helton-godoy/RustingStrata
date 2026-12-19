@@ -916,7 +916,6 @@ fn handle_internal_tool(
                 ctx.allow_run && ctx.exec_mode != ExecMode::Off,
                 state.last_write_id,
                 state.last_verify_pass_id,
-                state.last_verify_attempt_id,
                 cli_args.require_review,
                 state.last_review_id,
             ) {
@@ -1086,6 +1085,7 @@ fn run_task_loop(
     let mut invalid_streak = 0usize;
     let mut length_retries = 0usize;
     let mut recovering = false;
+    let initial_decisions = state.decisions;
 
     loop {
         if let Some(summary) = &state.finished {
@@ -1096,6 +1096,20 @@ fn run_task_loop(
             sync_continuity(state, 1);
             save_session(checkpoint_path, proj_mem_path, state)?;
             return Ok(summary.clone());
+        }
+
+        if state.decisions > initial_decisions && state.plan.ready_steps().is_empty() {
+            let blocked = state.plan.steps.iter()
+                .filter(|step| step.status == StepStatus::Blocked)
+                .map(|step| step.id.as_str())
+                .collect::<Vec<_>>();
+            if !blocked.is_empty() {
+                save_session(checkpoint_path, proj_mem_path, state)?;
+                bail!(
+                    "no independent plan steps remain; checkpoint saved. Blocked steps: {}",
+                    blocked.join(", ")
+                );
+            }
         }
 
         ensure!(
@@ -1221,8 +1235,8 @@ fn run_task_loop(
             recovering = true;
             invalid_streak += 1;
             length_retries += 1;
-            ensure!(invalid_streak < 6, "repeatedly truncated at max_tokens; checkpoint saved");
             save_session(checkpoint_path, proj_mem_path, state)?;
+            ensure!(invalid_streak < 6, "repeatedly truncated at max_tokens; checkpoint saved");
             continue;
         }
         length_retries = 0;
@@ -1240,7 +1254,7 @@ fn run_task_loop(
             let hint = if !state.plan.steps.is_empty()
                 && state
                     .plan
-                    .can_finish(false, None, None, None, false, None)
+                    .can_finish(false, None, None, false, None)
                     .is_ok()
             {
                 if args.require_review
@@ -1476,6 +1490,11 @@ fn run_task_loop(
                 content: shorten(&raw_content, tools::MAX_TOOL_OUTPUT),
                 pruned: false,
             });
+            if is_side_effect {
+                // Persist the receipt before the next tool runs. The full turn is saved
+                // below, but a crash here must not leave a known result pending.
+                save_session(checkpoint_path, proj_mem_path, state)?;
+            }
         }
 
         let state_footer = compact::format_state_footer(

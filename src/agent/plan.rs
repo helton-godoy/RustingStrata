@@ -248,7 +248,6 @@ impl Plan {
         allow_run: bool,
         last_write_id: Option<u64>,
         last_verify_pass_id: Option<u64>,
-        last_verify_attempt_id: Option<u64>,
         require_review: bool,
         last_review_id: Option<u64>,
     ) -> Result<(), String> {
@@ -258,21 +257,19 @@ impl Plan {
         if let Some(incomplete) = self
             .steps
             .iter()
-            .find(|s| !matches!(s.status, StepStatus::Done | StepStatus::Blocked))
+            .find(|s| s.status != StepStatus::Done)
         {
             return Err(format!(
-                "step {} is still {} (all steps must be done or blocked)",
+                "step {} is still {} (all required steps must be done)",
                 incomplete.id,
                 incomplete.status.as_str()
             ));
         }
         if allow_run && let Some(write_id) = last_write_id {
             let passed_after = last_verify_pass_id.is_some_and(|v| v > write_id);
-            let blocked_after_attempt = self.steps.iter().any(|s| s.status == StepStatus::Blocked)
-                && last_verify_attempt_id.is_some_and(|v| v > write_id);
-            if !passed_after && !blocked_after_attempt {
+            if !passed_after {
                 return Err(
-                    "validation required after edits: run tests/checks or mark step blocked after verification attempt"
+                    "validation required after edits: run tests/checks successfully"
                         .into(),
                 );
             }
@@ -446,6 +443,22 @@ mod tests {
     }
 
     #[test]
+    fn blocked_step_does_not_prevent_independent_work_or_count_as_success() {
+        let mut plan = Plan {
+            steps: vec![
+                step("blocked", Phase::Explore, &[], StepStatus::Blocked, &[]),
+                step("dependent", Phase::Implement, &["blocked"], StepStatus::Pending, &[]),
+                step("independent", Phase::Implement, &[], StepStatus::Pending, &[]),
+            ],
+            revision: 1,
+        };
+        assert_eq!(plan.ready_steps().iter().map(|s| s.id.as_str()).collect::<Vec<_>>(), ["independent"]);
+        plan.steps[1].status = StepStatus::Blocked;
+        plan.steps[2].status = StepStatus::Done;
+        assert!(plan.can_finish(false, None, None, false, None).unwrap_err().contains("blocked"));
+    }
+
+    #[test]
     fn ready_frontier_effort_reflection_and_digest_shrink() {
         let mut plan = Plan {
             steps: vec![
@@ -476,10 +489,10 @@ mod tests {
             ],
             revision: 3,
         };
-        assert!(all_done.can_finish(true, Some(5), Some(3), Some(3), true, Some(7)).is_err());
-        assert!(all_done.can_finish(true, Some(5), Some(6), Some(6), true, Some(4)).is_err());
-        assert!(all_done.can_finish(true, Some(5), Some(6), Some(6), true, Some(7)).is_ok());
-        assert!(all_done.can_finish(true, Some(5), Some(6), Some(6), false, None).is_ok());
+        assert!(all_done.can_finish(true, Some(5), Some(3), true, Some(7)).is_err());
+        assert!(all_done.can_finish(true, Some(5), Some(6), true, Some(4)).is_err());
+        assert!(all_done.can_finish(true, Some(5), Some(6), true, Some(7)).is_ok());
+        assert!(all_done.can_finish(true, Some(5), Some(6), false, None).is_ok());
 
         let d0 = plan.compact_digest(0);
         let d1 = plan.compact_digest(1);
