@@ -215,6 +215,25 @@ impl SessionState {
 
     fn recover(&mut self) {
         if let Some(p) = self.pending_external.take() {
+            if p.tool == "write_file"
+                && let (Some(rel), Some(expected)) = (p.args["path"].as_str(), p.args["content"].as_str())
+                && let Ok(path) = tools::resolve_safe(&self.active_root, rel)
+                && fs::metadata(&path).is_ok_and(|m| m.is_file() && m.len() == expected.len() as u64)
+                && fs::read(&path).is_ok_and(|bytes| bytes == expected.as_bytes())
+            {
+                self.last_write_id = Some(self.last_write_id.unwrap_or(0).max(p.id));
+                self.valid_evidence_ids.insert(p.id);
+                self.memory.working.note_modified(rel);
+                self.memory.working.last_error = None;
+                self.memory.push_evidence(ArchivedEvidence {
+                    id: p.id, action: p.tool, target: rel.into(), detail: "recovered".into(),
+                    excerpt: "The file exactly matches the intended write. Verify it in the next plan step.".into(),
+                });
+                self.memory.push_episodic(EpisodicKind::Milestone,
+                    format!("Recovered operation #{} on {rel} by checking its contents.", p.id),
+                    vec![rel.into()], vec![p.id], self.decisions);
+                return;
+            }
             let summary = format!("Interrupted before completion of external operation #{} ({})", p.id, p.tool);
             self.memory.working.last_error = Some(summary.clone());
             self.memory.push_episodic(
@@ -961,7 +980,6 @@ pub(super) fn run_controlled(args: Args, key: Option<String>, confined: bool, ru
         ensure!(args.task.is_none(), "--task cannot be combined with --resume");
         let mut st = load_session(&checkpoint_path)?;
         ensure!(st.session == args.session && st.primary_root == primary_root, "checkpoint mismatch");
-        st.recover();
         st.memory.project = ProjectMemory::load(&proj_mem_path, &st.active_root);
         if st.plan.steps.iter().any(|s| matches!(s.status, StepStatus::Blocked | StepStatus::Failed)) {
             st.finished = None;
@@ -984,12 +1002,15 @@ pub(super) fn run_controlled(args: Args, key: Option<String>, confined: bool, ru
         )
     };
 
+    ensure!(!confined || state.active_root == primary_root,
+        "server checkpoint refers to a different project root");
     let git_dir = state.active_root.join(".git");
     let active_lock = Some(if git_dir.is_dir() {
         open_lock(&git_dir.join("strata-agent.lock"))?
     } else {
         open_lock(&state_dir(&state.active_root)?.join("workspace.lock"))?
     });
+    if args.resume { state.recover(); }
     let mut ctx = ToolContext::new(
         state.primary_root.clone(),
         state.active_root.clone(),
@@ -1676,6 +1697,22 @@ mod tests {
         assert_eq!(calls3.len(), 1);
         assert_eq!(calls3[0].name, "finish");
         assert_eq!(calls3[0].args["summary"], "done");
+    }
+
+    #[test]
+    fn checkpoint_recover_confirms_write_from_file_contents() {
+        let root = std::env::temp_dir().join(format!("strata-recover-write-{}", std::process::id()));
+        fs::create_dir_all(&root).unwrap();
+        fs::write(root.join("work.txt"), "saved").unwrap();
+        let mut state = SessionState::new(root.clone(), root.clone(), String::new(), "recover".into(), "goal".into(), ProjectMemory::default());
+        state.pending_external = Some(PendingAction {
+            id: 4, tool: "write_file".into(), args: json!({"path":"work.txt","content":"saved"}),
+        });
+        state.recover();
+        assert_eq!(state.last_write_id, Some(4));
+        assert!(state.valid_evidence_ids.contains(&4));
+        assert!(state.uncertain_ops.is_empty());
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
