@@ -104,20 +104,108 @@ pub fn project_write(root: &Path, p: &Value) -> R<()> {
 /// Deletes a project and its managed folder `workspaces/<id>`. Its chats stay, without a project. A folder on this
 /// computer is never touched.
 pub fn project_delete(root: &Path, id: &str) -> R<()> {
+    let has_migration_backup = read(root, PROJECTS, id).is_ok_and(|p| p["migration_backup"] == true);
     delete(root, PROJECTS, id)?;
     for mut c in all(root, CHATS, None).into_iter().filter(|c| c["project"] == id) {
         c.as_object_mut().unwrap().remove("project");
         write(root, CHATS, &c)?;
     }
+    if has_migration_backup { return Ok(()); }
     match std::fs::remove_dir_all(root.join("workspaces").join(id)) {
         Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(io(e)),
         _ => Ok(()),
     }
 }
 
+const PROJECT_SETTINGS: &str = "settings";
+const PROJECT_ROOT_ID: &str = "projectroot";
+static PROVISION: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+fn provision(root: &Path, request: &Value) -> R<Value> {
+    let _guard = PROVISION.lock().unwrap_or_else(|poison| poison.into_inner());
+    let id = request["id"].as_str().unwrap_or_default();
+    let mut project = read(root, PROJECTS, id)?;
+    if let Some(folder) = project["folder"].as_str().filter(|f| !f.is_empty()) {
+        let path = crate::sandbox::project_folder(root, id, folder)?;
+        return Ok(json!({"folder": path}));
+    }
+    let settings = read(root, PROJECT_SETTINGS, PROJECT_ROOT_ID)?;
+    let base = crate::sandbox::real_folder(root, settings["folder"].as_str().unwrap_or_default())?;
+    let name = request["name"].as_str().unwrap_or_else(|| project["name"].as_str().unwrap_or("project"));
+    let slug: String = name.chars().map(|c| if c.is_ascii_alphanumeric() { c.to_ascii_lowercase() } else { '-' }).take(48).collect();
+    let destination = base.join(format!("{}-{id}", slug.trim_matches('-')));
+    let source = root.join("workspaces").join(id);
+    let _source = crate::sandbox::Busy::run(&crate::sandbox::lock_key(&source))?;
+    let source_exists = std::fs::symlink_metadata(&source).is_ok();
+    if source_exists && request["migrate"] != true {
+        return Err(("409 Conflict", format!("Existing workspace {}. Confirm migration to {}. The original will be retained.", source.display(), destination.display())));
+    }
+    std::fs::create_dir(&destination).map_err(io)?;
+    let result = (|| {
+        if source_exists {
+            copy_workspace(&source, &destination).map_err(io)?;
+        }
+        project["folder"] = destination.to_string_lossy().into();
+        project["migration_backup"] = source_exists.into();
+        project_write(root, &project)?;
+        Ok(json!({"folder": destination, "backup": source_exists.then_some(source)}))
+    })();
+    // After a save error, the rename may already have happened. Preserve the
+    // destination whenever the published project record points to it.
+    if result.is_err() && !read(root, PROJECTS, id).is_ok_and(|p| p["folder"] == project["folder"]) {
+        let _ = std::fs::remove_dir_all(&destination);
+    }
+    result
+}
+
+fn copy_workspace(source: &Path, destination: &Path) -> std::io::Result<()> {
+    if !std::fs::symlink_metadata(source)?.file_type().is_dir() {
+        return Err(std::io::Error::other("workspace is not a real directory"));
+    }
+    for entry in std::fs::read_dir(source)? {
+        let entry = entry?;
+        let target = destination.join(entry.file_name());
+        let kind = entry.file_type()?;
+        if kind.is_dir() {
+            std::fs::create_dir(&target)?;
+            copy_workspace(&entry.path(), &target)?;
+        } else if kind.is_file() {
+            let from = entry.path();
+            let before = entry.metadata()?.len();
+            if std::fs::copy(&from, &target)? != before || std::fs::metadata(&from)?.len() != before {
+                return Err(std::io::Error::other("workspace changed during copy"));
+            }
+            std::fs::File::open(&target)?.sync_all()?;
+            verify_copy(&from, &target)?;
+        } else {
+            return Err(std::io::Error::other("migration refuses links and special files"));
+        }
+    }
+    #[cfg(unix)]
+    std::fs::File::open(destination)?.sync_all()?;
+    Ok(())
+}
+
+fn verify_copy(source: &Path, target: &Path) -> std::io::Result<()> {
+    use std::io::{BufRead, BufReader};
+    let mut a = BufReader::new(std::fs::File::open(source)?);
+    let mut b = BufReader::new(std::fs::File::open(target)?);
+    loop {
+        let left = a.fill_buf()?;
+        let right = b.fill_buf()?;
+        let n = left.len().min(right.len());
+        if left[..n] != right[..n] || (n == 0 && left.len() != right.len()) {
+            return Err(std::io::Error::other("migration copy does not match the original"));
+        }
+        if n == 0 { return Ok(()); }
+        a.consume(n);
+        b.consume(n);
+    }
+}
+
 /// A route this module answers.
 pub fn route(method: &str, route: &str) -> bool {
-    matches!((method, route), ("GET", "/api/chats" | "/api/chat" | "/api/projects") | ("POST", "/api/chat" | "/api/chat/delete" | "/api/project" | "/api/project/delete"))
+    matches!((method, route), ("GET", "/api/chats" | "/api/chat" | "/api/projects" | "/api/project-root") | ("POST", "/api/chat" | "/api/chat/delete" | "/api/project" | "/api/project/delete" | "/api/project-root" | "/api/project/provision"))
 }
 
 /// Answers one request (the caller has checked who may ask): status and JSON body.
@@ -132,6 +220,17 @@ pub fn answer(root: &Path, method: &str, path: &str, body: &[u8]) -> (&'static s
         ("POST", "/api/chat") => write(root, CHATS, &v).map(ok),
         ("POST", "/api/chat/delete") => delete(root, CHATS, id).map(ok),
         ("GET", "/api/projects") => Ok(json!({"projects": projects(root)})),
+        ("GET", "/api/project-root") => match read(root, PROJECT_SETTINGS, PROJECT_ROOT_ID) {
+            Err(("404 Not Found", _)) => Ok(json!({"folder": null, "suggestion": std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" }).map(|h| PathBuf::from(h).join("RustingStrata").join("Projetos"))})),
+            result => result,
+        },
+        ("POST", "/api/project-root") if v["confirmed"] == true => crate::sandbox::create_project_base(root, v["folder"].as_str().unwrap_or_default())
+            .and_then(|folder| {
+                let settings = json!({"id": PROJECT_ROOT_ID, "folder": folder});
+                write(root, PROJECT_SETTINGS, &settings)?;
+                Ok(settings)
+            }),
+        ("POST", "/api/project/provision") => provision(root, &v),
         ("POST", "/api/project") => project_write(root, &v).map(ok),
         ("POST", "/api/project/delete") => project_delete(root, id).map(ok),
         _ => Err(("404 Not Found", "no such route".into())),
@@ -142,6 +241,27 @@ pub fn answer(root: &Path, method: &str, path: &str, body: &[u8]) -> (&'static s
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn migration_requires_confirmation_retains_source_and_is_idempotent() {
+        let base = std::env::temp_dir().join(format!("strata-migration-{}", std::process::id()));
+        let root = base.join("store");
+        let projects = base.join("projects");
+        let source = root.join("workspaces/proj0001");
+        std::fs::create_dir_all(&projects).unwrap();
+        std::fs::create_dir_all(&source).unwrap();
+        std::fs::write(source.join("game.js"), "existing").unwrap();
+        write(&root, PROJECT_SETTINGS, &json!({"id": PROJECT_ROOT_ID, "folder": projects})).unwrap();
+        project_write(&root, &json!({"id":"proj0001", "name":"Game"})).unwrap();
+        assert_eq!(provision(&root, &json!({"id":"proj0001"})).unwrap_err().0, "409 Conflict");
+        let result = provision(&root, &json!({"id":"proj0001", "migrate":true})).unwrap();
+        let dest = Path::new(result["folder"].as_str().unwrap());
+        assert_eq!(std::fs::read_to_string(dest.join("game.js")).unwrap(), "existing");
+        assert_eq!(provision(&root, &json!({"id":"proj0001"})).unwrap()["folder"], result["folder"]);
+        project_delete(&root, "proj0001").unwrap();
+        assert!(source.join("game.js").exists() && dest.join("game.js").exists());
+        std::fs::remove_dir_all(base).unwrap();
+    }
 
     #[test]
     fn store_round_trip() {

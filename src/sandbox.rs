@@ -114,6 +114,24 @@ pub fn real_folder(root: &Path, f: &str) -> R<PathBuf> {
     if !Path::new(f).is_absolute() { return bad("folder must be a full path"); }
     let c = std::fs::canonicalize(f).or_else(|_| bad("no such folder"))?;
     if !c.is_dir() { return bad("not a folder"); }
+    validate_folder(root, c)
+}
+
+pub(crate) fn create_project_base(root: &Path, f: &str) -> R<PathBuf> {
+    let path = Path::new(f);
+    if !path.is_absolute() || path.components().any(|c| matches!(c, std::path::Component::ParentDir)) {
+        return bad("folder must be a full path without parent components");
+    }
+    let ancestor = path.ancestors().find(|p| std::fs::symlink_metadata(p).is_ok())
+        .ok_or_else(|| ("400 Bad Request", "no existing parent folder".into()))?;
+    let canonical = std::fs::canonicalize(ancestor).or_else(|_| bad("invalid parent folder"))?;
+    let candidate = canonical.join(path.strip_prefix(ancestor).unwrap());
+    let candidate = validate_folder(root, candidate)?;
+    std::fs::create_dir_all(&candidate).or_else(|_| bad("could not create the project root"))?;
+    real_folder(root, candidate.to_str().unwrap_or_default())
+}
+
+fn validate_folder(root: &Path, c: PathBuf) -> R<PathBuf> {
     if c.parent().is_none() { return bad("the disk root cannot be a project folder"); }
     let home = std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" }).and_then(|h| std::fs::canonicalize(h).ok());
     if let Some(h) = &home {
@@ -136,7 +154,7 @@ pub fn real_folder(root: &Path, f: &str) -> R<PathBuf> {
 
 /// The key of folder `ws` in [`BUSY`]: its full path with links resolved, so two names of one folder share one lock.
 /// A folder not made yet: the nearest folder above it that exists, resolved, and the rest as it is.
-fn lock_key(ws: &Path) -> String {
+pub(crate) fn lock_key(ws: &Path) -> String {
     let ws = std::path::absolute(ws).unwrap_or_else(|_| ws.to_path_buf());
     let mut rest = Vec::new();
     for a in ws.ancestors() {
