@@ -1271,13 +1271,14 @@ async function projCmd(a) {
 // agent when tools are enabled. Questions and explicit chat loops stay in chat.
 function developmentRequest(text) {
   const normalized = text.normalize('NFD').replace(/[\u0300-\u036f]/g, '').trim().toLowerCase();
+  if (normalized.endsWith('?') || /\b(?:um resumo|uma explicacao|a summary|an explanation)\b/.test(normalized)) return false;
   return /^(?:(?:por favor|please)\s*[,!]?\s*)?(?:implemente|corrija|adicione|altere|refatore|desenvolva|melhore|atualize|crie|implement|fix|add|change|refactor|build|improve|update|create)\b/.test(normalized);
 }
 async function startProjectJob(chat, project, prompt) {
   const jobId = chatId();
   const task = sysJoin(project.system, sysJoin(chat.system, prompt));
   const request = { action: 'start', id: jobId, project: project.id, task,
-    run_checks: store.get('agent.sandbox-checks', false) === true };
+    run_checks: store.get('agent.sandbox-checks', '') === '1' };
   try {
     if (!await provisionProject(project, project.name)) return false;
     await api('/api/agent/jobs', request);
@@ -1297,8 +1298,8 @@ function projectJobs(project) {
   const box = el('div', 'srv');
   const head = el('header'); head.append(el('b', '', 'Development tasks'));
   const checks = el('label');
-  const option = el('input'); option.type = 'checkbox'; option.checked = store.get('agent.sandbox-checks', false) === true;
-  option.onchange = () => store.set('agent.sandbox-checks', option.checked);
+  const option = el('input'); option.type = 'checkbox'; option.checked = store.get('agent.sandbox-checks', '') === '1';
+  option.onchange = () => store.set('agent.sandbox-checks', option.checked ? '1' : '');
   checks.append(option, document.createTextNode(' Allow isolated test commands for new tasks'));
   head.append(checks); box.append(head);
   const tasks = el('div'); box.append(tasks);
@@ -2935,6 +2936,14 @@ async function stats() {
   clearTimeout(statsTimer);
   let s = null;
   try { s = await api('/api/stats'); } catch {}
+  const chat = cur;
+  if (chat?.agentJob && !busy) {
+    try {
+      const { jobs } = await api('/api/agent/jobs');
+      const task = jobs.find(job => job.id === chat.agentJob);
+      if (cur === chat && task && !busy) status(task.status + ' · ' + task.message, task.status === 'blocked');
+    } catch (_) { /* Preserve chat status if the server is offline. */ }
+  }
   clearTimeout(statsTimer);   // another call may have set one while this one waited
   statsTimer = setTimeout(stats, document.hidden ? 10000 : s?.busy || s?.loading ? 700 : 2500);
   const firstStats = !lastStats;

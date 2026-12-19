@@ -280,6 +280,31 @@ def supervise(api, path, state, poll, max_recoveries, timeout=0, stall_seconds=1
             raise RuntimeError(f"Fase desconhecida: {phase}")
 
 
+
+def follow_rustingstrata_job(binary, url, job_id, poll, timeout):
+    """Observe a server job without starting an OpenCode writer for its project."""
+    deadline = time.monotonic() + timeout if timeout else None
+    reported = None
+    while deadline is None or time.monotonic() < deadline:
+        query = subprocess.run(
+            [binary, "agent-jobs", "--url", url, "list"],
+            check=True, capture_output=True, text=True, timeout=35,
+        )
+        jobs = json.loads(query.stdout)["jobs"]
+        job = next((item for item in jobs if item["id"] == job_id), None)
+        if job is None:
+            raise RuntimeError(f"Tarefa não encontrada: {job_id}")
+        current = (job["status"], job["message"])
+        if current != reported:
+            print(f"{current[0]} · {current[1]}", flush=True)
+            reported = current
+        if job["status"] == "completed":
+            return
+        if job["status"] in {"paused", "blocked", "cancelled"}:
+            raise RuntimeError(f"Tarefa {job_id} ficou em {job['status']}. Consulte o servidor.")
+        time.sleep(poll)
+    raise RuntimeError(f"Tempo de acompanhamento esgotado para {job_id}.")
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--url", default="http://127.0.0.1:4096")
@@ -287,6 +312,9 @@ def main():
     group = parser.add_mutually_exclusive_group()
     group.add_argument("--task", help="Inicia uma tarefa nova")
     group.add_argument("--session", help="Supervisiona uma sessão existente")
+    group.add_argument("--server-job", help="Acompanha tarefa persistente do RustingStrata sem criar sessão de edição OpenCode")
+    parser.add_argument("--rustingstrata-url", default="http://127.0.0.1:8080")
+    parser.add_argument("--rustingstrata-bin", default="rustingstrata")
     parser.add_argument("--state", type=Path, help="Arquivo de estado persistente")
     parser.add_argument("--max-recoveries", type=int, default=2)
     parser.add_argument("--poll", type=float, default=2)
@@ -296,6 +324,9 @@ def main():
     args = parser.parse_args()
     if args.poll <= 0 or args.max_recoveries < 0 or args.timeout < 0 or args.stall_seconds < 0:
         parser.error("Intervalos e limites inválidos.")
+    if args.server_job:
+        follow_rustingstrata_job(args.rustingstrata_bin, args.rustingstrata_url, args.server_job, args.poll, args.timeout)
+        return
     directory = str(Path(args.directory).resolve())
     digest = hashlib.sha256(directory.encode()).hexdigest()[:20]
     root = Path(os.environ.get("XDG_STATE_HOME", Path.home() / ".local/state"))
