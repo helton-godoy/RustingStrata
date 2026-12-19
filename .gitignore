@@ -25,6 +25,7 @@ bench/gtx1650/scripts/hw_ceiling_probe
 *.p12
 *.pfx
 *.gguf
+!tests/fixtures/*.gguf
 *.safetensors
 *.pt
 *.pth

@@ -166,7 +166,7 @@ settings: ctx 32768, kv q8, chunk 2048 (calibration), mtp 1 (preset), short 32 (
   text can differ from the CPU reference at a near tie.
 - DeepSeek, GLM, Hy4, Inkling 2, Kolibri and Gemma 4 ignore `--fast-cpu`. Models with multiple PLE layers and
   SenseNova-Loop (`sensenova_loop`) prefill token by token.
-- Q1_0, PQ2_0, Q8_1, Q8_K and MXFP4 files run only on the CPU. PTQ1_0 weights (Ternary Bonsai from PrismML) are copied
+- Q1_0, PQ2_0, Q8_1 and Q8_K files run only on the CPU, MXFP4 files on the CPU and Vulkan. PTQ1_0 weights (Ternary Bonsai from PrismML) are copied
   at load: 34/28 of the file's size in RAM, 6.3 GB for the 27B.
 - `--ple`: a model file with no table (`per_layer_token_embd.weight`, a `-noPLE` file) takes the one `.gguf` next to
   it whose name has `PLE` in it. With none or several, the load stops and asks for `--ple`. The flag also names the
@@ -243,8 +243,9 @@ settings: ctx 32768, kv q8, chunk 2048 (calibration), mtp 1 (preset), short 32 (
 
 `STRATA_KV_HOST=all` keeps the KV cache of every attention layer in host RAM instead of VRAM, and the VRAM it frees
 holds expert slots. `STRATA_KV_HOST=N` moves the layers from block N on, counted from 0 (`0` is the same as `all`).
-Any other value, such as `ALL`, a negative number or a block past the last, moves nothing. CUDA and HIP pin the
-memory and map it into the device address space. Vulkan allocates the cache in host-visible memory instead (GTT
+Any other value, such as `ALL`, a negative number or a block past the last, moves nothing. The `--kv-host all` and
+`--kv-host N` flags override this variable for the current model. CUDA and HIP pin the memory and map it into the device address space.
+Vulkan allocates the cache in host-visible memory instead (GTT
 on a discrete AMD card), which the GPU reads over PCIe; there is no CPU decode attention on Vulkan, so every layer
 decodes on the GPU over the host-backed cache — sparse layers reading only the rows they attend to, dense layers
 the whole cache each token.
@@ -297,7 +298,7 @@ overrides both. Decoding is greedy when the GGUF sets no `general.sampling.temp`
 `STRATA_VERBOSE=1` a line says so), and with `--temp 0`. A bare `serve` on a model whose GGUF sets `temp` (Qwen4's sets
 1.0, `top_k` 20 and `top_p` 0.95) samples at that temperature instead of greedily, and so skips the GPU's greedy decode
 step. The models with their own decoder (`gemma4`, `glm5-next`, `deepseek41`, `hy_v4_flash`, `kolibri1`,
-`gigachat4`, `raon1`, `nemochonk`) stay greedy and ignore these settings; Inkling 2 uses them. The
+`gigachat4`, `raon1`) stay greedy and ignore these settings; Inkling 2 and NemoChonk Nano use them. The
 penalties and DRY also need a temperature above 0. They count only the tokens of the reply, and not inside a tool
 call.
 
@@ -469,8 +470,10 @@ temp = 0.85
 - A chat request whose `model` is a section name loads that model with its flags; the models folder is offered too. The
   router's models come first in `/v1/models`, under their aliases.
 - `model` is a path relative to the router file's folder, or a Hugging Face `owner/repo/file.gguf` or `owner/repo:TAG`.
-  A file that is not on disk is downloaded into the models folder at startup, before the server listens. Two sections
-  cannot load the same file.
+  A file that is not on disk is downloaded into the models folder at startup, before the server listens.
+- Several sections can name the same file. For example, `[precise]` and `[creative]` can both set `model = "a.gguf"`
+  with different `temp` values. Switching section names reloads the model with the chosen settings. Loading by path
+  without a section name uses the first matching section in file order.
 - A section's flags replace the shared ones for that model; flags on the command line win over both. A sampling flag
   (`temp`, `top_k`, ...) set in the file or on the command line also wins over the same field of a chat request, for
   the file's models.
@@ -524,6 +527,7 @@ ANTHROPIC_BASE_URL=http://127.0.0.1:8080 ANTHROPIC_API_KEY=secret ANTHROPIC_MODE
 | `POST /v1/messages/count_tokens` | Token count of a Messages request. |
 | `GET /props` | As llama-server: `default_generation_settings.n_ctx`, `n_ctx_train`, `model_alias`, `total_slots`. |
 | `POST /tokenize`, `POST /detokenize` | As llama-server. |
+| `GET /slots` | Live GPU slots. During a request, `n_prompt_tokens` is the full prompt size and `n_prompt_tokens_processed` advances during prefill. Both reset to zero when idle. Customer keys see only their own slots. |
 | `POST /slots/0?action=save` | Also `restore` and `erase`. See [Slot save and restore](#slot-save-and-restore). |
 | `POST /v1/vram` | See [Lend VRAM](#lend-vram). |
 | `POST /api/load` | See [Chat page](#chat-page). |
@@ -735,7 +739,7 @@ Experts that do not fit in VRAM are read from the GGUF through the page cache.
 | `STRATA_PRELOAD_PLE=1` | Reads a separate PLE n-gram table shard sequentially into the evictable OS page cache in the background when the model and the table fit in RAM with 4 GB to spare, so decode does not wait on the drive for table rows. |
 | `STRATA_DIRECT_ROWS` | `1` reads n-gram table rows with `O_DIRECT` on any file system, `0` never. |
 | `STRATA_HUGEPAGE=1` | Asks for huge pages on the model map. |
-| `STRATA_KV_HOST=all`, `STRATA_KV_HOST=N` | The KV cache in host RAM: every attention layer, or those from block N on (counted from 0). CUDA, HIP and Vulkan (GPU reads over PCIe; no CPU decode attention). See [KV cache in host RAM](#kv-cache-in-host-ram). |
+| `STRATA_KV_HOST=all`, `STRATA_KV_HOST=N` | The KV cache in host RAM: every attention layer, or those from block N on (counted from 0). CUDA, HIP and Vulkan (GPU reads over PCIe; no CPU decode attention). The `--kv-host` flag overrides it. See [KV cache in host RAM](#kv-cache-in-host-ram). |
 | `STRATA_HA_THREADS=N` | Threads of the CPU decode attention over a host-RAM KV cache. Default: every logical core. |
 | `STRATA_HA_NO_STAGE=1` | Prefill reads a host-RAM KV cache over PCIe instead of a VRAM copy. |
 | `STRATA_HA_MAILBOX=1` | The CPU attention waits on a spinning thread instead of a stream host function (measured the same). |

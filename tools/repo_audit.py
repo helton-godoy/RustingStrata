@@ -116,13 +116,18 @@ def audit_repo(verbose: bool = False) -> list[str]:
         ):
             errors.append(f"forbidden env file tracked: {rel}")
 
-        if full.suffix.lower() in FORBIDDEN_EXTS:
+        size = full.stat().st_size
+        is_small_test_gguf = (
+            full.suffix.lower() == ".gguf"
+            and rel.startswith("tests/fixtures/")
+            and size <= 1 * 1024 * 1024
+        )
+        if full.suffix.lower() in FORBIDDEN_EXTS and not is_small_test_gguf:
             errors.append(f"forbidden binary/secret extension tracked: {rel}")
 
         if any(rel.startswith(p) for p in FORBIDDEN_PREFIXES):
             errors.append(f"tracked file inside ignored/local path prefix: {rel}")
 
-        size = full.stat().st_size
         if size > MAX_FILE_BYTES:
             errors.append(f"tracked file exceeds 10 MiB ({size} bytes): {rel}")
 

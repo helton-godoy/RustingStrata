@@ -100,10 +100,14 @@ const SPV: &[(&str, &[u8])] = &[
     ("swiglu_clamp", include_bytes!("spv/swiglu_clamp.spv")),
     ("relu_sqr", include_bytes!("spv/relu_sqr.spv")),
     ("nemo_gdp", include_bytes!("spv/nemo_gdp.spv")),
+    ("nemo_conv_chunk", include_bytes!("spv/nemo_conv_chunk.spv")),
+    ("nemo_gdp_scan", include_bytes!("spv/nemo_gdp_scan.spv")),
+    ("nemo_gdp_norm", include_bytes!("spv/nemo_gdp_norm.spv")),
     ("nemo_read", include_bytes!("spv/nemo_read.spv")),
     ("nemo_write", include_bytes!("spv/nemo_write.spv")),
     ("nemo_kv", include_bytes!("spv/nemo_kv.spv")),
     ("nemo_attn", include_bytes!("spv/nemo_attn.spv")),
+    ("nemo_attn_chunk", include_bytes!("spv/nemo_attn_chunk.spv")),
     // quant_xq under another name, so that it gets no barrier inside a batch: its output is read after the batch.
     ("swiglu_q", include_bytes!("spv/quant_xq.spv")),
     ("topk_rows", include_bytes!("spv/topk_rows.spv")),
@@ -227,6 +231,8 @@ struct Inner {
     tsem: vk::Semaphore,
     mem: vk::PhysicalDeviceMemoryProperties,
     budget: bool,
+    /// Resolve the amdgpu card once, then read its counters on each memory query.
+    drm: Option<std::path::PathBuf>,
     /// Device-local bytes freed in the last second: RADV's budget counts them as used until the kernel releases them
     /// (up to half a second later, measured on gfx1201), so `mem_info` adds them back, as the HIP backend does.
     freed: crate::hip::RecentFrees,
@@ -672,7 +678,10 @@ impl Vk {
         let delta_sg = if intel && has_sg(16) { 16 } else { 32 };  // Intel Xe spills at SIMD32 (as llama.cpp's gated delta net scan notes)
         let delta_nc = if intel { 2 } else { 4 };  // Intel: 128 GRF per lane at SIMD32
         let gqa1 = rcp_d && drv.driver_id != vk::DriverId::MESA_RADV && std::env::var_os("STRATA_ATT_GQA_MIN").is_none();
-        let inner = Inner { _entry: entry, instance, pd, dev, queue, tq, qfs: [qf, tf.unwrap_or(qf)], csem, tsem, mem, budget, freed: Default::default(), margin: Default::default(), igpu, gfx11, wave64, request_sg, rcp_d, delta_nc, mm, mm_sg, delta_sg, gemv_wgs, fp64, gqa1, coop, dp_tile, coop_i8, dp4, amd_coherent, amd_plain, cr, llama: crate::cuda::llama_numerics() as u32, kv_k_mode, kv_v_mode, smem_limit, ts_period, stats, layout, st: Mutex::new(st) };
+        let drm = if cfg!(target_os = "linux") && dev_props.vendor_id == 0x1002 && dev_props.device_type == vk::PhysicalDeviceType::DISCRETE_GPU {
+            drm_device(dev_props.vendor_id, dev_props.device_id, std::path::Path::new("/sys/class/drm"))
+        } else { None };
+        let inner = Inner { _entry: entry, instance, pd, dev, queue, tq, qfs: [qf, tf.unwrap_or(qf)], csem, tsem, mem, budget, drm, freed: Default::default(), margin: Default::default(), igpu, gfx11, wave64, request_sg, rcp_d, delta_nc, mm, mm_sg, delta_sg, gemv_wgs, fp64, gqa1, coop, dp_tile, coop_i8, dp4, amd_coherent, amd_plain, cr, llama: crate::cuda::llama_numerics() as u32, kv_k_mode, kv_v_mode, smem_limit, ts_period, stats, layout, st: Mutex::new(st) };
         let staging = inner.buffer(STAGING, HOST)?;
         let map = unsafe { inner.dev.map_memory(staging.1, 0, vk::WHOLE_SIZE, vk::MemoryMapFlags::empty()) };
         let mut st = inner.st();
@@ -1289,6 +1298,31 @@ fn gemv_cols(llama: u32, ty: GgmlType, cols: usize) -> anyhow::Result<u32> {
     Ok(cols as u32)
 }
 
+/// A card can have several DRM entries pointing to one PCI directory.
+/// Fall back to the Vulkan budget when multiple cards have the same IDs.
+fn drm_device(vendor: u32, device: u32, root: &std::path::Path) -> Option<std::path::PathBuf> {
+    let hex = |p: std::path::PathBuf| std::fs::read_to_string(p).ok().and_then(|s| u32::from_str_radix(s.trim().trim_start_matches("0x"), 16).ok());
+    let mut found = None;
+    let mut seen: Vec<std::path::PathBuf> = Vec::new();
+    for e in std::fs::read_dir(root).ok()?.flatten() {
+        let dev = e.path().join("device");
+        if hex(dev.join("vendor")) != Some(vendor) || hex(dev.join("device")) != Some(device) { continue }
+        let pci = std::fs::canonicalize(&dev).ok()?;
+        if seen.contains(&pci) { continue }
+        seen.push(pci.clone());
+        if drm_free(&pci).is_none() { continue }
+        if found.is_some() { return None }
+        found = Some(pci);
+    }
+    found
+}
+
+fn drm_free(dev: &std::path::Path) -> Option<usize> {
+    let dec = |p: std::path::PathBuf| std::fs::read_to_string(p).ok().and_then(|s| s.trim().parse::<usize>().ok());
+    let total = dec(dev.join("mem_info_vram_total"))?;
+    Some(total.saturating_sub(dec(dev.join("mem_info_vram_used"))?))
+}
+
 #[allow(unused_variables)]
 impl Backend for Vk {
     fn name(&self) -> &'static str { "vulkan" }
@@ -1439,7 +1473,8 @@ impl Backend for Vk {
         Ok(())
     }
 
-    /// Free from `VK_EXT_memory_budget` when the driver has it, else the heap size less this backend's buffers.
+    /// Free from the kernel's counters when a discrete card matches one in sysfs (`drm_free`), else from
+    /// `VK_EXT_memory_budget` when the driver has it, else the heap size less this backend's buffers.
     /// On an iGPU (e.g. AMD Radeon 890M), `Inner::buffer` falls back from the small BIOS DEVICE_LOCAL carveout to the
     /// unified HOST (GTT) heap, so sum all unique DEVICE+HOST heaps and cap `free` by available host RAM to avoid OOM.
     fn mem_info(&self) -> anyhow::Result<(usize, usize)> {
@@ -1451,15 +1486,19 @@ impl Backend for Vk {
         };
         anyhow::ensure!(!heaps.is_empty(), "no device-local heap");
         let total: usize = heaps.iter().map(|&h| m.memory_heaps[h].size as usize).fold(0usize, usize::saturating_add);
+        let add_freed = if crate::backend::margin_floor() { self.0.freed.sum_at(std::time::Instant::now()) } else { 0 };
+        // The iGPU's sysfs figure is the BIOS carve-out, not its free space (that is GTT), so it keeps the budget path.
         let free = if !self.0.budget {
             total.saturating_sub(self.0.st().bufs.values().map(|b| b.1).sum())
+        } else if let Some(f) = self.0.drm.as_deref().and_then(drm_free) {
+            f.saturating_add(add_freed)
         } else {
             let mut b = vk::PhysicalDeviceMemoryBudgetPropertiesEXT::default();
             let mut p = vk::PhysicalDeviceMemoryProperties2::default().push_next(&mut b);
             unsafe { self.0.instance.get_physical_device_memory_properties2(self.0.pd, &mut p) };
             let _ = p;
             heaps.iter().map(|&h| b.heap_budget[h].saturating_sub(b.heap_usage[h]) as usize).fold(0usize, usize::saturating_add)
-                .saturating_add(if crate::backend::margin_floor() { self.0.freed.sum_at(std::time::Instant::now()) } else { 0 })
+                .saturating_add(add_freed)
         };
         let free = if self.0.igpu {
             let capped = crate::memory::available_ram().map_or(free, |avail| free.min(avail as usize));
@@ -1745,11 +1784,28 @@ impl Backend for Vk {
         anyhow::ensure!(n <= 2048 && hd <= 256, "nemo_attn: {n} keys of {hd} are over the kernel's limits");
         self.run("nemo_attn", &[], [nh, 1, 1], &[&q, &kc, &vc, &o, &(n as u32), &(hd as u32), &scale])
     }
+    fn nemo_attn_chunk(&self, q: u64, kc: u64, vc: u64, o: u64, p0: usize, nt: usize, nh: usize, hd: usize, scale: f32) -> anyhow::Result<()> {
+        anyhow::ensure!(p0 + nt <= 2048 && hd <= 256, "nemo_attn_chunk: {} keys of {hd} are over the kernel's limits", p0 + nt);
+        self.run("nemo_attn_chunk", &[], [nh, nt, 1], &[&q, &kc, &vc, &o, &(p0 as u32), &(nh as u32), &(hd as u32), &scale])
+    }
     fn nemo_gdp(&self, mixed: u64, al: u64, be: u64, gt: u64, dtb: u64, a: u64, norm: u64, s: u64, o: u64,
                 h: usize, dk: usize, dv: usize, r: usize, scale: f32, eps: f32, dmin: Option<f32>) -> anyhow::Result<()> {
         anyhow::ensure!(dk <= 128 && dv <= 64 && r <= 3, "nemo_gdp: shape {dk} x {dv} x {r} is over the kernel's limits");
         self.run("nemo_gdp", &[], [h, 1, 1], &[&mixed, &al, &be, &gt, &dtb, &a, &norm, &s, &o,
                  &(h as u32), &(dk as u32), &(dv as u32), &(r as u32), &scale, &eps, &dmin.unwrap_or(0.0), &(dmin.is_some() as u32)])
+    }
+    fn nemo_conv_chunk(&self, qkv: u64, st: u64, w: u64, y: u64, ch: usize, nt: usize, nn: usize) -> anyhow::Result<()> {
+        self.run("nemo_conv_chunk", &[], [ch.div_ceil(128), nt, 1], &[&qkv, &st, &w, &y, &(ch as u32), &(nt as u32), &(nn as u32), &0u32])
+    }
+    fn nemo_conv_state(&self, qkv: u64, st: u64, ch: usize, nt: usize) -> anyhow::Result<()> {
+        self.run("nemo_conv_chunk", &[], [ch.div_ceil(128), 1, 1], &[&qkv, &st, &0u64, &0u64, &(ch as u32), &(nt as u32), &0u32, &1u32])
+    }
+    fn nemo_gdp_scan(&self, mixed: u64, al: u64, be: u64, gt: u64, dtb: u64, a: u64, norm: u64, s: u64, o: u64,
+                     h: usize, dk: usize, dv: usize, r: usize, nt: usize, ch: usize, scale: f32, eps: f32, dmin: Option<f32>) -> anyhow::Result<()> {
+        anyhow::ensure!(dk == 128 && dv <= 64 && dv % 4 == 0 && r == 3, "nemo_gdp_scan: shape {dk} x {dv} x {r} is not the kernel's (128 x 4k x 3)");
+        self.run("nemo_gdp_scan", &[], [h * dv / 4, 1, 1], &[&mixed, &al, &be, &gt, &dtb, &a, &s, &o,
+                 &(h as u32), &(dv as u32), &(nt as u32), &(ch as u32), &scale, &dmin.unwrap_or(0.0), &(dmin.is_some() as u32)])?;
+        self.run("nemo_gdp_norm", &[], [h, nt, 1], &[&o, &norm, &(h as u32), &(dv as u32), &eps])
     }
     fn swiglu_clamp(&self, g: u64, u: u64, n: usize, lim: f32) -> anyhow::Result<()> { self.run("swiglu_clamp", &[], [n.div_ceil(256), 1, 1], &[&g, &u, &(n as u32), &lim]) }
     fn situ(&self, y: u64, n: usize, rows: usize, scale: u64, beta: f32, lb: f32) -> anyhow::Result<()> {
@@ -2204,6 +2260,48 @@ mod tests {
             heap_index: 1,
         };
         assert_eq!(igpu_heaps(&m), vec![0, 1]);
+    }
+
+    #[test]
+    fn drm_free_reads_the_matching_cards_sysfs_counters() {
+        let root = std::env::temp_dir().join(format!("strata-drm-free-{}", std::process::id()));
+        // A card with other IDs next to a matching one.
+        for (card, vendor, device) in [("card0", "0x8086", "0x4680"), ("card2", "0x1002", "0x66a0")] {
+            let dev = root.join(card).join("device");
+            std::fs::create_dir_all(&dev).unwrap();
+            std::fs::write(dev.join("vendor"), format!("{vendor}\n")).unwrap();
+            std::fs::write(dev.join("device"), format!("{device}\n")).unwrap();
+        }
+        let matched = root.join("card2").join("device");
+        std::fs::write(matched.join("mem_info_vram_total"), "34342961152\n").unwrap();
+        std::fs::write(matched.join("mem_info_vram_used"), "26446422016\n").unwrap();
+        // The render node of the same card: its device/ is a symlink to the same PCI directory.
+        #[cfg(unix)]
+        {
+            let rn = root.join("renderD129").join("device");
+            std::fs::create_dir_all(rn.parent().unwrap()).unwrap();
+            std::os::unix::fs::symlink(matched, rn).unwrap();
+        }
+        // The same IDs on a card with no counters: found first or not, it must not spoil the match.
+        let bare = root.join("card3").join("device");
+        std::fs::create_dir_all(&bare).unwrap();
+        std::fs::write(bare.join("vendor"), "0x1002\n").unwrap();
+        std::fs::write(bare.join("device"), "0x66a0\n").unwrap();
+        let dev = drm_device(0x1002, 0x66a0, &root).unwrap();
+        assert_eq!(drm_free(&dev), Some(34342961152 - 26446422016));
+        std::fs::write(dev.join("mem_info_vram_used"), "34342961150").unwrap();
+        assert_eq!(drm_free(&dev), Some(2));
+        assert_eq!(drm_device(0x1002, 0x4680, &root), None, "no card carries both IDs");
+        assert_eq!(drm_device(0x9999, 0x66a0, &root), None, "no such card");
+        // A second card with the same IDs and counters: nothing says which one the device is — no guess.
+        let twin = root.join("card4").join("device");
+        std::fs::create_dir_all(&twin).unwrap();
+        std::fs::write(twin.join("vendor"), "0x1002\n").unwrap();
+        std::fs::write(twin.join("device"), "0x66a0\n").unwrap();
+        std::fs::write(twin.join("mem_info_vram_total"), "34342961152\n").unwrap();
+        std::fs::write(twin.join("mem_info_vram_used"), "10000000000\n").unwrap();
+        assert_eq!(drm_device(0x1002, 0x66a0, &root), None, "two identical cards: ambiguous");
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
