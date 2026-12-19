@@ -54,7 +54,28 @@ pub fn write(root: &Path, dir: &str, v: &Value) -> R<()> {
     static TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let seq = TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let tmp = f.with_extension(format!("{}.{seq}.tmp", std::process::id()));
-    std::fs::write(&tmp, v.to_string()).and_then(|_| std::fs::rename(&tmp, &f)).map_err(|e| { let _ = std::fs::remove_file(&tmp); io(e) })
+    let result = (|| {
+        use std::io::Write;
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let mut out = options.open(&tmp)?;
+        out.write_all(v.to_string().as_bytes())?;
+        out.sync_all()?;
+        drop(out);
+        std::fs::rename(&tmp, &f)?;
+        #[cfg(unix)]
+        std::fs::File::open(f.parent().unwrap())?.sync_all()?;
+        Ok(())
+    })();
+    result.map_err(|e| {
+        let _ = std::fs::remove_file(&tmp);
+        io(e)
+    })
 }
 
 pub fn delete(root: &Path, dir: &str, id: &str) -> R<()> {
@@ -132,6 +153,14 @@ mod tests {
         write(&root, CHATS, &a).unwrap();
         write(&root, CHATS, &b).unwrap();
         assert_eq!(read(&root, CHATS, "chat0001").unwrap(), a);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let permissions = std::fs::metadata(file(&root, CHATS, "chat0001").unwrap())
+                .unwrap()
+                .permissions();
+            assert_eq!(permissions.mode() & 0o777, 0o600);
+        }
         let (ia, ib) = (json!({"id": "chat0001", "title": "Old", "at": 1, "project": null}), json!({"id": "chat0002", "title": "New", "at": 2, "project": "proj0001"}));
         assert_eq!(list(&root, None), [ib.clone(), ia.clone()]);
         assert_eq!(list(&root, Some("bRASS")), [ia]);
