@@ -6,6 +6,8 @@ const vm = require('node:vm');
 
 const html = fs.readFileSync(path.join(__dirname, '../src/web/index.html'), 'utf8');
 const summarySource = html.slice(html.indexOf('function boundedSummaryInput('), html.indexOf('// Goal and loop bars'));
+const sendSource = html.slice(html.indexOf('async function send(text, auto)'), html.indexOf('// A new reply to the user message'));
+const policySource = html.slice(html.indexOf('const autoDue ='), html.indexOf('function ctxShow()'));
 const replySource = html.slice(html.indexOf('const RECOVERY_REQUEST ='), html.indexOf('// Runs one tool call'));
 const response = (finish, used, text) => new Response(
   'data: ' + JSON.stringify({
@@ -54,6 +56,70 @@ async function reproduce(used, finish = 'length', { compact = true, allowTools =
   await vm.runInContext('reply(false)', context);
   return {requests, chat};
 }
+
+test('ordinary send compacts a two-message chat at 81% without changing retention', async () => {
+  const chat = {nodes: [
+    {role: 'user', content: 'Improve the Turbo Racer visuals'},
+    {role: 'assistant', content: 'First revision. '.repeat(2000), used: 13192, finish: 'length'},
+  ]};
+  const original = chat.nodes.slice();
+  const settings = {
+    ackeep: {value: '2'}, acon: {checked: true}, model: {value: 'test'},
+    status: {classList: {contains: () => false}},
+    think: {options: [{value: 'off'}]}, acextra: {value: ''},
+  };
+  let summary;
+  let sent = 0;
+  const stub = () => {};
+  const context = vm.createContext({
+    cur: chat, lastStats: {ctx: 16384}, pendingImages: [],
+    $: (key) => settings[key] ?? {},
+    runSet: () => ({max_tokens: 8192}), acPct: () => 80,
+    ctxUse: () => ({used: 13192, ctx: 16384, pct: 100 * 13192 / 16384}),
+    path: () => chat.nodes, view: (msgs) => ({msgs, summary: ''}),
+    renderPreview: stub, projOf: stub, status: stub, save: stub,
+    add: (c, m) => { c.nodes.push(m); return m; },
+    reply: async (_, __, set, sum) => {
+      summary = {set, ...sum};
+      chat.nodes.push({role: 'assistant', compact: true, content: 'Verified pending plan'});
+    },
+    runs: async (request) => {
+      sent++;
+      assert.equal(chat.nodes.at(-2).compact, true);
+      assert.equal(request.content, 'Continue the visual review');
+      chat.nodes.push({role: 'assistant', content: 'Work resumed', finish: 'stop'});
+      return true;
+    },
+  });
+  vm.runInContext('let busy;\n' + policySource + summarySource + sendSource, context);
+  assert.equal(await vm.runInContext('send("Continue the visual review")', context), true);
+  assert.deepEqual(chat.nodes.slice(0, 2), original);
+  assert.equal(settings.ackeep.value, '2');
+  assert.equal(summary.bounded, true);
+  assert.equal(summary.before, 13192);
+  assert.equal(summary.set.max_tokens, 1024);
+  assert.equal(sent, 1);
+});
+
+test('automatic compaction keeps regular retention when older messages are available', async () => {
+  const before = html.indexOf('async function autoCompact()');
+  const after = html.indexOf('// Goal and loop bars', before);
+  const calls = [];
+  const context = vm.createContext({
+    ctxUse: () => ({used: 13192, ctx: 16384, pct: 81}),
+    $: () => ({checked: true}),
+    autoDue: () => true,
+    acPct: () => 80,
+    cur: {},
+    path: () => [{}, {}, {}, {}],
+    view: (msgs) => ({msgs}),
+    compactKeep: () => 2,
+    compact: async (_, options) => { calls.push(options.bounded); return true; },
+  });
+  vm.runInContext(html.slice(before, after), context);
+  assert.equal(await vm.runInContext('autoCompact()', context), true);
+  assert.deepEqual(calls, [false]);
+});
 
 test('full context compacts and starts a fresh round with tools enabled', async () => {
   const {requests, chat} = await reproduce(16384);

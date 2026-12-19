@@ -2491,9 +2491,12 @@ function boundedSummaryInput(msgs, sum) {
     + '\nEarlier summary: ' + clip(sum.previous || '', Math.floor(budget / 8))
     + '\nRecent transcript:\n' + clip(recent, limit, true);
 }
+function compactKeep() {
+  return Math.max(0, Math.floor(+$('ackeep').value || 0));
+}
 // Sums up the chat on the active path (`extra`: more instructions). Returns whether a summary was made.
 async function compact(extra = '', { bounded = false, set = runSet() } = {}) {
-  const p = path(cur), keep = bounded ? 0 : Math.max(0, Math.floor(+$('ackeep').value || 0));
+  const p = path(cur), keep = bounded ? 0 : compactKeep();
   if (busy) return false;
   if (!$('model').value) { status('Load a model first.', true); return false; }
   if (view(p).msgs.length <= keep) { status('Nothing to compact yet.'); return false; }
@@ -2508,7 +2511,11 @@ async function compact(extra = '', { bounded = false, set = runSet() } = {}) {
 async function autoCompact() {
   const usage = ctxUse();
   if (!autoDue(usage, $('acon').checked, acPct()) || path(cur).at(-1)?.compact) return true;
-  return compact('', { bounded: usage.ctx - usage.used < 1400 });
+  // A short chat can fill the window with just one large response. Preserve
+  // the retention preference and visible history, but summarize that history
+  // for this request when retaining every message would prevent compaction.
+  const keep = compactKeep();
+  return compact('', { bounded: usage.ctx - usage.used < 1400 || view(path(cur)).msgs.length <= keep });
 }
 // Goal and loop bars above the composer.
 let loop = null;   // the running /loop {prompt, count, every, round, max, at, timer, wake}; a reload ends it
