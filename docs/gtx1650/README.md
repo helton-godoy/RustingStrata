@@ -126,9 +126,13 @@ ou `--auto-model`.
 - A suíte de testes tem falhas pré-existentes (Vulkan, SenseNova, `kv_turbo`,
   `vulkan_split_kv`) e um flake de rede em `serve_without_a_model`; `clippy` e
   `fmt` já falhavam no upstream. Nenhuma falha foi atribuída às mudanças.
-- Os dados brutos em `bench/gtx1650/data/` preservam caminhos absolutos da
-  máquina original e referências a binários/GGUFs grande que não são
-  versionados. O host-KV e o PLE foram validados em fixtures sintéticas e no
+- Os logs/JSONs em `bench/gtx1650/data/` substituíram caminhos pessoais da máquina
+  original pelos placeholders portáteis `<WORKSPACE>`, `<HOME>`, `<DATA_DISK>` e
+  `<MEDIA>`, mantendo intactos os nomes de arquivos e as referências aos GGUFs
+  que não são versionados. O host-KV e o PLE foram validados em fixtures sintéticas e no
   `mini`; o VNNI e o cache de perfil do Swift foram **rejeitados/não adotados**.
 - O perfil STRP `qwen4_strp_ranks.bin` não é distribuído neste repositório; seu
   SHA-256 está em [`bench/gtx1650/data/manifests/m1.sha256`](../../bench/gtx1650/data/manifests/m1.sha256).
+- Veja [`docs/HARNESS.md`](../HARNESS.md) para os detalhes do harness autônomo em
+  contexto curto (`review_work`, `file_contracts`, `git_rollback`) e [`tools/repo_audit.py`](../../tools/repo_audit.py)
+  para auditoria de higiene antes de publicar commits.

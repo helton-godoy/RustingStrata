@@ -19,7 +19,34 @@ da branch atual, depois do rebase sobre `fork/main` (`0daaefff`); os textos em
   execuções não versionadas em `bench/gtx1650/runs/` e o binário compilado da
   sonda.
 - `README.md` da raiz ganha uma seção curta em pt-BR apontando para
-  `docs/gtx1650/README.md`.
+  `docs/gtx1650/README.md` e [`docs/HARNESS.md`](../HARNESS.md).
+
+## 19/12/2026 — Harness autônomo em contexto curto, higiene de repositório e campanha `opt-qwen4-max`
+
+| Commit / Etapa | Assunto |
+| --- | --- |
+| `50480813..bf12f771` | `feat(calib)`: propaga `--dense-requant`, `--pin-mode`, `--ple-cache-mib`; campanha `opt-qwen4-max` (`--chunk 1024`, `--coding` híbrido, ZRAM/NVMe tuning) |
+| `e8b12361..62eed7b3` | `fix(agent,serve,web)`: orçamento Qwen4 estendido (`max_tokens=12288` / agente `4608`), `preserve_thinking`, `auto_continue=true` (`12` continuações) na WebUI |
+| Esta entrega (`feat(agent)`, `chore(repo)`, `docs(harness)`) | Contratos `file_contracts`, revisão obrigatória (`review_work`), `--auto-checkpoint` + `git_rollback`, sanitização de paths pessoais, relocação para `bench/gtx1650/data/opt-qwen4-max/` e `tools/repo_audit.py` no CI |
+
+**Resultados consolidados (`opt-qwen4-max`, GTX 1650 4 GiB, `n=6` vs `control-0` inicial da Fase 0):**
+
+- `default`: `pp512` `176,90 / 27,10` → **`210,75 / 31,05 tok/s`** (`+19,1%` prefill, `+14,6%` decode); `pp2048` `245,60 / 33,15` → **`326,90 / 37,00 tok/s`** (`+33,1%` prefill, `+11,6%` decode; VRAM `3339 MiB`, `780` especialistas GPU).
+- `code` (`--chunk 1024`): `pp1024` `134,85 / 25,60` → **`241,40 / 30,90 tok/s`** (`+79,0%` prefill, `+20,7%` decode). No perfil `--coding` (`--chunk 512 --mtp 2 --spec-type ngram-cache`, `789` especialistas): **`199,75 / 32,75 tok/s`** (`71,44%` aceitação de draft) e decode `default` até **`43,20 / 54,15 tok/s`**.
+- `prose`: `pp1024` `175,80 / 24,35` → **`247,15 / 29,70 tok/s`** (`+40,6%` prefill, `+22,0%` decode; VRAM `3329 MiB`).
+
+**Experimentos rejeitados (registrados para evitar retrabalho e regressões):**
+
+| Candidato | Motivo da rejeição |
+|---|---|
+| `--dense-requant iq4_nl+head` | Degradação severa de qualidade em pesos reais (PPL `5,8712 → 9,0786`, `+54,6%`). |
+| `STRATA_HUGEPAGE=1` | Pressão excessiva de paginação (`dec=23,00 tok/s`, `so=8662`). |
+| `STRATA_DIRECT_ROWS=1` | Efeito neutro/negativo no pareado contra `STRATA_DIRECT_ROWS=0`. |
+| `--chunk 256` | Queda de **`-21%`** no prefill (`code 155,50 / 31,60`, `prose 163,65 / 30,50`). |
+| `--vram-margin 256` | OOM (`CUDA_ERROR_OUT_OF_MEMORY`) com compositor gráfico ativo (`m2m3-c-full-2`). |
+| T-MAC `--cold-q2-lut` / `--cold-q3-lut` | Sem ganho líquido sustentável (`71,80 / 22,50` e `40,40 / 27,90`) frente ao executor padrão. |
+| Kernel VNNI IQ4_XS (`vpdpwssd`) & cache de perfil Swift | Sem ganho confirmado em `n=6` (`0/6` no candidato de perfil). |
+| `Cargo.toml` `lto = "fat"` | Sem ganho `>= +1,5%` sobre `lto = "thin"` (`code 238,10 / 30,75` vs `239,35 / 30,85`). |
 
 ## 18/12/2026 — Swift IQ4_XS, isolamento de perfis e operação OpenCode
 

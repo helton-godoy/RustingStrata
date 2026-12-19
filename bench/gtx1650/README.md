@@ -11,7 +11,7 @@ reprodução e a evidência bruta.
 ```text
 bench/gtx1650/
 ├── README.md
-├── runs/                  # execuções novas (ignorado pelo Git; criado ao rodar)
+├── runs/                  # execuções locais novas (ignorado pelo Git)
 ├── scripts/
 │   ├── run-qwen4-optimized.sh
 │   ├── measure_baseline.py
@@ -22,6 +22,7 @@ bench/gtx1650/
 │   └── legacy/run_qwen4_gtx1650.sh
 └── data/
     ├── ledger.jsonl       # 189 linhas oficiais (exceto a campanha rejeitada)
+    ├── opt-qwen4-max/     # campanha opt-qwen4-max: PLAN.md, THEORY.md, best-config.json, configs/, prompts/
     ├── baseline/          # primeiros ensaios, controle full-mixed, BF16 inicial, hardware.log
     ├── m1/                # campanha inicial do M1 + ab-analysis.json + numerics do mini
     ├── m1-fix/            # campanha corrigida (m1fix-*), BF16 corrigido e m1real-* (pesos reais)
@@ -237,11 +238,12 @@ o binário na raiz do repositório, mas não recebeu as opções novas
   `RUSTFLAGS="" cargo build --release --locked --config 'build.rustflags=[]'`,
   enquanto M2/M3 usaram o build nativo AVX-512. Não misture builds de flags
   diferentes na mesma comparação.
-- **Caminhos absolutos.** Os logs, JSONs e o ledger preservam os caminhos da
-  máquina original (`/home/helton/git/inference_engine/.bench_cache/...`,
-  `/media/helton/arquivos/...`). Eles não existem em outros computadores;
-  use-os apenas como registro do comando executado. Os scripts desta pasta
-  usam caminhos relativos ao repositório ou variáveis de ambiente.
+- **Caminhos absolutos e privacidade.** Logs e JSONs originais tiveram caminhos
+  pessoais da máquina de testes substituídos pelos placeholders portáteis
+  `<WORKSPACE>`, `<HOME>`, `<DATA_DISK>` e `<MEDIA>`, preservando apenas os
+  comandos executados e métricas sem credenciais ou dados privados (verificado por
+  `tools/repo_audit.py`). Os scripts desta pasta usam caminhos relativos ao
+  repositório ou variáveis de ambiente (`BENCH_OUT`, `BENCH_CACHE`, `MODEL`).
 - **Perfil STRP.** O `qwen4_strp_ranks.bin` usado nas campanhas oficiais não
   está incluído; sem ele o `gen_synth_qwen4.py` usa ordem identidade e os
   resultados não reproduzem exatamente os dados originais. O SHA-256 do perfil
@@ -251,8 +253,6 @@ o binário na raiz do repositório, mas não recebeu as opções novas
   governor `performance`, com desktop ativo. Outra GPU, contexto ou desktop
   muda o pico de VRAM e as taxas; o launcher usa margem 384 MiB justamente
   porque 256 MiB causou OOM com o desktop ativo (`m2m3-c-full-2`).
-- **Privacidade não é o foco destes dados.** Logs contêm nomes de arquivos e
-  caminhos pessoais; os scores contêm log-probabilidades de tokens sintéticos.
 - **Validação de ferramentas.** Antes de usar após edições, rode
   `bash -n` nos scripts shell e `python3 -m py_compile` nos Python; a sonda
   CUDA precisa de `nvcc` e não é executada em CPU.

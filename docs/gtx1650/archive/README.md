@@ -1,7 +1,7 @@
 # Relatórios originais preservados
 
 Esta pasta guarda, **sem reescrita**, os relatórios produzidos durante o
-desenvolvimento em `qwen4_opt/` e no workspace `/home/helton/git/inference_engine`.
+desenvolvimento em `qwen4_opt/` e no workspace `<WORKSPACE>`.
 Eles são a fonte primária de auditoria; a documentação consolidada e revisada
 está nos arquivos vizinhos ([`../README.md`](../README.md),
 [`../optimizations.md`](../optimizations.md),
@@ -26,8 +26,8 @@ está nos arquivos vizinhos ([`../README.md`](../README.md),
   correção da regressão a `17c98a0e` (antes `69224823`); a qualificação do M4
   cita `8e3ed50a`, que corresponde ao ajuste de teste hoje em `b6361bf1`. A
   cronologia completa está em [`../CHANGELOG.md`](../CHANGELOG.md).
-- Os textos citam caminhos absolutos da máquina de desenvolvimento
-  (`/home/helton/git/inference_engine`, `/media/helton/...`), binários em
+- Os textos substituíram caminhos pessoais da máquina de desenvolvimento
+  (`<WORKSPACE>`, `<MEDIA>/...`) por placeholders portáteis, e citam binários em
   `.bench_cache/` e GGUFs sintéticos que **não** são versionados. Os hashes
   disponíveis estão em [`bench/gtx1650/data/manifests/`](../../bench/gtx1650/data/manifests)
   e as instruções portáteis em

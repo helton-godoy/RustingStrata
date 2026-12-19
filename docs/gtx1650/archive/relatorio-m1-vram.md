@@ -1,7 +1,7 @@
 # Marco 1 — Otimizações de VRAM: implementação e medição
 
 Data: 17/12/2026  
-Repositório: `/home/helton/git/inference_engine/RustingStrata`  
+Repositório: `<WORKSPACE>/RustingStrata`  
 Branch: `feat/qwen4-max-perf-gtx1650`  
 HEAD: `69224823750a59210eb6de05058c7388220fb33f` (commit local da correção; sem push)  
 Commits locais: `7c8e5ef2` (Marco 1) e `69224823` (correção da regressão)  
@@ -58,7 +58,7 @@ B acrescenta:
 
 ```
 --dense-requant=q4_0+head \
---strp-profile=/home/helton/git/inference_engine/Strata/terminal/data/qwen4_strp_ranks.bin
+--strp-profile=<WORKSPACE>/Strata/terminal/data/qwen4_strp_ranks.bin
 ```
 
 Seis pares por modo, processos independentes, ordem A/B alternada, telemetria `nvidia-smi` a 1 s. Todos os 24 processos terminaram com código 0. Registros brutos em `ledger.jsonl`; comandos e resultados por execução em `m1-{a,b}-{512,dynamic}-{1..6}.json`.
@@ -165,7 +165,7 @@ Revalidação após a correção (execução única com `rustingstrata_m1fix`, `
 
 ### Validação em pesos reais do Qwen4 (fechamento de lacuna)
 
-Em 17/12/2026 os pesos reais foram localizados em `/media/helton/arquivos/RustingStrata/exp-qwen4/Qwen4-35B-A3B/UD-IQ4_XS/` (`Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf`, 20.516.282.464 bytes; `Qwen4-35B-A3B-UD-IQ4_XS-00002-of-00002.gguf`, 11.520.258.240 bytes), com nomes e tamanhos iguais aos do repositório HF `unsloth/Qwen4-35B-A3B-GGUF` (SHA-256 dos shards não verificado). `info` reconhece `arch: qwen4exp`, 40 camadas, 256 especialistas (8 usados), `n_embd 2048` e tipos densos Q8_0, F32/BF16 e F16.
+Em 17/12/2026 os pesos reais foram localizados em `<DATA_DISK>/RustingStrata/exp-qwen4/Qwen4-35B-A3B/UD-IQ4_XS/` (`Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf`, 20.516.282.464 bytes; `Qwen4-35B-A3B-UD-IQ4_XS-00002-of-00002.gguf`, 11.520.258.240 bytes), com nomes e tamanhos iguais aos do repositório HF `unsloth/Qwen4-35B-A3B-GGUF` (SHA-256 dos shards não verificado). `info` reconhece `arch: qwen4exp`, 40 camadas, 256 especialistas (8 usados), `n_embd 2048` e tipos densos Q8_0, F32/BF16 e F16.
 
 - **Funcional (`rustingstrata_m1fix`, sem AVX2):** `bench --gpu --pp 512 --tg 32 --reps 1 --ctx 4096 --kv q5 --chunk dynamic --vram-margin 256 --mtp 0 --prefill-cpu --threads 4 --temp 0`: exit 0; chunk dinâmico 256 até 461; 520/10240 especialistas residentes, hit 47,1%; pp512 12,0 tok/s e geração 8,5 tok/s (lento porque o binário oficial não tem AVX2 e o trabalho de CPU fica ~10x mais lento). Logs: `m1real-dynamic.log` e `m1real-dynamic.json`.
 - **Qualidade controlada (`rustingstrata_m1fix_avx2`, sha256 `5684bdfe40e7a4b02388e90468d124e1083deec98502babff1ca2b4ccd460f54`, mesma correção com AVX2):** `perplexity --file .../exp-qwen4/prompt_4k.txt --ctx-len 512 --chunks 4 --gpu --kv q5 --chunk 512 --vram-margin 256 --mtp 0 --fixed-experts --prefill-cpu --threads 4`, com `STRATA_EXPERT_MB=845` para fixar 520 especialistas nos dois lados. Sem requant: PPL 5,4280; com `--dense-requant=q4_0+head`: PPL 5,5298 (+1,88% em 1020 tokens pontuados); a requantização reduziu 649,5 MiB de pesos densos enviados à GPU. Ambos exit 0. Logs: `m1real-ppl-ref.log` e `m1real-ppl-requant.log`.
@@ -216,7 +216,7 @@ O teste mede a perturbação da requantização, não a qualidade do Qwen4 trein
 ## 10. Lacunas e bloqueios
 
 - **Thread original não recuperada; template e checklist recuperados.** O template obrigatório da seção 24 e a lista de critérios da seção 20 foram recuperados do banco local do OpenCode (`opencode.db`, sessão `ses_d79e88bfaffed0wFQO2H3q9yHX`) e preservados em `PLANO-ENCAMINHAMENTO-RECUPERADO.md`. A thread ChatGPT `6b245f72-9030-83e9-be07-743cee4746b4` continua disponível só como prévia; critérios numéricos/thresholds originais e detalhes do protocolo baseline não foram localizados. O relatório usa o escopo da thread Codex/handoff e do `PLAN.md`; falta o usuário ratificar esse conjunto ou fornecer a thread original.
-- **Pesos reais do Qwen4 localizados e validados parcialmente.** Estão em `/media/helton/arquivos/RustingStrata/exp-qwen4/Qwen4-35B-A3B/UD-IQ4_XS/` (tamanhos batem com `unsloth/Qwen4-35B-A3B-GGUF`; hash dos shards não verificado). A validação funcional e de PPL controlado está em §6.1; faltam hash, avaliação de contexto longo/agulha, KLD e A/B de velocidade pareado no modelo real (o A/B oficial do M1 continua sobre o sintético).
+- **Pesos reais do Qwen4 localizados e validados parcialmente.** Estão em `<DATA_DISK>/RustingStrata/exp-qwen4/Qwen4-35B-A3B/UD-IQ4_XS/` (tamanhos batem com `unsloth/Qwen4-35B-A3B-GGUF`; hash dos shards não verificado). A validação funcional e de PPL controlado está em §6.1; faltam hash, avaliação de contexto longo/agulha, KLD e A/B de velocidade pareado no modelo real (o A/B oficial do M1 continua sobre o sintético).
 - **Commit e autorização.** O commit do Marco 1 (`7c8e5ef2`) e o da correção da regressão (`69224823`) são locais, sem push. O usuário optou por não autorizar o Marco 2 nesta sessão; o Marco 2 não foi iniciado.
 
 ## 11. Reprodutibilidade

@@ -15,9 +15,9 @@ O runtime de agente foi construído diretamente dentro do binário `rustingstrat
 | [`src/agent/memory.rs`](../src/agent/memory.rs) | Memória em 3 camadas e busca BM25 | Camada de trabalho (`WorkingMemory`), episódica limitada (`MAX_EPISODIC = 128`) e factual persistente (`ProjectMemory`, `MAX_PROJECT_FACTS = 256`) + arquivo de evidências (`256`). Tokenizador code-aware (`camelCase`, `snake_case`, caminhos), hash FNV-1a para marcar fatos obsoletos (`[stale: file changed]`), escrita atômica `0600` e ponte bidirecional com `.opencode/continuity.md`. |
 | [`src/agent/compact.rs`](../src/agent/compact.rs) | Compactação KV-friendly em 4 estágios | **Estágio 0:** histórico estritamente *append-only* (`initial_context` no turno 0 e `<runtime_state>` embutido no fechamento de cada turno, preservando `reasoning_content` e prefixo byte-idêntico). **Estágio 1:** poda de saídas e rodapés antigos fora da janela recente (`keep_recent_turns = 4`). **Estágio 2:** sumarização semântica via LLM ancorada no plano, com fallback extrativo determinístico se o servidor falhar. **Estágio 3:** corte de emergência e sinalização `needs_handoff`. |
 | [`src/agent/repomap.rs`](../src/agent/repomap.rs) | Mapa estrutural multi-linguagem | Extração pura em Rust (Git-aware) de símbolos em Rust, Python, JS/TS, Go, C/C++/CUDA e Shell, com ranqueamento por referências cruzadas dentro de orçamento configurável (`max_chars`). |
-| [`src/agent/tools.rs`](../src/agent/tools.rs) | Suite de ferramentas e ponte MCP | Navegação/FS (`list_dir`, `read_file`, `write_file`, `edit_file` atômico multi-hunk, `delete_or_move`, `search_files`, `repo_map`), Git e worktrees (`git_inspect`, `worktree_manage`, `git_commit` opt-in), execução OS (`run_cmd` com `--exec-mode auto\|bwrap\|local\|docker\|off` e caches persistentes `CARGO_TARGET_DIR`/`PIP_CACHE_DIR`/`npm_config_cache`), serviços web (`web_service` com limpeza automática em `Drop` + `http_request`), pesquisa web (`web_search` SearXNG/DDG + `web_fetch` com bloqueio SSRF) e ponte `mcp__*` via `--mcp`. |
+| [`src/agent/tools.rs`](../src/agent/tools.rs) | Suite de ferramentas e ponte MCP | Navegação/FS (`list_dir`, `read_file`, `write_file`, `edit_file` atômico multi-hunk, `delete_or_move`, `search_files`, `repo_map`), Git e worktrees (`git_inspect`, `worktree_manage`, `git_commit` opt-in, `git_rollback` para `list_checkpoints`/`restore_file`/`revert_commit`), revisão interna (`review_work`), execução OS (`run_cmd` com `--exec-mode auto\|bwrap\|local\|docker\|off` e caches persistentes `CARGO_TARGET_DIR`/`PIP_CACHE_DIR`/`npm_config_cache`), serviços web (`web_service` com limpeza automática em `Drop` + `http_request`), pesquisa web (`web_search` SearXNG/DDG + `web_fetch` com bloqueio SSRF) e ponte `mcp__*` via `--mcp`. |
 
-Além disso, [`src/main.rs`](../src/main.rs) fornece `POST /v1/chat/count_tokens` usando a mesma função `rendered_input(...)` do endpoint `/v1/chat/completions`, garantindo paridade exata de contagem entre preflight do agente e execução do servidor.
+Além disso, [`src/main.rs`](../src/main.rs) fornece `POST /v1/chat/count_tokens` usando a mesma função `rendered_input(...)` do endpoint `/v1/chat/completions`, garantindo paridade exata de contagem entre preflight do agente e execução do servidor. Consulte também [`docs/HARNESS.md`](HARNESS.md) para o fluxo autônomo completo (`file_contracts`, `review_work`, `--auto-checkpoint`, `--max-handoffs 12` e WebUI `auto_continue`).
 
 ---
 
@@ -69,10 +69,11 @@ Antes de promover qualquer janela acima de `16384` no fluxo diário, execute o s
 
 ### 2.5 Recomendações para uso contínuo confiável
 
-- Comece sempre em **`16384` com `--kv q5 --vram-margin 384 --max-tokens 3072 --min-output-tokens 3072 --cache-ram 2048`**.
-- Use **`--worktree NOME`** ao rodar `rustingstrata agent` em tarefas grandes para isolar alterações de código do checkout principal.
+- Comece sempre em **`16384` com `--kv q5 --vram-margin 384 --min-output-tokens 3072 --cache-ram 2048`** no servidor (`--max-tokens 12288` na WebUI e `--max-tokens 4608`, `--max-handoffs 12`, `--require-review`, `--auto-checkpoint` como padrão no `rustingstrata agent`).
+- Use **`--worktree NOME`** ao rodar `rustingstrata agent` em tarefas grandes para isolar alterações de código do checkout principal (`--allow-git-write` habilita auto-checkpoints e `git_rollback`).
 - Prefira **`examples/opencode/rustingstrata-gtx1650.toml`** ou `run-qwen4-optimized.sh --quality` quando fidelidade exata de patches importar mais que velocidade bruta (`q4_0+head` custa +1,88% de PPL em pesos reais).
-- Mantenha apenas **um controlador ativo por sessão** no mesmo diretório (`rustingstrata agent` **ou** `opencode` + `tools/opencode_continuity.py`), aproveitando a sincronização automática via `.opencode/continuity.md`.
+- Mantenha apenas **um controlador ativo por sessão** no mesmo diretório (`rustingstrata agent` **ou** `opencode` + `tools/opencode_continuity.py`), aproveitando a sincronização automática via `.opencode/CONTINUITY.md`.
+- Leia [`docs/HARNESS.md`](HARNESS.md) para detalhes de recuperação de falhas, contratos entre arquivos (`file_contracts`) e revisão pré-entrega (`review_work`).
 
 ---
 
@@ -221,8 +222,8 @@ Sobre um repositório Rust temporário (`safe_math`, com bug `a + b` em `add_bou
 
 ### 5.3 Inventário de armazenamento e tuning ativo no host
 
-- **Armazenamento dos modelos:** os shards `UD-IQ4_XS` utilizados nesta validação ficam no SSD SATA **`KINGSTON SUV400S37240G`** (`/dev/sda1`, `/media/helton/arquivos`), enquanto os shards `Swift-Qwen4-35B-A3B-IQ4_XS` e o repositório residem no NVMe **`UMIS RPJTJ256MEE1OWX`** (`/dev/nvme0n1`).
-- **Ajustes já ativos no sistema operacional:** `/etc/sysctl.d/99-rustingstrata-llm.conf` (`vm.swappiness = 1`, `vm.vfs_cache_pressure = 50`, `vm.compaction_proactiveness = 0`, `vm.watermark_boost_factor = 0`, `vm.page-cluster = 0`, `vm.dirty_background_ratio = 5`, `vm.dirty_ratio = 20`, `kernel.sched_autogroup_enabled = 0`) e `/etc/security/limits.d/99-rustingstrata-llm.conf` (`nice -15`, `memlock unlimited` para `helton`).
+- **Armazenamento dos modelos:** os shards `UD-IQ4_XS` utilizados nesta validação ficam no SSD SATA **`KINGSTON SUV400S37240G`** (`/dev/sda1`, `<DATA_DISK>`), enquanto os shards `Swift-Qwen4-35B-A3B-IQ4_XS` e o repositório residem no NVMe **`UMIS RPJTJ256MEE1OWX`** (`/dev/nvme0n1`).
+- **Ajustes já ativos no sistema operacional:** `/etc/sysctl.d/99-rustingstrata-llm.conf` (`vm.swappiness = 1`, `vm.vfs_cache_pressure = 50`, `vm.compaction_proactiveness = 0`, `vm.watermark_boost_factor = 0`, `vm.page-cluster = 0`, `vm.dirty_background_ratio = 5`, `vm.dirty_ratio = 20`, `kernel.sched_autogroup_enabled = 0`) e `/etc/security/limits.d/99-rustingstrata-llm.conf` (`nice -15`, `memlock unlimited` para `<USER>`).
 
 ### 5.4 Comparativo pareado: Qwen4-35B-A3B-UD-IQ4_XS (SATA) vs Swift-Qwen4-35B-A3B-IQ4_XS (NVMe)
 

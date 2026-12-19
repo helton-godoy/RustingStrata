@@ -161,12 +161,16 @@ reúne otimizações e medições para executar o Qwen4-35B-A3B em uma GTX 1650 
 afinidade de CPU, T-MAC e roteador `DMA || CPU` (M2), cache de PLE e de blocos
 host-KV (M3), launcher de produção e perfil OpenCode em PT-BR.
 
-A documentação consolidada está em [docs/gtx1650/README.md](docs/gtx1650/README.md)
-e os scripts/dados brutos em [bench/gtx1650/README.md](bench/gtx1650/README.md).
+A documentação consolidada está em [docs/gtx1650/README.md](docs/gtx1650/README.md),
+a arquitetura do agente autônomo em contexto curto em [docs/HARNESS.md](docs/HARNESS.md)
+e os scripts/dados sanitizados em [bench/gtx1650/README.md](bench/gtx1650/README.md).
 Resumo: no M1, +20,5% em pp512 e +50,7% em pp2048 no modo dinâmico (pico
 −5,1%); no M2/M3, +97,9%/+109,3% de prefill e decode 2,26×–2,29× sobre o
-baseline nativo; a requantização Q4_0+head custou +1,88% de PPL em 1020
-tokens reais.
+baseline nativo; na campanha `opt-qwen4-max` (`--chunk 1024`), +79,0% de prefill
+em código (`241,40 tok/s`) e decode até `54,15 tok/s` com `--coding`; a
+requantização Q4_0+head custou +1,88% de PPL em 1020 tokens reais.
+
+Verifique higiene de segredos e caminhos antes de publicar com `python3 tools/repo_audit.py`.
 
 ## Development
 
