@@ -1298,7 +1298,7 @@ function projList() {
 async function configureProjectRoot() {
   const root = await api('/api/project-root');
   if (root.folder) return root.folder;
-  const folder = prompt('Choose where RustingStrata should keep new project folders.', root.suggestion || '');
+  const folder = window.prompt('Choose where RustingStrata should keep new project folders.', root.suggestion || '');
   if (!folder?.trim() || !confirm('Create and save the project root?\n' + folder.trim())) return null;
   return (await api('/api/project-root', { folder: folder.trim(), confirmed: true })).folder;
 }
@@ -1326,11 +1326,11 @@ async function newProject(name) {
   let directoryName = name;
   if (matches.length) {
     const listed = matches.map(p => p.name + ' · ' + (p.folder || 'internal storage')).join('\n');
-    const answer = prompt('A project with this name exists:\n' + listed
+    const answer = window.prompt('A project with this name exists:\n' + listed
       + '\nEnter adopt for the same project, rename for a different folder, or migrate for assisted migration.', 'adopt');
     if (!answer) return;
     if (answer === 'adopt' || answer === 'migrate') {
-      const index = matches.length === 1 ? 0 : Number(prompt('Select the project number (starting from 1).', '1')) - 1;
+      const index = matches.length === 1 ? 0 : Number(window.prompt('Select the project number (starting from 1).', '1')) - 1;
       const p = matches[index];
       if (!p) return;
       if (answer === 'adopt') {
@@ -1339,8 +1339,8 @@ async function newProject(name) {
       }
       if (p.folder) return status('This project already has an external folder: ' + p.folder, true);
       if (!await provisionProject(p, name)) return;
-      directoryName = prompt('Choose the directory name for the separate new project.', name);
-    } else if (answer === 'rename') directoryName = prompt('Choose a different directory name for the new project.', name);
+      directoryName = window.prompt('Choose the directory name for the separate new project.', name);
+    } else if (answer === 'rename') directoryName = window.prompt('Choose a different directory name for the new project.', name);
     else return;
     if (!directoryName?.trim()) return;
   }
@@ -1351,7 +1351,7 @@ async function newProject(name) {
   projects.unshift(project);
   if (await provisionProject(project, directoryName)) projPick(project.id);
 }
-$('pnew').onclick = () => newProject(prompt('Project name', 'New project')).catch(e => status(e.message, true));
+$('pnew').onclick = () => newProject(window.prompt('Project name', 'New project')).catch(e => status(e.message, true));
 // `/project`: no argument lists them, `all` shows every chat, `new <name>` makes one, else opens the first whose name has it.
 async function projCmd(a) {
   if (!disk) return status('Projects need chats kept on this computer.', true);
@@ -1901,7 +1901,7 @@ $('fdel').onclick = async () => {
   fview(null); files();
 };
 $('fnew').onclick = () => {
-  const p = prompt('Name of the new file', 'notes.txt')?.trim();
+  const p = window.prompt('Name of the new file', 'notes.txt')?.trim();
   if (!p || !fkey()) return;
   fsel = { chat: fkey(), path: p, text: '', kind: fkind(p) }; fview('edit');
 };
@@ -1918,7 +1918,7 @@ document.addEventListener('click', async e => {
   const box = b.closest('.code'), text = box.querySelector('code').textContent, lang = box.querySelector('header span').textContent;
   const ext = EXT[lang] || (/^[a-z0-9]{1,8}$/.test(lang) ? lang : 'txt');
   if (b.classList.contains('cprev')) { filesOpen(); fsel = { chat: wsKey(cur), path: 'preview.' + ext, text, kind: 'page' }; fview('view'); return; }
-  const p = prompt('Save in this chat\'s files as', 'snippet.' + ext)?.trim();
+  const p = window.prompt('Save in this chat\'s files as', 'snippet.' + ext)?.trim();
   if (p && await fwrite({ chat: wsKey(cur), path: p }, { content: text })) filesOpen(p);
 });
 
@@ -2205,7 +2205,7 @@ async function reply(cont, round = 0, set = runSet(), sum, contRound = 0) {
   const rawBase = sysJoin(projOf(chat)?.system, chat.system?.trim() || (set.system ?? $('system').value));
   const base = !sum && $('aauto').checked ? sysJoin(rawBase, AUTO_SYS) : rawBase;
   delete path(chat).findLast(n => n.role === 'user')?.cmp;   // the reply streams into the plain view of its turn
-  const { sys, msgs } = prompt(chat, base), pick0 = node(chat, chat.leaf)?.pick;
+  const { sys, msgs } = buildChatPrompt(chat, base), pick0 = node(chat, chat.leaf)?.pick;
   const m = cont ? path(chat).at(-1) : { role: 'assistant', content: '', think: '', model: $('model').value, set, ...(sum ? { compact: true, keep: sum.keep, n: msgs.length } : {}) };
   if (cont) m.content = m.content.trimEnd();
   const prevLen = m.content.length;
@@ -2513,7 +2513,7 @@ function view(p) {
   return { start: s, summary: p[i].content, msgs: [...p.slice(s, i), ...p.slice(i + 1)].filter(n => !n.compact) };
 }
 // The system message and messages of a request for `chat`: `base` (the system prompt), then the summary and the goal.
-function prompt(chat, base, p = path(chat)) {
+function buildChatPrompt(chat, base, p = path(chat)) {
   const v = view(p), g = chat.goal && !chat.goal.done && chat.goal.text;
   const sys = [base, v.summary && 'Summary of the conversation so far:\n' + v.summary,
     g && `A goal is set: ${g}\nKeep working toward it. End your reply with the line GOAL MET only when the goal is fully met.`].filter(Boolean).join('\n\n');
@@ -3271,16 +3271,16 @@ function selftest() {
       const c = { id: 'cp', title: 't', at: 1, nodes: [], leaf: null };
       for (const [role, content] of [['user', 'q1'], ['assistant', 'a1'], ['user', 'q2'], ['assistant', 'a2']]) add(c, { role, content });
       add(c, { role: 'assistant', compact: true, keep: 2, content: 'S' }); add(c, { role: 'user', content: 'q3' });
-      const r = prompt(c, 'base'), r1 = prompt(c, '', path(c).map(n => n.compact ? { ...n, keep: 1 } : n));   // keep 1 would start on a reply: none kept
-      const none = prompt({ ...c, nodes: c.nodes.filter(n => !n.compact), leaf: c.nodes[3].nid }, 'base');
+      const r = buildChatPrompt(c, 'base'), r1 = buildChatPrompt(c, '', path(c).map(n => n.compact ? { ...n, keep: 1 } : n));   // keep 1 would start on a reply: none kept
+      const none = buildChatPrompt({ ...c, nodes: c.nodes.filter(n => !n.compact), leaf: c.nodes[3].nid }, 'base');
       return r.sys === 'base\n\nSummary of the conversation so far:\nS' && r.msgs.map(n => n.content).join() === 'q2,a2,q3'
         && r1.sys === 'Summary of the conversation so far:\nS' && r1.msgs.map(n => n.content).join() === 'q3'
         && none.sys === 'base' && none.msgs.length === 4 && view(path(c)).start === 2;
     }],
     ['goal in the request', () => {
       const c = { nodes: [], leaf: null, goal: { text: 'ship it', round: 0, max: 3, done: false } };
-      const on = prompt(c, 'b').sys; c.goal.done = true;
-      return on.startsWith('b\n\nA goal is set: ship it') && on.includes('GOAL MET') && prompt(c, 'b').sys === 'b';
+      const on = buildChatPrompt(c, 'b').sys; c.goal.done = true;
+      return on.startsWith('b\n\nA goal is set: ship it') && on.includes('GOAL MET') && buildChatPrompt(c, 'b').sys === 'b';
     }],
     ['goal marker', () => goalMet('Done.\n\nGOAL MET') && goalMet('Done.\n**GOAL MET**\n') && goalMet('GOAL MET.') && !goalMet('Is the GOAL MET yet? No.') && !goalMet('GOAL MET\nmore')
       && goalCut('Done.\n\n**GOAL MET**') === 'Done.' && goalCut('ok') === 'ok'],

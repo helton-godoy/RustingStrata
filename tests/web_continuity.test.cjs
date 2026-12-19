@@ -36,7 +36,7 @@ async function reproduce(used, finish = 'length', { compact = true, allowTools =
     cur: chat, lastStats: {ctx: 16384}, AbortController, TextDecoder, TextEncoder, performance,
     $: (key) => settings[key] ?? {},
     runSet: () => ({max_tokens: 4096}), sysJoin: stub, projOf: stub,
-    path: () => chat.nodes, node: stub, prompt: () => ({msgs: chat.nodes.slice()}), wire: () => [],
+    path: () => chat.nodes, node: stub, buildChatPrompt: () => ({msgs: chat.nodes.slice()}), wire: () => [],
     add: (_, m) => chat.nodes.push(m), show: stub, body: stub, ic: stub,
     toolset: () => ({defs: [{type: 'function'}], by: {}}),
     headers: stub, fields: () => ({}), status: stub, cutNote: stub, secs: stub,
@@ -167,4 +167,23 @@ test('project routing distinguishes development requests from chat questions', (
   assert.equal(route('Please, fix the rendering.'), true);
   assert.equal(route('Como funciona a física?'), false);
   assert.equal(route('Crie um resumo do código.'), false);
+});
+
+
+test('new project button invokes the browser name prompt', async () => {
+  const source = html.match(/^\$\('pnew'\)\.onclick = .*;$/m)[0];
+  const button = {};
+  const names = [];
+  const context = vm.createContext({
+    $: () => button,
+    window: {prompt: (message, initial) => {
+      assert.equal(message, 'Project name');
+      assert.equal(initial, 'New project');
+      return 'Turbo Racer';
+    }},
+    newProject: async (name) => { names.push(name); },
+  });
+  vm.runInContext(source, context);
+  await button.onclick();
+  assert.deepEqual(names, ['Turbo Racer']);
 });
