@@ -14,10 +14,11 @@
 #       --vram-margin 384            -> margem segura com desktop na Intel Iris Xe
 #       --dense-requant q4_0+head    -> padrão rápido (ou --quality / --coding-quality)
 #       --kv q5 --ctx 16384          -> equilíbrio padrão em 4 GiB VRAM
-#       --chunk 512 --mtp 0 --short 32 --threads 4
+#       --chunk 1024 --mtp 0 --short 32 --threads 4 (em --coding: --chunk 512 --mtp 2 --spec-type ngram-cache)
 #   * Variáveis de runtime (alinhadas ao tune_system_qwen4.sh --apply-user):
 #       CUDA_DEVICE_ORDER=PCI_BUS_ID
-#       STRATA_PREFILL_PROTECT=1, STRATA_DIRECT_ROWS=0
+#       STRATA_PREFILL_PROTECT=1, STRATA_PRELOAD=0, STRATA_CPU_PREFETCH=0
+#       STRATA_COLD_KEEP=1, STRATA_NO_PAGEOUT=1, STRATA_DIRECT_ROWS=0
 #       STRATA_SSD_KEEPALIVE=100, STRATA_CUDA_TRIM_STACK=1
 #       STRATA_CUBIN_CACHE_DIR=$CACHE_DIR, STRATA_NO_UPDATE_CHECK=1
 #   * Salvaguarda automática de contexto longo:
@@ -65,6 +66,9 @@ ENV_CACHE_RAM_SET=0;   [[ "${CACHE_RAM+set}" == "set" && -n "${CACHE_RAM:-}" ]] 
 ENV_PLE_CACHE_SET=0;   [[ "${PLE_CACHE_MIB+set}" == "set" && -n "${PLE_CACHE_MIB:-}" ]] && ENV_PLE_CACHE_SET=1
 ENV_RAM_MARGIN_SET=0;  [[ "${RAM_MARGIN+set}" == "set" && -n "${RAM_MARGIN:-}" ]] && ENV_RAM_MARGIN_SET=1
 ENV_KV_BCACHE_SET=0;   [[ "${KV_BLOCK_CACHE_MIB+set}" == "set" && -n "${KV_BLOCK_CACHE_MIB:-}" ]] && ENV_KV_BCACHE_SET=1
+ENV_CHUNK_SET=0;       [[ "${CHUNK+set}" == "set" && -n "${CHUNK:-}" ]] && ENV_CHUNK_SET=1
+ENV_MTP_SET=0;         [[ "${MTP+set}" == "set" && -n "${MTP:-}" ]] && ENV_MTP_SET=1
+ENV_SPEC_TYPE_SET=0;   [[ "${SPEC_TYPE+set}" == "set" && -n "${SPEC_TYPE:-}" ]] && ENV_SPEC_TYPE_SET=1
 
 # Binários e utilitários do repositório.
 BIN="${BIN:-$ROOT/target/release/rustingstrata}"
@@ -92,7 +96,7 @@ ADDR="${ADDR:-}"
 # Contexto, KV e decodificação.
 CTX="${CTX:-16384}"
 KV="${KV:-}"                       # vazio: q5 no normal, q8 no --quality, f16 no --long-ctx
-CHUNK="${CHUNK:-512}"              # "auto" = calibração
+CHUNK="${CHUNK:-1024}"             # "auto" = calibração
 MTP="${MTP:-0}"                    # "auto" = calibração
 SHORT="${SHORT:-32}"               # "auto" = calibração
 THREADS="${THREADS:-4}"            # "auto" = calibração / cores físicos
@@ -133,6 +137,8 @@ NVME_WARN_FREE_GB="${NVME_WARN_FREE_GB:-30}"
 
 # Extras de serve/common.
 SPEC_TYPE="${SPEC_TYPE:-none}"
+SPEC_NGRAM_SIZE_M="${SPEC_NGRAM_SIZE_M:-}"
+SPEC_DRAFT_N_MAX="${SPEC_DRAFT_N_MAX:-}"
 STRP_PROFILE="${STRP_PROFILE:-}"
 PRESET="${PRESET:-}"
 PROMPT_CACHE="${PROMPT_CACHE:-}"
@@ -546,6 +552,9 @@ CACHE_RAM_EXPLICIT="$ENV_CACHE_RAM_SET"
 PLE_CACHE_EXPLICIT="$ENV_PLE_CACHE_SET"
 RAM_MARGIN_EXPLICIT="$ENV_RAM_MARGIN_SET"
 KV_BCACHE_EXPLICIT="$ENV_KV_BCACHE_SET"
+CHUNK_EXPLICIT="$ENV_CHUNK_SET"
+MTP_EXPLICIT="$ENV_MTP_SET"
+SPEC_TYPE_EXPLICIT="$ENV_SPEC_TYPE_SET"
 
 PROFILE_CODING=0
 PROFILE_CODING_QUALITY=0
@@ -618,6 +627,7 @@ while [[ $# -gt 0 ]]; do
       ;;
     --calibrated)
       CHUNK="auto"; MTP="auto"; SHORT="auto"; THREADS="auto"
+      CHUNK_EXPLICIT=1; MTP_EXPLICIT=1
       shift
       ;;
     --quality)
@@ -627,6 +637,7 @@ while [[ $# -gt 0 ]]; do
     --fast)
       PROFILE_FAST=1
       MTP="1"; CHUNK="512"
+      MTP_EXPLICIT=1; CHUNK_EXPLICIT=1
       if [[ "$REQUANT_EXPLICIT" -eq 0 ]]; then REQUANT="q4_0+head"; fi
       shift
       ;;
@@ -701,20 +712,20 @@ while [[ $# -gt 0 ]]; do
       ;;
     --chunk)
       [[ $# -ge 2 ]] || die "--chunk exige um valor"
-      CHUNK="$2"; shift 2
+      CHUNK="$2"; CHUNK_EXPLICIT=1; shift 2
       ;;
     --chunk=*)
-      CHUNK="${1#*=}"; shift
+      CHUNK="${1#*=}"; CHUNK_EXPLICIT=1; shift
       ;;
     --mtp)
       if [[ $# -ge 2 && "$2" != -* ]]; then
-        MTP="$2"; shift 2
+        MTP="$2"; MTP_EXPLICIT=1; shift 2
       else
-        MTP="1"; shift
+        MTP="1"; MTP_EXPLICIT=1; shift
       fi
       ;;
     --mtp=*)
-      MTP="${1#*=}"; shift
+      MTP="${1#*=}"; MTP_EXPLICIT=1; shift
       ;;
     --short)
       [[ $# -ge 2 ]] || die "--short exige um valor"
@@ -787,10 +798,10 @@ while [[ $# -gt 0 ]]; do
       ;;
     --spec-type)
       [[ $# -ge 2 ]] || die "--spec-type exige um valor"
-      SPEC_TYPE="$2"; shift 2
+      SPEC_TYPE="$2"; SPEC_TYPE_EXPLICIT=1; shift 2
       ;;
     --spec-type=*)
-      SPEC_TYPE="${1#*=}"; shift
+      SPEC_TYPE="${1#*=}"; SPEC_TYPE_EXPLICIT=1; shift
       ;;
     --ram-margin)
       [[ $# -ge 2 ]] || die "--ram-margin exige um valor"
@@ -1077,6 +1088,15 @@ if [[ "$PROFILE_CODING" -eq 1 ]]; then
   elif [[ "$MODE" == "serve" || "$MODE" == "sweep" ]]; then
     AGENT_SERVE=1
   fi
+  if [[ "$PROFILE_CODING_QUALITY" -eq 0 && "$PROFILE_QUALITY" -eq 0 && "$MODE" =~ ^(serve|bench|generate)$ ]]; then
+    if [[ "$MTP_EXPLICIT" -eq 0 ]]; then MTP="2"; fi
+    if [[ "$SPEC_TYPE_EXPLICIT" -eq 0 ]]; then SPEC_TYPE="ngram-cache"; fi
+    if [[ "$CHUNK_EXPLICIT" -eq 0 ]]; then CHUNK="512"; fi
+    SPEC_NGRAM_SIZE_M="${SPEC_NGRAM_SIZE_M:-4}"
+    SPEC_DRAFT_N_MAX="${SPEC_DRAFT_N_MAX:-4}"
+    export STRATA_MTP_ADAPT_THRESH="${STRATA_MTP_ADAPT_THRESH:-9,6}"
+    export STRATA_SNAP_MAX="${STRATA_SNAP_MAX:-4}"
+  fi
 fi
 
 if [[ "$PROFILE_CODING_QUALITY" -eq 1 ]]; then
@@ -1166,6 +1186,10 @@ CACHE_DIR="${XDG_CACHE_HOME:-$HOME/.cache}/rusting_strata"
 # Exporta variáveis de runtime validadas (alinhadas ao tune_system_qwen4.sh).
 export CUDA_DEVICE_ORDER
 export STRATA_PREFILL_PROTECT="${STRATA_PREFILL_PROTECT:-1}"
+export STRATA_PRELOAD="${STRATA_PRELOAD:-0}"
+export STRATA_CPU_PREFETCH="${STRATA_CPU_PREFETCH:-0}"
+export STRATA_COLD_KEEP="${STRATA_COLD_KEEP:-1}"
+export STRATA_NO_PAGEOUT="${STRATA_NO_PAGEOUT:-1}"
 export STRATA_DIRECT_ROWS="${STRATA_DIRECT_ROWS:-0}"
 export STRATA_SSD_KEEPALIVE
 export STRATA_CUDA_TRIM_STACK
@@ -1174,11 +1198,23 @@ export STRATA_CUBIN_CACHE_DIR="${STRATA_CUBIN_CACHE_DIR:-$CACHE_DIR}"
 EXPORTED_ENV+=(
   "CUDA_DEVICE_ORDER=$CUDA_DEVICE_ORDER"
   "STRATA_PREFILL_PROTECT=$STRATA_PREFILL_PROTECT"
+  "STRATA_PRELOAD=$STRATA_PRELOAD"
+  "STRATA_CPU_PREFETCH=$STRATA_CPU_PREFETCH"
+  "STRATA_COLD_KEEP=$STRATA_COLD_KEEP"
+  "STRATA_NO_PAGEOUT=$STRATA_NO_PAGEOUT"
   "STRATA_DIRECT_ROWS=$STRATA_DIRECT_ROWS"
   "STRATA_SSD_KEEPALIVE=$STRATA_SSD_KEEPALIVE"
   "STRATA_CUDA_TRIM_STACK=$STRATA_CUDA_TRIM_STACK"
   "STRATA_CUBIN_CACHE_DIR=$STRATA_CUBIN_CACHE_DIR"
 )
+if [[ -n "${STRATA_MTP_ADAPT_THRESH:-}" ]]; then
+  export STRATA_MTP_ADAPT_THRESH
+  EXPORTED_ENV+=("STRATA_MTP_ADAPT_THRESH=$STRATA_MTP_ADAPT_THRESH")
+fi
+if [[ -n "${STRATA_SNAP_MAX:-}" ]]; then
+  export STRATA_SNAP_MAX
+  EXPORTED_ENV+=("STRATA_SNAP_MAX=$STRATA_SNAP_MAX")
+fi
 
 if [[ "$NO_UPDATE_CHECK" -eq 1 ]]; then
   export STRATA_NO_UPDATE_CHECK=1
@@ -1518,6 +1554,8 @@ add_common_flags() {
   [[ -n "$MTP" && "$MTP" != "auto" ]] && flags+=(--mtp "$MTP")
   [[ -n "$SHORT" && "$SHORT" != "auto" ]] && flags+=(--short "$SHORT")
   [[ -n "$SPEC_TYPE" && "$SPEC_TYPE" != "auto" ]] && flags+=(--spec-type "$SPEC_TYPE")
+  [[ -n "$SPEC_NGRAM_SIZE_M" ]] && flags+=(--spec-ngram-size-m "$SPEC_NGRAM_SIZE_M")
+  [[ -n "$SPEC_DRAFT_N_MAX" ]] && flags+=(--spec-draft-n-max "$SPEC_DRAFT_N_MAX")
   [[ -n "$RAM_MARGIN" && "$RAM_MARGIN" != "auto" ]] && flags+=(--ram-margin "$RAM_MARGIN")
   [[ -n "$MAX_RAM" && "$MAX_RAM" != "auto" ]] && flags+=(--max-ram "$MAX_RAM")
   [[ -n "$CACHE_RAM" && "$CACHE_RAM" != "auto" ]] && flags+=(--cache-ram "$CACHE_RAM")
@@ -1548,13 +1586,15 @@ add_calibrate_common_flags() {
     esac
   fi
   [[ -n "$PLE" ]] && cflags+=(--ple "$PLE")
+  [[ -n "$PLE_CACHE_MIB" && "$PLE_CACHE_MIB" != "auto" ]] && cflags+=(--ple-cache-mib "$PLE_CACHE_MIB")
   [[ -n "$VRAM_MARGIN" && "$VRAM_MARGIN" != "auto" ]] && cflags+=(--vram-margin "$VRAM_MARGIN")
   [[ -n "$THREADS" && "$THREADS" != "auto" ]] && cflags+=(--threads "$THREADS")
   [[ -n "$RAM_MARGIN" && "$RAM_MARGIN" != "auto" ]] && cflags+=(--ram-margin "$RAM_MARGIN")
   [[ -n "$MAX_RAM" && "$MAX_RAM" != "auto" ]] && cflags+=(--max-ram "$MAX_RAM")
   [[ -n "$CACHE_RAM" && "$CACHE_RAM" != "auto" ]] && cflags+=(--cache-ram "$CACHE_RAM")
+  [[ -n "$REQUANT" ]] && cflags+=(--dense-requant "$REQUANT")
   [[ "$PREFILL_CPU" -eq 1 ]] && cflags+=(--prefill-cpu)
-  [[ "$PIN_MODE" != "off" && -n "$PIN_MODE" ]] && cflags+=(--pin)
+  [[ "$PIN_MODE" != "off" && -n "$PIN_MODE" ]] && cflags+=(--pin-mode "$PIN_MODE")
   return 0
 }
 
@@ -1878,7 +1918,6 @@ done
 if [[ "$MODE" == "calibrate" ]]; then
   say ""
   warn "a calibração é demorada (limite padrão: ${CAL_MINUTES} min; use --minutes para ajustar) e grava em $CACHE_DIR"
-  if [[ -n "$REQUANT" ]]; then warn "o calibrate não aceita --dense-requant; a medição será sem requant"; fi
 elif [[ "$MODE" == "calibrate-spec" ]]; then
   say ""
   warn "o 'calibrate spec' testa combinações de especulação ($CAL_SPEC_TYPES) e grava em $CACHE_DIR"

@@ -1,0 +1,440 @@
+//! Chunked prefill: the prompt runs through each layer `chunk` tokens at a time with tensor-core GEMMs. Routed experts
+//! run as grouped GEMMs over the chunk's (token, expert) pairs sorted by expert; experts not resident in the cache are
+//! copied into a small staging area, a group of them at a time, each group's copy beside the previous group's GEMMs.
+
+use super::{Ffn, GpuModel, HcAt, Mixer};
+use anyhow::Context;
+use crate::backend::{BATCHED, Backend, Buf, GEMM_BM, MOE_GATE_X, SAME_X};
+use crate::expert_cache::{ExpertCache, MATS};
+use crate::model::Model;
+use crate::weights::Prefetch;
+use super::pf_prof::{self, Pp};
+
+/// What one part of a pipelined prefill hands the next: the chunk's `n` hidden-row values in `buf` (pinned, reused)
+/// or else in `xs`, and the PLE input.
+#[derive(Default)]
+pub(super) struct HandOut {
+    buf: Option<Box<dyn crate::backend::SharedHost>>,
+    pub(super) xs: Vec<f32>,
+    pe: Vec<f32>,
+    n: usize,
+}
+
+/// Three rotating staging groups. On small cards each group holds fewer experts to leave room for cache slots.
+const STAGE: usize = 16;
+
+fn stage_per_group(gpu: &dyn Backend) -> usize {
+    if gpu.mem_info().is_ok_and(|(_, total)| total <= 6 << 30) { 8 } else { STAGE }
+}
+
+/// `STRATA_ZERO_COPY_EXPERTS=1`: the GEMMs of a missed expert read its weights in place, from the file pages
+/// `STRATA_MLOCK_EXPERTS` registered with the device (`Backend::host_ptr`, HIP only), instead of a staged copy.
+/// Off by default because it is slower. A direct read moves the same bytes over the link as the copy (an expert's
+/// second 128-slot tile comes from the cache), but kernel reads reach ~11.8 GB/s against the DMA's 14.1, and blocks
+/// waiting on the bus hold the CUs that the resident experts' tiles would use. RX 9070 XT on PCIe 3.0 x16, this step loop
+/// on 10 GB of Qwen3.8-Flash-Next UD-IQ4_XS experts with a 4096-token chunk's slot counts: 2.91 ms a step staged,
+/// 4.18 in place. Prefill, two runs each: pp 9000 953/1023 tok/s staged, 879/906 in place; pp 32000 1005/1001
+/// staged, 894/892 in place. The logits are bit-identical either way.
+static ZERO_COPY: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| std::env::var_os("STRATA_ZERO_COPY_EXPERTS").is_some_and(|v| v != "0"));
+static MTP_FILL_FULL: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| std::env::var_os("STRATA_MTP_FILL_FULL").is_some_and(|v| v == "1"));
+
+/// Number of staging sections rotated by the copy and compute pipeline.
+const STAGE_GROUPS: usize = 3;
+
+/// Pick whole experts by transfer and compute cost. Every miss saves one expert's
+/// weight transfer, and its CPU cost grows with the number of routed rows.
+fn split_cpu_experts(missed: &mut Vec<usize>, off: &[usize], early_ids: &[usize], frac: f64, fixed: bool, probe: bool) -> Vec<usize> {
+    let count = missed.len();
+    let n_cpu = (count as f64 * frac).round() as usize;
+    if fixed || n_cpu == 0 && !probe || n_cpu == count {
+        return missed.split_off(count - n_cpu);
+    }
+    let rows = |e: usize| off[e + 1] - off[e];
+    let row_total: usize = missed.iter().map(|&e| rows(e)).sum();
+    let cost = |e: usize| row_total + count * rows(e);
+    let target = 2.0 * count as f64 * row_total as f64 * frac;
+    missed.sort_unstable_by_key(|&e| (early_ids.binary_search(&e).is_ok(), rows(e), std::cmp::Reverse(e)));
+    let mut cpu_cost = 0;
+    let mut take = 0;
+    for &e in missed.iter() {
+        let c = cost(e);
+        if (cpu_cost as f64 + c as f64 * 0.5) > target { break; }
+        cpu_cost += c;
+        take += 1;
+    }
+    let mut cpu: Vec<_> = missed.drain(..take.max(1)).collect();
+    cpu.sort_unstable();
+    missed.sort_unstable();
+    cpu
+}
+
+/// Keep GPU expert rows in expert order, with CPU expert rows in one contiguous tail.
+fn pack_expert_rows(off: &[usize], cpu: &[usize]) -> Vec<std::ops::Range<usize>> {
+    if cpu.is_empty() { return off.windows(2).map(|p| p[0]..p[1]).collect(); }
+    let mut ranges: Vec<_> = off.windows(2).map(|p| p[0]..p[1]).collect();
+    let mut next = 0;
+    for on_cpu in [false, true] {
+        for (e, range) in ranges.iter_mut().enumerate() {
+            if cpu.binary_search(&e).is_ok() == on_cpu {
+                let end = next + off[e + 1] - off[e];
+                *range = next..end;
+                next = end;
+            }
+        }
+    }
+    ranges
+}
+
+fn adjust_cpu_frac(frac: f64, cpu: std::time::Duration, gpu: std::time::Duration) -> f64 {
+    const STEP: f64 = 0.02;
+    (frac + if cpu > gpu { -STEP } else { STEP }).clamp(STEP, 1.0)
+}
+
+/// Float offsets into the scratch slab (each region holds `chunk` rows). Mixer and FFN regions alias, and so do the
+/// hyper-connection read and PLE temporaries (`xn` .. `pv`), which run outside both.
+struct Lay { h: usize, a: usize, b: usize, c: usize, d: usize, e: usize, rl: usize, wts: usize, ge: usize, ye: usize, shg: usize, shy: usize, sg: usize, hr: usize,
+             xn: usize, lo: usize, hg: usize, pk: usize, pq: usize, pg: usize, pn: usize, pv: usize, inj: usize, mix: usize, mo: usize, emb: usize }
+
+pub(super) struct Scratch {
+    pub chunk: usize,
+    lay: Lay,
+    slab: Buf,
+    /// `[chunk, 3 * n_embd]` hidden states captured before EAGLE3 `extract_layers`.
+    feat: Option<Buf>,
+    /// `[chunk, n_ids * n_embd]` post-layer hidden states captured for DFlash `target_layer_ids`.
+    dflash_feat: Option<Buf>,
+    /// ids | xrow | inv, `chunk * k` each.
+    ints: Buf,
+    tiles: Buf,
+    staging: Buf,
+    stage_per_group: usize,
+}
+
+struct Plan { lay: Lay, total: usize, feat: usize, dflash_feat: usize, ints: usize, tiles: usize, staging: usize }
+
+fn plan(m: &Model, chunk: usize, stage: usize) -> Plan {
+    let c = &m.cfg;
+    let mut stage_bytes = 0;
+    let max_il = if c.n_nextn > 0 && c.eagle3.is_none() { c.n_layer + 1 } else { c.n_layer };
+    for il in 0..max_il {
+        if il < c.n_layer && !c.is_moe_layer(il) { continue; }
+        let mut b = 0;
+        for name in MATS {
+            if let Ok(t) = m.w.layer(il, name) {
+                b = (b + t.expert(0, c.n_expert).data.len()).next_multiple_of(16); // as ExpertCache lays out a slot
+            }
+        }
+        stage_bytes = stage_bytes.max(b);
+    }
+    let (ne, k) = (c.n_embd, c.n_expert_used.max(1));
+    let (nv, kv, channels) = (c.ssm_dt_rank, c.n_head_kv * c.head_dim, c.ssm_d_inner + 2 * c.ssm_n_group * c.ssm_d_state);
+    let q = c.n_head * c.head_dim;
+    let hd = c.hc_n.max(1) * ne;
+    let (h, base) = (hd * chunk, (hd + ne) * chunk); // x (hc_n streams a token) at 0, then h
+    let mut at = base;
+    let mut take = |n: usize| { let o = at; at += n * chunk; o };
+    let (a, b, c2, d, e) = (take((2 * q).max(channels).max(2 * ne)), take(q.max(c.ssm_d_inner)), take(channels.max(3 * kv).max(if c.idx_top_k > 0 { (1 + 2 * super::QSA_H) * super::QSA_D } else { 0 })), take(q.max(c.ssm_d_inner)), take(2 * nv));
+    let mix_end = at;
+    at = base;
+    let mut take = |n: usize| { let o = at; at += n * chunk; o };
+    let (rl, wts, ge) = (take(c.n_expert), take(k), take((k * c.n_ff_exp).max(c.n_ff)));
+    let (ye, shg, shy, sg) = (take(k * ne), take(c.n_ff_shexp), take(ne), take(1));
+    let hr = take(if c.hadamard.is_some() { ne } else { 0 });  // Gyro files: the rotated h
+    let mut total = at.max(mix_end);
+    // A dense file's hr also holds the rotated attention and ssm_out inputs, which can be wider than n_embd.
+    let hw = ne.max(c.n_head * c.head_dim).max(c.ssm_d_inner);
+    let hr = if c.hadamard.as_ref().is_some_and(|r| r.dense) { total += hw * chunk; total - hw * chunk } else { hr };
+    let (mut xn, mut lo, mut hg, mut pk, mut pq, mut pg, mut pn, mut pv, mut inj, mut mix, mut mo, mut emb) = Default::default();
+    if c.hc_n > 0 {
+        at = base;
+        let mut take = |n: usize| { let o = at; at += n * chunk; o };
+        (xn, lo, hg, pk, pq, pg, pn, pv) = (take(hd), take(c.hc_rank), take(hd), take(hd), take(hd), take(hd), take(hd), take(ne));
+        at = at.max(total);
+        let mut take = |n: usize| { let o = at; at += n * chunk; o };
+        (inj, mix, mo, emb) = (take(c.hc_n), take(ne), take(ne), take(ne));
+        total = at;
+    } else if c.mhc_streams > 0 {
+        let md = c.mhc_streams * ne;
+        at = base;
+        let mut take = |n: usize| { let o = at; at += n * chunk; o };
+        xn = take(md);
+        at = at.max(total);
+        let mut take = |n: usize| { let o = at; at += n * chunk; o };
+        (hg, mix, mo) = (take(md), take(ne), take(ne));
+        total = at;
+    }
+    let n_tiles = 3 * (chunk * k / GEMM_BM + 2 * c.n_expert);
+    Plan {
+        lay: Lay { h, a, b, c: c2, d, e, rl, wts, ge, ye, shg, shy, sg, hr, xn, lo, hg, pk, pq, pg, pn, pv, inj, mix, mo, emb },
+        total,
+        feat: if c.eagle3.is_some() { 3 * ne * chunk } else { 0 },
+        dflash_feat: c.dflash.as_ref().map_or(0, |dc| dc.target_layer_ids.len() * ne * chunk),
+        ints: 4 * chunk * k,
+        tiles: 2 * n_tiles,
+        staging: if c.is_moe() { STAGE_GROUPS * stage * stage_bytes } else { 0 },
+    }
+}
+
+impl Scratch {
+    pub fn new(m: &Model, gpu: &dyn Backend, chunk: usize) -> anyhow::Result<Scratch> {
+        let stage = stage_per_group(gpu);
+        let p = plan(m, chunk, stage);
+        Scratch::from_plan(gpu, chunk, gpu.zeros::<f32>(p.total)?, p, stage)
+    }
+
+    pub fn with_slab(m: &Model, gpu: &dyn Backend, chunk: usize, slab: Buf) -> anyhow::Result<Scratch> {
+        let stage = stage_per_group(gpu);
+        let p = plan(m, chunk, stage);
+        anyhow::ensure!(slab.len() >= 4 * p.total, "prefill slab: {} bytes, {} needed for {chunk} tokens", slab.len(), 4 * p.total);
+        gpu.memset(&slab)?;
+        Scratch::from_plan(gpu, chunk, slab, p, stage)
+    }
+
+    fn from_plan(gpu: &dyn Backend, chunk: usize, slab: Buf, p: Plan, stage_per_group: usize) -> anyhow::Result<Scratch> {
+        Ok(Scratch {
+            chunk, lay: p.lay,
+            slab,
+            feat: (p.feat > 0).then(|| gpu.zeros::<f32>(p.feat)).transpose()?,
+            dflash_feat: (p.dflash_feat > 0).then(|| gpu.zeros::<f32>(p.dflash_feat)).transpose()?,
+            ints: gpu.zeros::<i32>(p.ints)?, tiles: gpu.zeros::<u64>(p.tiles)?,
+            staging: gpu.zeros::<u8>(p.staging)?, stage_per_group,
+        })
+    }
+
+    pub fn slab_bytes(m: &Model, chunk: usize) -> usize { 4 * plan(m, chunk, 0).total }
+
+    pub fn bytes_for(m: &Model, gpu: &dyn Backend, chunk: usize) -> usize {
+        let p = plan(m, chunk, stage_per_group(gpu));
+        4 * (p.total + p.feat + p.dflash_feat + p.ints) + 8 * p.tiles + p.staging
+    }
+
+    pub fn extra_bytes(m: &Model, gpu: &dyn Backend, chunk: usize) -> usize { Scratch::bytes_for(m, gpu, chunk) - Scratch::slab_bytes(m, chunk) }
+
+    pub fn fit_chunk(m: &Model, budget: usize, min: usize, max: usize) -> usize {
+        let (mut lo, mut hi, mut best) = (min, max.max(min), min);
+        while lo <= hi {
+            let mid = lo + (hi - lo) / 2;
+            if Scratch::slab_bytes(m, mid) <= budget { best = mid; lo = mid + 1 } else { hi = mid - 1 }
+        }
+        best
+    }
+# Otimizações implementadas
+
+Este documento descreve o que foi mudado no código, por que cada mudança
+existe e como ela é acionada. Os números completos estão em
+[`benchmarks.md`](benchmarks.md); os relatórios originais, em
+[`archive/`](archive/README.md).
+
+O princípio comum às quatro frentes é o mesmo: a GTX 1650 tem 4 GiB físicos
+(≈ 3.713 MiB livres com o desktop ativo), o modelo tem ≈ 31,7 GB e a RAM
+DDR4 single-channel da bancada entrega ≈ 25–33 GB/s. O ganho vem de manter o
+que é quente na VRAM, mover para a CPU apenas o que compensa, cortar bytes
+transferidos e sobrepor I/O, DMA e CPU sem esconder o custo numérico.
+
+## M1 — VRAM e requantização
+
+Commits: `e193e063` (implementação) e `17c98a0e` (correção da regressão do
+modo dinâmico). Principais arquivos: `src/gpu_model/requant.rs`,
+`src/quant/requant.rs`, `src/gpu_model.rs`, `src/gpu_model/prefill.rs`,
+`src/expert_cache.rs`, `src/cuda/mod.rs`, `src/backend.rs`, `src/main.rs`,
+`src/quant/mod.rs` e `docs/USAGE.md`.
+
+### Requantização de matrizes densas no carregamento
+
+`--dense-requant FORMAT[+head]` reencoda matrizes densas elegíveis para
+`q4_0`, `q5_0`, `q8_0` ou `iq4_nl` durante a carga. O sufixo `+head` inclui
+`output.weight`. O motor preserva tensores que já são menores ou do mesmo
+tamanho, roteadores e especialistas roteados; o GGUF é aberto somente para
+leitura e nada é regravado em disco.
+
+- No `full-mixed`, a requantização `q4_0+head` reduziu **1015,6 MiB** dos
+  pesos densos enviados à GPU; no `full-bench` BF16, **3092,8 MiB**.
+- O espaço liberado vira cache de especialistas (290 → 920 residentes no
+  chunk 512 do `full-mixed`).
+- É uma transformação **com perda**: em pesos reais, a PPL de 1020 tokens
+  passou de 5,4280 para 5,5298 (+1,88%) com 649,5 MiB de densos reduzidos.
+  Por isso o launcher oferece `--quality` (desliga a requantização e usa
+  `--kv q8`) e `--no-requant`.
+
+### Projeção de saída em host (`--head-host`)
+
+A projeção `output.weight` pode ser fixada e mapeada em RAM, inclusive depois
+de requantizada. A seleção automática considera CUDA com até 6 GiB e a folga
+restante para especialistas. O custo é ler a projeção pelo PCIe a cada token
+(≈ 2,8–3,3 GB/s na bancada); o benefício é abrir espaço na VRAM.
+
+### Perfil STRP somente leitura (`--strp-profile`)
+
+O motor aceita um perfil STRP v1 que semeia a ordem inicial dos especialistas
+no cache de GPU (`--strp-profile PATH` ou `STRATA_STRP_PROFILE`). O arquivo
+não é modificado; as prioridades globais são preservadas e a adaptação em
+execução continua ativa. O launcher repassa `--strp-profile` quando definido.
+
+### Staging de prefill e arena dinâmica
+
+- Em placas de até 6 GiB, o staging de prefill cai de 16 para 8 slots por
+  grupo, reduzindo buffers temporários.
+- O dimensionamento da arena dinâmica passou a calcular explicitamente as
+  reservas de cache, QSA e scratch conforme a VRAM disponível, em vez de
+  superdimensionar tudo para o teto de contexto.
+- A correção `17c98a0e` (após a regressão de −17,2% em pp2048 no modo
+  dinâmico) limita o crescimento do slab de prefill a
+  `repouso + pool/16` e encontra por busca binária o maior chunk viável para
+  aquelas reservas. Na GTX 1650, isso limita o chunk a **595 tokens**; prompts
+  de 512 e 2048 usam buffer efetivo de 512 tokens (132 MB), deslocam 37 slots
+  e reservam 87 MB de host cache, contra 2048 tokens/530 MB, 268 slots e
+  993 MB antes da correção.
+- Limites CUDA observados nesta GTX: pilha de 512 B, printf de 256 KiB e
+  heap de 4 MiB.
+
+## M2 — CPU, memória e barramento
+
+Commit: `30ac62bb`. Principais arquivos: `src/tmac.rs` (novo),
+`src/bus_router.rs` (novo), `src/cpu_moe.rs`, `src/cpu_worker.rs`,
+`src/weights.rs`, `src/gguf.rs`, `src/gpu_model/prefill.rs`, `src/main.rs`.
+
+### T-MAC: tabelas bit-plane sem gather
+
+`src/tmac.rs` implementa GEMV de especialistas frios na CPU com tabelas de
+consulta (*lookup tables*) em vez de multiplicação direta:
+
+- cada bloco de 32 linhas é empacotado em planos de bits do MSB ao LSB, em
+  grupos de 32 ou 64 elementos, com escalas FP16 em pares ímpar/par e vieses
+  afins opcionais;
+- as ativações são quantizadas uma vez por vetor em LUTs `u8` de soma de 4
+  pesos, indexadas por `vpermb` (AVX-512VBMI), `vpshufb` (AVX-512BW) ou
+  equivalentes AVX2 — sem `vpgather*`;
+- há um formato de cache `TMAC\x00\x01` alinhado a páginas para `mmap`
+  persistente.
+
+Flags: `--cold-lut` (precisão automática de 2 a 4 bits),
+`--cold-q2-lut` (≈ 2,5 bpw), `--cold-q3-lut` (≈ 3,5 bpw) e
+`--cold-lut-cache PATH`.
+
+**Veredito na bancada:** os testes com `--cold-q2-lut` e `--cold-q3-lut` em
+RAM anônima com o `full-mixed` (11,8 GiB de especialistas Q4_0 + 31 GiB de
+RAM) regrediram de forma acentuada (pp512 71,8 e 40,4 tok/s contra 245,2 do
+modo normal; thrash de swap e mais misses). O T-MAC permanece disponível
+como opção explícita, mas **não** é ligado pelo launcher nem pelo padrão do
+motor.
+
+### Afinidade Tiger Lake (`--pin-mode`)
+
+`--pin-mode` aceita `off`, `physical-all`, `dedicated-host`, `pcores` e
+`pcores-smt`. O launcher usa `physical-all`: os workers de especialistas são
+fixados nos 4 núcleos físicos (0..3), sem dedicar o núcleo 0 ao driver. O
+modo `dedicated-host` (alias de `--pin`) reserva o núcleo físico 0 e irmãos
+SMT para a thread do host. Na sonda, quatro núcleos fixos superaram a execução
+sem pinagem em ≈ 10,5% de banda. O ganho de M2/M3 com `physical-all` +
+roteador + PLE foi de +32,1% em pp512 sobre o M1 AVX-512.
+
+### Huge pages seletivas
+
+Buffers de especialistas e T-MAC recebem `MADV_HUGEPAGE`; o tensor
+`per_layer_token_embd.weight` (PLE) recebe `MADV_NOHUGEPAGE` para não
+fragmentar a memória com páginas gigantes. O sistema da bancada está com
+`transparent_hugepage/enabled=[madvise]` e `defrag=[madvise]`, então as
+políticas são aplicadas no `mmap` sem depender de THP global `always`.
+
+### Roteador de makespan `DMA || CPU` (`src/bus_router.rs`)
+
+O `BusMakespanRouter` mede na carga `DMA sozinho`, `DMA || CPU` e o trabalho
+concorrente com um buffer de 64 MiB (acima da LLC de 8 MiB) e estima a banda
+conjunta. A partir de um modelo de custo residual, escolhe o subconjunto de
+especialistas faltantes que minimiza o makespan do prefill (e a fatia de host
+share), suprimindo o offload de CPU quando a contenção no barramento custa
+mais do que a CPU adiciona.
+
+Um bug de ordenação foi corrigido em `pick_cpu_experts`: os retornos
+antecipados de supressão aconteciam depois de ordenar `missed` por
+`(early, rows, Reverse(e))`, deixando o vetor fora de ordem por ID quando
+`observe()` suprimia o offload em camadas tardias; isso invertia `lo..hi`
+em `prefill.rs` e causava `CUDA_ERROR_OUT_OF_MEMORY` na camada 37. A
+validação passou a ocorrer antes da ordenação e há `sort_unstable()` em
+todos os caminhos.
+
+## M3 — PLE e QSA host-KV
+
+Commit: `4cfd12d8` (mais ajuste de contagem de kernels em `b6361bf1`).
+Principais arquivos: `src/io_uring_direct.rs` (novo), `src/model.rs`,
+`src/gpu_model.rs`, `src/gpu_model/prefill.rs`, `src/cuda/kernels.cu`,
+`src/cuda/mod.rs`, `src/backend.rs`, `src/main.rs`.
+
+### M3.1 — Cache e prefetch do PLE
+
+O PLE (`per_layer_token_embd.weight`, ≈ 4 GiB no Qwen4 real) é lido de forma
+esparsa a cada token. O motor agora combina:
+
+- leitor em lote com `io_uring` e `O_DIRECT`, com fallback automático para um
+  pool de 8 threads fazendo `pread` paralelo quando `io_uring` não está
+  disponível (na caixa de execução o `io_uring_setup` retornava `ENOSYS`);
+- cache CLOCK de 64 shards de linhas comprimidas, orçado por
+  `--ple-cache-mib` (padrão 256 MiB; `0` desliga);
+- `PlePrefetcher` assíncrono que antecipa linhas durante o prefill em
+  múltiplos chunks, sem bloquear a GPU.
+
+Com `--ple-cache-mib 0` como controle, o cache de 256 MiB rendeu +4,5% de
+prefill e +2,2% de decode em prompt 512, e +9,3%/+1,7% em prompt 2048. No
+`mini`, `--ple-cache-mib 16` e `0` produziram saída idêntica bit a bit.
+
+O launcher usa `--ple-cache-mib 256` por padrão e `--long-ctx` combina
+`STRATA_KV_HOST=all`, `--kv f16` e `--kv-block-cache-mib 64`.
+
+### M3.2 — Cache de blocos do host-KV em VRAM
+
+Quando o KV vive na RAM (`STRATA_KV_HOST`), a QSA precisa buscar blocos a
+cada passo. O motor ganhou um cache associativo de 32 vias em VRAM, com
+substituição CLOCK, para blocos F16 de 4 posições:
+
+- `--kv-block-cache-mib N` define o orçamento (padrão `0`; o launcher usa
+  `64` em `--long-ctx`);
+- kernels CUDA `hk_reset_cache`, `hk_probe_resolve` e `hk_fill` resolvem e
+  preenchem os blocos;
+- blocos de cauda/parciais (`blk >= step[0] / 4`) e conflitos de overflow vão
+  para slots `bypass`, preservando a correção;
+- o cache é invalidado em `reset`, `rollback` e `restore_state` e entra na
+  chave do grafo CUDA (bit 53) para não reutilizar um grafo com layout
+  diferente.
+
+No `mini` (`STRATA_KV_HOST=all`), `--kv-block-cache-mib 16`, `1` (sob
+evicção) e `0` (inclusive com `--spec-type ngram-simple`) produziram saída
+idêntica bit a bit. Em `pp4096` com `--kv f16`, `64` MiB elevou o decode de
+27,30 para 34,20 tok/s (+25,3%), com 850 especialistas residentes contra 890
+e o mesmo pico de 3327 MiB.
+
+## M4 — Operação, launcher e extras
+
+### Launcher `run-qwen4-optimized.sh`
+
+`bench/gtx1650/scripts/run-qwen4-optimized.sh` substitui o launcher legado
+(`scripts/legacy/run_qwen4_gtx1650.sh`). Defaults de produção:
+
+```text
+--gpu --backend cuda --device 0
+--pin-mode physical-all
+--ple-cache-mib 256
+--prefill-cpu
+--vram-margin 384
+--dense-requant q4_0+head
+--ctx 16384 --kv q5 --chunk 512 --mtp 0 --short 32 --threads 4
+```
+
+Ele aceita `--long-ctx` (KV em RAM + `--kv f16` + cache de blocos de 64 MiB),
+`--quality` (sem requantização, `--kv q8`), `--calibrated` (usa chunk, MTP,
+short e threads da calibração do modelo), `--dry-run`, `--version`, `--log`,
+`--model`, `--host`, `--port` e repassa argumentos extras ao motor. Lê a
+calibração do modelo sem sobrescrevê-la e avisa quando uma flag explícita
+substitui um valor calibrado. Eleva `ulimit -l` e aplica `nice`/`ionice`
+quando permitido. O caminho do binário é o `target/release/rustingstrata` da
+raiz do checkout; o modelo deve ser informado por `--model` ou `MODEL`.
+
+`bench/gtx1650/scripts/tune_system_qwen4.sh` é um utilitário separado
+(`--check`, `--apply-user`, `--apply-root`, `--revert`) para auditar e ajustar
+governor, `vm.swappiness`, THP, `io_uring`, scheduler/read-ahead do NVMe e
+persistência da GPU, com backup das mudanças de root.
+
+### Reserva de saída no servidor e continuidade OpenCode
+
+Dois commits de operação foram adicionados à branch:
+
+- `21dab096` — `--min-output-tokens N` no servidor: rejeita com HTTP 400 uma

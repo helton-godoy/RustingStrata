@@ -93,6 +93,18 @@ impl Mailbox {
     }
 }
 
+fn cpu_prefetch_for(fits_ram: bool, env: Option<&str>) -> bool {
+    match env {
+        Some("0") => false,
+        Some(_) => true,
+        None => !fits_ram,
+    }
+}
+
+fn cpu_prefetch_enabled() -> bool {
+    cpu_prefetch_for(crate::weights::fits_ram(), std::env::var("STRATA_CPU_PREFETCH").ok().as_deref())
+}
+
 pub struct CpuWorker {
     _mem: Buf,
     host: usize,
@@ -140,13 +152,12 @@ impl CpuWorker {
             .thread_name(|i| format!("strata-experts-{i}"))
             .start_handler(move |i| if let Some(c) = cores.as_ref().and_then(|c| c.get(i)) { pin_to(*c) })
             .build()?;
-        let thread = std::thread::Builder::new().name("strata-cpu-experts".into()).spawn(move || pool.install(move || {
+        let thread = std::thread::Builder::new().name("strata-cpu-experts".into()).spawn(move || {
+            // Spawn the madvise prefetch thread OUTSIDE `pool.install` so it inherits the host thread's full CPU
+            // mask instead of a pinned Rayon worker's single physical core.
+            let pre = cpu_prefetch_enabled().then(crate::weights::Prefetch::start);
+            pool.install(move || {
             let m = unsafe { &*(mp as *const Model) };
-            // Missed experts not in the page cache are read from the drive: reading all of a layer's ahead keeps
-            // the reads in flight together instead of one page fault at a time per compute thread.
-            // Not when the model fits in RAM (the preload keeps it in the page cache): the thread's madvise calls then
-            // only take CPU time from the expert threads, a core of the pinned pool (it inherits a pool thread's pin).
-            let pre = (!crate::weights::fits_ram()).then(crate::weights::Prefetch::start);
             let fused_enabled = !m.w.g.moe.no_fused;
             let fused: Vec<bool> = (0..=moe_layers.iter().copied().max().unwrap_or(0))
                 .map(|il| fused_enabled && crate::cpu_moe::fused_experts_supported(m, il)).collect();
@@ -264,7 +275,8 @@ impl CpuWorker {
 
                 }
             }
-        }))?;
+            });
+        })?;
         Ok(CpuWorker { _mem: mem, host, dev, layout, seq: 0, layers, tx: Some(tx), stop, busy_ns, thread: Some(thread) })
     }
 
@@ -582,5 +594,13 @@ mod tests {
         let hyb = vec![(0, 0, 1024), (1, 0, 1024), (2, 2, 1024), (3, 2, 1024), (4, 4, 512), (5, 5, 512)];
         assert_eq!(select_pin_cores(&hyb, PinMode::Pcores, 4), Some((vec![0, 2], false)));
         assert_eq!(select_pin_cores(&hyb, PinMode::PcoresSmt, 4), Some((vec![0, 2, 1, 3], false)));
+    }
+
+    #[test]
+    fn cpu_prefetch_policy_respects_fits_ram_and_override() {
+        assert!(cpu_prefetch_for(false, None));
+        assert!(!cpu_prefetch_for(true, None));
+        assert!(!cpu_prefetch_for(false, Some("0")));
+        assert!(cpu_prefetch_for(true, Some("1")));
     }
 }

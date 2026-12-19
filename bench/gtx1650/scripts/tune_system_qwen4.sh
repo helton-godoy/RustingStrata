@@ -15,7 +15,7 @@ NVME_DEV="${QWEN4_NVME_DEV:-nvme0n1}"
 
 usage() {
     cat <<EOF
-Usage: $0 [--check | --apply-user | --apply-root | --revert]
+Usage: $0 [--check | --apply-user | --apply-root | --revert | --install-persistent | --uninstall-persistent]
 EOF
 }
 
@@ -105,6 +105,10 @@ apply_user() {
 # Source or export these in your inference shell (alinhado ao run-qwen4-optimized.sh):
 export CUDA_DEVICE_ORDER=PCI_BUS_ID
 export STRATA_PREFILL_PROTECT=1
+export STRATA_PRELOAD=0
+export STRATA_CPU_PREFETCH=0
+export STRATA_COLD_KEEP=1
+export STRATA_NO_PAGEOUT=1
 export STRATA_DIRECT_ROWS=0
 export STRATA_NO_UPDATE_CHECK=1
 export STRATA_SSD_KEEPALIVE=100
@@ -121,28 +125,70 @@ apply_root() {
         exit 1
     fi
     mkdir -p "$BACKUP_DIR"
-    echo "Saving current settings to $BACKUP_DIR..."
+    if [ ! -f "$BACKUP_DIR/swappiness" ]; then
+        echo "Saving current settings to $BACKUP_DIR..."
+        cat /proc/sys/vm/swappiness > "$BACKUP_DIR/swappiness"
+        [ -r /proc/sys/vm/page-cluster ] && cat /proc/sys/vm/page-cluster > "$BACKUP_DIR/page_cluster" || true
+        cat /sys/kernel/mm/transparent_hugepage/enabled | sed -n 's/.*\[\(.*\)\].*/\1/p' > "$BACKUP_DIR/thp_enabled"
+        cat "/sys/block/$NVME_DEV/queue/read_ahead_kb" > "$BACKUP_DIR/read_ahead_kb"
+        cat "/sys/block/$NVME_DEV/queue/nr_requests" > "$BACKUP_DIR/nr_requests"
+        [ -r "/sys/block/$NVME_DEV/queue/iostats" ] && cat "/sys/block/$NVME_DEV/queue/iostats" > "$BACKUP_DIR/nvme_iostats" || true
+        if [ -d /sys/block/sda/queue ]; then
+            [ -r /sys/block/sda/queue/read_ahead_kb ] && cat /sys/block/sda/queue/read_ahead_kb > "$BACKUP_DIR/sda_read_ahead_kb" || true
+            [ -r /sys/block/sda/queue/iostats ] && cat /sys/block/sda/queue/iostats > "$BACKUP_DIR/sda_iostats" || true
+        fi
+        cat /sys/devices/system/cpu/cpu0/cpufreq/scaling_governor > "$BACKUP_DIR/governor"
+        [ -r /sys/devices/system/cpu/intel_pstate/hwp_dynamic_boost ] && cat /sys/devices/system/cpu/intel_pstate/hwp_dynamic_boost > "$BACKUP_DIR/hwp_dynamic_boost" || true
+    fi
 
-    cat /proc/sys/vm/swappiness > "$BACKUP_DIR/swappiness"
-    cat /sys/kernel/mm/transparent_hugepage/enabled | sed -n 's/.*\[\(.*\)\].*/\1/p' > "$BACKUP_DIR/thp_enabled"
-    cat "/sys/block/$NVME_DEV/queue/read_ahead_kb" > "$BACKUP_DIR/read_ahead_kb"
-    cat "/sys/block/$NVME_DEV/queue/nr_requests" > "$BACKUP_DIR/nr_requests"
-    cat /sys/devices/system/cpu/cpu0/cpufreq/scaling_governor > "$BACKUP_DIR/governor"
+    local zram_active=0
+    if grep -q '^/dev/zram' /proc/swaps 2>/dev/null; then
+        zram_active=1
+    elif command -v zramctl >/dev/null 2>&1; then
+        modprobe zram >/dev/null 2>&1 || true
+        local zdev=""
+        zdev=$(zramctl --find --size 8G --algorithm zstd 2>/dev/null || zramctl --find --size 8G --algorithm lz4 2>/dev/null || true)
+        if [ -z "$zdev" ] && [ -r /sys/class/zram-control/hot_add ]; then
+            local zid
+            zid=$(cat /sys/class/zram-control/hot_add 2>/dev/null || true)
+            if [ -n "$zid" ] && [ -b "/dev/zram$zid" ]; then
+                zdev="/dev/zram$zid"
+                zramctl "$zdev" --size 8G --algorithm zstd >/dev/null 2>&1 || zramctl "$zdev" --size 8G --algorithm lz4 >/dev/null 2>&1 || zdev=""
+            fi
+        fi
+        if [ -n "$zdev" ] && mkswap "$zdev" >/dev/null 2>&1 && swapon -p 100 "$zdev" >/dev/null 2>&1; then
+            zram_active=1
+            echo "$zdev" > "$BACKUP_DIR/zram_created"
+        elif [ -n "$zdev" ]; then
+            zramctl --reset "$zdev" >/dev/null 2>&1 || true
+        fi
+    fi
 
-    sysctl -w vm.swappiness=1 >/dev/null
+    if [ "$zram_active" -eq 1 ]; then
+        sysctl -w vm.swappiness=10 >/dev/null
+        [ -w /proc/sys/vm/page-cluster ] && sysctl -w vm.page-cluster=0 >/dev/null || true
+    else
+        sysctl -w vm.swappiness=1 >/dev/null
+    fi
     echo madvise > /sys/kernel/mm/transparent_hugepage/enabled
     echo 8 > "/sys/block/$NVME_DEV/queue/read_ahead_kb"
     echo 1023 > "/sys/block/$NVME_DEV/queue/nr_requests"
+    [ -w "/sys/block/$NVME_DEV/queue/iostats" ] && echo 0 > "/sys/block/$NVME_DEV/queue/iostats" || true
     if [ -w "/sys/block/$NVME_DEV/queue/scheduler" ]; then
         echo none > "/sys/block/$NVME_DEV/queue/scheduler" 2>/dev/null || true
     fi
+    if [ -d /sys/block/sda/queue ]; then
+        [ -w /sys/block/sda/queue/read_ahead_kb ] && echo 16 > /sys/block/sda/queue/read_ahead_kb || true
+        [ -w /sys/block/sda/queue/iostats ] && echo 0 > /sys/block/sda/queue/iostats || true
+    fi
+    [ -w /sys/devices/system/cpu/intel_pstate/hwp_dynamic_boost ] && echo 1 > /sys/devices/system/cpu/intel_pstate/hwp_dynamic_boost || true
     for g in /sys/devices/system/cpu/cpu*/cpufreq/scaling_governor; do
         [ -w "$g" ] && echo performance > "$g"
     done
     if command -v nvidia-smi >/dev/null 2>&1; then
         nvidia-smi -pm 1 >/dev/null 2>&1 || true
     fi
-    echo "Root optimizations applied. Run '$0 --revert' to restore."
+    echo "Root optimizations applied (zram=$zram_active). Run '$0 --revert' to restore."
 }
 
 revert_root() {
@@ -154,10 +200,23 @@ revert_root() {
         echo "No backup found in $BACKUP_DIR" >&2
         exit 1
     fi
+    if [ -f "$BACKUP_DIR/zram_created" ]; then
+        local zdev
+        zdev=$(cat "$BACKUP_DIR/zram_created")
+        [ "$zdev" = "1" ] && zdev=/dev/zram0
+        [ -b "$zdev" ] && swapoff "$zdev" >/dev/null 2>&1 || true
+        [ -b "$zdev" ] && zramctl --reset "$zdev" >/dev/null 2>&1 || true
+        rm -f "$BACKUP_DIR/zram_created"
+    fi
     [ -r "$BACKUP_DIR/swappiness" ] && sysctl -w "vm.swappiness=$(cat "$BACKUP_DIR/swappiness")" >/dev/null
+    [ -r "$BACKUP_DIR/page_cluster" ] && [ -w /proc/sys/vm/page-cluster ] && sysctl -w "vm.page-cluster=$(cat "$BACKUP_DIR/page_cluster")" >/dev/null || true
     [ -r "$BACKUP_DIR/thp_enabled" ] && echo "$(cat "$BACKUP_DIR/thp_enabled")" > /sys/kernel/mm/transparent_hugepage/enabled
     [ -r "$BACKUP_DIR/read_ahead_kb" ] && echo "$(cat "$BACKUP_DIR/read_ahead_kb")" > "/sys/block/$NVME_DEV/queue/read_ahead_kb"
     [ -r "$BACKUP_DIR/nr_requests" ] && echo "$(cat "$BACKUP_DIR/nr_requests")" > "/sys/block/$NVME_DEV/queue/nr_requests"
+    [ -r "$BACKUP_DIR/nvme_iostats" ] && [ -w "/sys/block/$NVME_DEV/queue/iostats" ] && echo "$(cat "$BACKUP_DIR/nvme_iostats")" > "/sys/block/$NVME_DEV/queue/iostats" || true
+    [ -r "$BACKUP_DIR/sda_read_ahead_kb" ] && [ -w /sys/block/sda/queue/read_ahead_kb ] && echo "$(cat "$BACKUP_DIR/sda_read_ahead_kb")" > /sys/block/sda/queue/read_ahead_kb || true
+    [ -r "$BACKUP_DIR/sda_iostats" ] && [ -w /sys/block/sda/queue/iostats ] && echo "$(cat "$BACKUP_DIR/sda_iostats")" > /sys/block/sda/queue/iostats || true
+    [ -r "$BACKUP_DIR/hwp_dynamic_boost" ] && [ -w /sys/devices/system/cpu/intel_pstate/hwp_dynamic_boost ] && echo "$(cat "$BACKUP_DIR/hwp_dynamic_boost")" > /sys/devices/system/cpu/intel_pstate/hwp_dynamic_boost || true
     if [ -r "$BACKUP_DIR/governor" ]; then
         local gov
         gov=$(cat "$BACKUP_DIR/governor")
@@ -171,11 +230,61 @@ revert_root() {
     echo "Reverted settings from $BACKUP_DIR."
 }
 
+install_persistent() {
+    if [ "$(id -u)" -ne 0 ]; then
+        echo "ERROR: --install-persistent requires root privileges." >&2
+        exit 1
+    fi
+    local self_path
+    self_path="$(readlink -f "$0")"
+    cat >/etc/sysctl.d/99-rustingstrata-qwen4.conf <<'EOF'
+vm.swappiness = 10
+vm.page-cluster = 0
+EOF
+    cat >/etc/udev/rules.d/60-qwen4-nvme.rules <<EOF
+ACTION=="add|change", KERNEL=="$NVME_DEV", ATTR{queue/read_ahead_kb}="8", ATTR{queue/scheduler}="none", ATTR{queue/nr_requests}="1023", ATTR{queue/iostats}="0"
+ACTION=="add|change", KERNEL=="sda", ATTR{queue/read_ahead_kb}="16", ATTR{queue/iostats}="0"
+EOF
+    cat >/etc/systemd/system/qwen4-infer-tune.service <<EOF
+[Unit]
+Description=Qwen4 35B-A3B Inference Host Tuning (ZRAM, NVMe, CPU, GTX 1650)
+After=local-fs.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=$self_path --apply-root
+ExecStop=$self_path --revert
+
+[Install]
+WantedBy=multi-user.target
+EOF
+    sysctl --system >/dev/null 2>&1 || true
+    udevadm control --reload-rules >/dev/null 2>&1 || true
+    systemctl daemon-reload >/dev/null 2>&1 && systemctl enable --now qwen4-infer-tune.service >/dev/null 2>&1 || true
+    echo "Installed persistent sysctl, udev rules, and systemd unit qwen4-infer-tune.service."
+}
+
+uninstall_persistent() {
+    if [ "$(id -u)" -ne 0 ]; then
+        echo "ERROR: --uninstall-persistent requires root privileges." >&2
+        exit 1
+    fi
+    systemctl disable --now qwen4-infer-tune.service >/dev/null 2>&1 || true
+    rm -f /etc/systemd/system/qwen4-infer-tune.service /etc/sysctl.d/99-rustingstrata-qwen4.conf /etc/udev/rules.d/60-qwen4-nvme.rules
+    systemctl daemon-reload >/dev/null 2>&1 || true
+    udevadm control --reload-rules >/dev/null 2>&1 || true
+    sysctl --system >/dev/null 2>&1 || true
+    echo "Removed persistent tuning files and systemd service."
+}
+
 case "${1:---check}" in
     --check) check_sys ;;
     --apply-user) apply_user ;;
     --apply-root) apply_root ;;
     --revert) revert_root ;;
+    --install-persistent) install_persistent ;;
+    --uninstall-persistent) uninstall_persistent ;;
     -h|--help) usage ;;
     *) usage; exit 1 ;;
 esac

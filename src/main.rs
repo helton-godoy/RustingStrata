@@ -409,6 +409,15 @@ struct CalibSetup {
     /// As `--pin` of the other commands.
     #[arg(long)]
     pin: bool,
+    /// CPU pinning topology mode: off, physical-all, dedicated-host, pcores, or pcores-smt (`--pin` aliases dedicated-host).
+    #[arg(long, value_name = "MODE")]
+    pin_mode: Option<rusting_strata::gguf::PinMode>,
+    /// Compressed-row CLOCK cache budget in MiB for `per_layer_token_embd.weight` (`0` disables).
+    #[arg(long, value_name = "N")]
+    ple_cache_mib: Option<usize>,
+    /// Requantize eligible dense GPU weights at load time. Formats: q4_0, q5_0, q8_0, iq4_nl, optionally followed by +head.
+    #[arg(long, value_name = "SPEC")]
+    dense_requant: Option<rusting_strata::gpu_model::DenseRequant>,
     /// As `--prefill-cpu` of the other commands.
     #[arg(long)]
     prefill_cpu: bool,
@@ -433,6 +442,9 @@ impl CalibSetup {
         val("--max-ram", self.max_ram.map(|n| n.to_string()));
         val("--cpu-frac", self.cpu_frac.map(|n| n.to_string()));
         val("--host-share", self.host_share.map(|n| n.to_string()));
+        val("--pin-mode", self.pin_mode.map(|m| m.as_str().to_string()));
+        val("--ple-cache-mib", self.ple_cache_mib.map(|n| n.to_string()));
+        val("--dense-requant", self.dense_requant.map(|r| r.to_spec()));
         for (flag, on) in [("--arena", self.arena), ("--pin", self.pin), ("--prefill-cpu", self.prefill_cpu)] {
             if on { a.push(flag.to_string()); }
         }
@@ -1271,6 +1283,9 @@ impl Engine {
             max_ram: (self.max_ram != 0).then_some(self.max_ram),
             arena: self.arena,
             pin: self.pin,
+            pin_mode: self.pin_mode,
+            ple_cache_mib: (self.ple_cache_mib != 256).then_some(self.ple_cache_mib),
+            dense_requant: self.dense_requant,
             prefill_cpu: self.prefill_cpu,
             cpu_frac: self.cpu_frac,
             host_share: (self.host_share != 0).then_some(self.host_share),

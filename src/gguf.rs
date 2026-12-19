@@ -65,6 +65,18 @@ impl std::str::FromStr for PinMode {
     }
 }
 
+impl PinMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::PhysicalAll => "physical-all",
+            Self::DedicatedHost => "dedicated-host",
+            Self::Pcores => "pcores",
+            Self::PcoresSmt => "pcores-smt",
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 pub struct MoeOptions {
     pub arena: bool,

@@ -1113,6 +1113,36 @@ template <> struct QR<23> {  // IQ4_XS: QI<23>::get's two 8-byte loads, the head
         lo = lut16h(w.x, sh, IQ4NL_T); hi = lut16h(w.y, sh, IQ4NL_T);
     }
 };
+template <> struct QR<2> {  // Q4_0: 8 blocks of 18 (2-byte aligned: ld16 only)
+    static constexpr bool SPLIT = true;
+    u32 d, a, b, c, e;
+    __device__ __forceinline__ void load(const u8* p, int sub) {
+        const u8* q = p + 18 * (sub >> 2);
+        d = ld16(q); q += 2 + (((sub & 3) * 8) & 15);
+        a = ld16(q); b = ld16(q + 2); c = ld16(q + 4); e = ld16(q + 6);
+    }
+    __device__ __forceinline__ void dec(int sub, int& lo, int& hi, float& dd, float&) const {
+        int sh = (sub & 2) ? 4 : 0;
+        dd = h2f((u16)d);
+        u32 x0 = ((a | (b << 16)) >> sh) & 0x0F0F0F0Fu;
+        u32 x1 = ((c | (e << 16)) >> sh) & 0x0F0F0F0Fu;
+        lo = (int)__vsub4(x0, 0x08080808u); hi = (int)__vsub4(x1, 0x08080808u);
+    }
+};
+template <> struct QR<20> {  // IQ4_NL: 8 blocks of 18 (2-byte aligned: ld16 only)
+    static constexpr bool SPLIT = true;
+    u32 d, a, b, c, e;
+    __device__ __forceinline__ void load(const u8* p, int sub) {
+        const u8* q = p + 18 * (sub >> 2);
+        d = ld16(q); q += 2 + (((sub & 3) * 8) & 15);
+        a = ld16(q); b = ld16(q + 2); c = ld16(q + 4); e = ld16(q + 6);
+    }
+    __device__ __forceinline__ void dec(int sub, int& lo, int& hi, float& dd, float&) const {
+        u32 sh = (sub & 2) ? 4 : 0;
+        dd = h2f((u16)d);
+        lo = lut16h(a | (b << 16), sh, IQ4NL_T); hi = lut16h(c | (e << 16), sh, IQ4NL_T);
+    }
+};
 
 // gemv_row_q over NR rows of one warp at once (rows row, row + nw, ...; weights rowb bytes apart): every row's loads
 // of a super-block go out before any of them is used, so a warp keeps NR rows of reads in flight instead of one. A
@@ -1182,11 +1212,10 @@ __device__ __forceinline__ void gemv_row_qn(const u8* __restrict__ w, const sign
     }
 }
 
-#if STRATA_HIP
 // gemv_row_qn over NR rows of one warp at once, as gemv_rows_q is to gemv_row_q: the NR rows' loads of a super-block
 // go out together and each (row, input) sums in gemv_row_qn's order, so the result is the same bit for bit. Row by
-// row, a verify forward of 2 to 4 tokens left the card waiting on one row's reads at a time. HIP only: this block
-// and GEMVN_ROWS are preprocessed out of the CUDA build, whose source is unchanged by them.
+// row, a verify forward of 2 to 4 tokens left the card waiting on one row's reads at a time. On CUDA (sm_75), enable
+// only for Q4_0 (2) and IQ4_NL (20) so K-quants keep <= 64 regs without spilling.
 template <int T, int SBB, bool P, int NR, int NT>
 __device__ __forceinline__ void gemv_rows_qn(const u8* __restrict__ w, size_t rowb, int nw, const signed char* qs, const float* xd,
                                              float* y, int ys, int row, int cols, float sc = 1.0f, float hsc = 0.0f) {
@@ -1202,7 +1231,9 @@ __device__ __forceinline__ void gemv_rows_qn(const u8* __restrict__ w, size_t ro
             xq[t] = *(const int2*)(qs + t * cols + s * 256 + lane * 8);
             dx[t] = xd[t * (cols >> 5) + s * 8 + (lane >> 2)];
         }
+#if STRATA_HIP
         __builtin_amdgcn_sched_barrier(0);  // every load above goes out before the first decode below
+#endif
 #pragma unroll
         for (int r = 0; r < NR; r++) {
             int lo, hi; float d, m = 0.0f;
@@ -1233,13 +1264,10 @@ __device__ __forceinline__ void gemv_rows_qn(const u8* __restrict__ w, size_t ro
             for (; r0 + nw < r1; r0 += 2 * nw) gemv_rows_qn<T, SBB, P, 2, NT>(w + r0 * rb, rb, nw, xs, xd, y, ys, r0, cols, sc, GEMV_ACT); \
         }
 #define GEMVN_ROWS(T, SBB, P)                                                                                   \
-        if constexpr (QR<T>::SPLIT) {                                                                           \
+        if constexpr (STRATA_HIP ? QR<T>::SPLIT : (T == 2 || T == 20)) {                                         \
             size_t rb = ROWB(cols, SBB);                                                                        \
             if (nt == 2) GEMVN_ROWS_(T, SBB, P, 2) else if (nt == 3) GEMVN_ROWS_(T, SBB, P, 3) else if (nt == 4) GEMVN_ROWS_(T, SBB, P, 4) \
         }
-#else
-#define GEMVN_ROWS(T, SBB, P)
-#endif
 
 #define FTYPES(X) X(0, f32, 1024) X(30, bf16, 512) X(43, f8_e4m3, 256) X(144, tq2_t, 68) X(145, tqk6, 52) X(146, tqk7, 60)
 #define ITYPES(X) X(8, q8_0, 272) X(10, q2_k, 84) X(11, q3_k, 110) X(12, q4_k, 144) X(13, q5_k, 176) X(14, q6_k, 210) \
@@ -1370,7 +1398,7 @@ FTYPES(DEF_FGEMV)
         /* Called once with the global xq and once with the shared sx, never with a pointer chosen between them: */ \
         /* that would be a generic pointer, read with flat loads on HIP. */                                     \
         auto run = [&](const signed char* xs, const float* xd) {                                                \
-            if (STRATA_HIP ? QR<T>::SPLIT : T == 143) {  /* as moe_gemv: a warp's rows read together (PTQ1_0 on CUDA: 23.9 -> 25.0 tok/s) */ \
+            if (STRATA_HIP ? QR<T>::SPLIT : (T == 2 || T == 20 || T == 143)) {  /* as moe_gemv: a warp's rows read together */ \
                 for (; row + 3 * nw < r1; row += 4 * nw) gemv_rows_q<T, SBB, P, QS<T>, 4>(w + row * rb, rb, nw, xs, xd, y, row, cols, sc, GEMV_ACT); \
                 for (; row + nw < r1; row += 2 * nw) gemv_rows_q<T, SBB, P, QS<T>, 2>(w + row * rb, rb, nw, xs, xd, y, row, cols, sc, GEMV_ACT); \
             }                                                                                                   \
@@ -4637,7 +4665,7 @@ extern "C" __global__ void dflash2_conv(const float* x, const float* dyn, const 
 #endif
 extern "C" __global__ void DELTANET_LB deltanet_seq(const float* y, float* S, const float* beta, const float* g, float* o,
                                         int nk, int nv, int ilv, int dk, int dv, float scale, int T, int ych, float* snap, int nsnap,
-                                        const float* dtb, const float* ga, const u64* tab) {
+                                        const float* dtb, const float* ga, const u64* tab, int snap_stride) {
     __shared__ __align__(16) float kq[DELTANET_KQ_FLOATS];  // [C][k dk | q dk]
     __shared__ float vs[512];                 // [C][rows of the block]
     __shared__ float gb[64];                  // [C] raw g, then [C] raw beta
@@ -4708,8 +4736,9 @@ extern "C" __global__ void DELTANET_LB deltanet_seq(const float* y, float* S, co
                     r[4 * i] += d * kv.x; r[4 * i + 1] += d * kv.y; r[4 * i + 2] += d * kv.z; r[4 * i + 3] += d * kv.w;
                 }
             }
-            if (tok < min(nsnap, T - 1)) {
-                float4* sr = (float4*)(snap + (size_t)tok * nv * dv * dk + ((size_t)vh * dv + j) * dk);
+            if (nsnap > 0 && tok + 1 < T && (tok % snap_stride) == 0 && (tok / snap_stride) < nsnap) {
+                int slot = tok / snap_stride;
+                float4* sr = (float4*)(snap + (size_t)slot * nv * dv * dk + ((size_t)vh * dv + j) * dk);
 #pragma unroll
                 for (int i = 0; i < 4; i++) sr[s + L * i] = make_float4(r[4 * i], r[4 * i + 1], r[4 * i + 2], r[4 * i + 3]);
             }

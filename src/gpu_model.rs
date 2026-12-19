@@ -1321,10 +1321,14 @@ impl<'a> GpuModel<'a> {
         let k = k.min(gpu.verify_rows() - 1);
         // The draft head goes with the last layers (a split model's last part): it reads their hidden rows.
         let mtp = k > 0 && c.n_nextn > 0 && range.end == c.n_layer;
+        let snap_cap = std::env::var("STRATA_SNAP_MAX")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .map_or(SNAP_MAX, |v| v.clamp(1, SNAP_MAX));
         let nsnap = if k > 0 {
             k.min(SNAP_MAX)
         } else if snap {
-            SNAP_MAX.min(gpu.verify_rows() - 1)
+            snap_cap.min(gpu.verify_rows() - 1)
         } else {
             0
         };

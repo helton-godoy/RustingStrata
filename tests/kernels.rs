@@ -901,6 +901,30 @@ fn deltanet_chunk_matches_steps() {
             eprintln!("deltanet ilv {ilv} vs CPU: out {eo:.2e}, state {es:.2e}; differ from the first backend: out {} of {}, state {} of {}; steps: out {}, state {}",
                       diff(&o1, &f.0), o1.len(), diff(&s1, &f.1), s1.len(), diff(&o2, &f.2), diff(&s2, &f.3));
             assert!(eo <= 1e-5 && es <= 1e-5, "ilv {ilv} vs CPU: out {eo}, state {es}");
+            // Verify strided snapshot writes when backend sets delta_snap_stride() > 1 (e.g. CUDA / Vulkan SNAP_STRIDE=4).
+            let stride = gpu.delta_snap_stride();
+            if stride > 1 {
+                let ns_strided = (t - 1).min(12).div_ceil(stride);
+                let ds_c = up(gpu, &s0);
+                let o_c = gpu.zeros::<f32>(t * nv * dv).unwrap();
+                let snap_c = gpu.zeros::<f32>(ns_strided * len).unwrap();
+                gpu.deltanet_strided(dy.addr(), ds_c.addr(), db.addr(), dg.addr(), 0, 0, o_c.addr(),
+                                     nk, nv, ilv, dk, dv, 0.5, t, ych, snap_c.addr(), ns_strided, stride).unwrap();
+                let snaps_got = down::<f32>(gpu, &snap_c);
+                let ds_s = up(gpu, &s0);
+                let o_s = gpu.zeros::<f32>(t * nv * dv).unwrap();
+                let mut snaps_want = vec![];
+                for i in 0..t {
+                    gpu.deltanet(dy.addr() + (i * ych * 4) as u64, ds_s.addr(), db.addr() + (i * nv * 4) as u64, dg.addr() + (i * nv * 4) as u64,
+                                 0, 0, o_s.addr() + (i * nv * dv * 4) as u64, nk, nv, ilv, dk, dv, 0.5, 1, ych, 0, 0).unwrap();
+                    if i + 1 < t && (i % stride) == 0 && (i / stride) < ns_strided {
+                        snaps_want.extend(down::<f32>(gpu, &ds_s));
+                    }
+                }
+                let en_s = rel_l2(&snaps_got, &snaps_want);
+                eprintln!("deltanet ilv {ilv} strided(stride={stride}) snapshots: {en_s:.2e}");
+                assert!(en_s <= 1e-5, "ilv {ilv} strided snapshots {en_s}");
+            }
         }
     }
 }

@@ -43,6 +43,17 @@ impl DenseRequant {
         };
         eligible.then_some(self.ty)
     }
+
+    pub fn to_spec(self) -> String {
+        let base = match self.ty {
+            GgmlType::Q4_0 => "q4_0",
+            GgmlType::Q5_0 => "q5_0",
+            GgmlType::Q8_0 => "q8_0",
+            GgmlType::IQ4NL => "iq4_nl",
+            _ => self.ty.name(),
+        };
+        if self.include_head { format!("{base}+head") } else { base.to_string() }
+    }
 }
 
 #[derive(Clone, Copy, Default)]

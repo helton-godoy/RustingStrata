@@ -1,0 +1,73 @@
+{
+  "model": "/home/helton/git/inference_engine/.bench_cache/Swift-Qwen4-660ec6cb/IQ4_XS/Swift-Qwen4-35B-A3B-IQ4_XS-00001-of-00002.gguf",
+  "target": "i5-11300H + GTX 1650 4 GiB (sm_75) + 31 GiB RAM + 8 GiB ZRAM + nvme0n1",
+  "launcher": "/home/helton/git/inference_engine/run-qwen4-optimized.sh",
+  "general_default": {
+    "flags": [
+      "--gpu", "--backend", "cuda", "--device", "0",
+      "--pin-mode", "physical-all",
+      "--ple-cache-mib", "256",
+      "--vram-margin", "384",
+      "--kv", "q5",
+      "--ctx", "16384",
+      "--threads", "4",
+      "--chunk", "1024",
+      "--mtp", "0",
+      "--short", "32",
+      "--spec-type", "none",
+      "--dense-requant", "q4_0+head",
+      "--prefill-cpu"
+    ],
+    "env": {
+      "CUDA_DEVICE_ORDER": "PCI_BUS_ID",
+      "STRATA_PREFILL_PROTECT": "1",
+      "STRATA_PRELOAD": "0",
+      "STRATA_CPU_PREFETCH": "0",
+      "STRATA_COLD_KEEP": "1",
+      "STRATA_NO_PAGEOUT": "1",
+      "STRATA_DIRECT_ROWS": "0",
+      "STRATA_SSD_KEEPALIVE": "100",
+      "STRATA_CUDA_TRIM_STACK": "1"
+    },
+    "final_qual_vs_control0_n6": {
+      "default": {"pp512_pf": 210.75, "pp512_dec": 31.05, "pp2048_pf": 326.90, "pp2048_dec": 37.00, "vram_mib": 3339, "resident_experts": 780},
+      "code": {"pp1024_pf": 241.40, "pp1024_dec": 30.90, "vram_mib": 3329, "resident_experts": 780},
+      "prose": {"pp1024_pf": 247.15, "pp1024_dec": 29.70, "vram_mib": 3329, "resident_experts": 780}
+    }
+  },
+  "coding_profile": {
+    "cli": "run-qwen4-optimized.sh serve --swift --coding",
+    "overrides": {
+      "chunk": 512,
+      "mtp": 2,
+      "spec_type": "ngram-cache",
+      "spec_ngram_size_m": 4,
+      "spec_draft_n_max": 4,
+      "env": {
+        "STRATA_MTP_ADAPT_THRESH": "9,6",
+        "STRATA_SNAP_MAX": "4"
+      }
+    },
+    "ab_n6_vs_p3_base": {
+      "code": {"pp1024_pf": 199.75, "pp1024_dec": 32.75, "draft_acc_pct": 71.44, "vram_mib": 3335, "resident_experts": 789},
+      "default": {"pp512_dec": 43.20, "pp2048_dec": 54.15, "vram_mib": 3359}
+    }
+  },
+  "phase0_initial_baseline_control0_n6": {
+    "default": {"pp512_pf": 176.90, "pp512_dec": 27.10, "pp2048_pf": 245.60, "pp2048_dec": 33.15},
+    "code": {"pp1024_pf": 134.85, "pp1024_dec": 25.60},
+    "prose": {"pp1024_pf": 175.80, "pp1024_dec": 24.35}
+  },
+  "host_tuning": {
+    "zram": "/dev/zram0 8G prio 100",
+    "vm_swappiness": 10,
+    "vm_page_cluster": 0,
+    "nvme0n1_read_ahead_kb": 8,
+    "nvme0n1_scheduler": "none",
+    "nvme0n1_nr_requests": 1023,
+    "sda_read_ahead_kb": 16,
+    "iostats": 0,
+    "cpu_governor": "performance",
+    "hwp_dynamic_boost": 1
+  }
+}

@@ -1,0 +1,31 @@
+{
+  "name": "exp3-2k-loadw",
+  "binary": "RustingStrata/target/release/rustingstrata",
+  "model": "/home/helton/git/inference_engine/.bench_cache/Swift-Qwen4-660ec6cb/IQ4_XS/Swift-Qwen4-35B-A3B-IQ4_XS-00001-of-00002.gguf",
+  "flags": [
+    "--pin-mode", "physical-all",
+    "--ple-cache-mib", "256",
+    "--vram-margin", "384",
+    "--kv", "q5",
+    "--ctx", "16384",
+    "--threads", "4",
+    "--chunk", "512",
+    "--mtp", "0",
+    "--short", "32",
+    "--spec-type", "none",
+    "--dense-requant", "q4_0+head",
+    "--prefill-cpu",
+    "--temp", "0"
+  ],
+  "env": {
+    "STRATA_PREFILL_PROTECT": "1",
+    "STRATA_PRELOAD": "0",
+    "STRATA_CPU_PREFETCH": "0",
+    "STRATA_COLD_KEEP": "1",
+    "STRATA_NO_PAGEOUT": "1",
+    "STRATA_DIRECT_ROWS": "0",
+    "STRATA_SSD_KEEPALIVE": "100",
+    "STRATA_CUDA_TRIM_STACK": "1",
+    "STRATA_GEMV_LOADW": "1"
+  }
+}
