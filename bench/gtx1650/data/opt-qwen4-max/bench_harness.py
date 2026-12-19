@@ -7,6 +7,7 @@ import datetime
 import fcntl
 import itertools
 import json
+import math
 import os
 from pathlib import Path
 from statistics import median
@@ -241,13 +242,18 @@ def bootstrap_ci(a_vals, b_vals):
 
 def extract_metrics(rec, suite_name):
     res = rec["result"]
-    if not res or rec["exit_code"] != 0 or rec["env_changed"]:
+    if not res or rec["exit_code"] != 0 or rec["env_changed"] or rec["oom_guard"]:
         raise RuntimeError(f"Invalid run {rec['tag']}: rc={rec['exit_code']} env_changed={rec['env_changed']}")
+    if not res.get("results"):
+        raise RuntimeError(f"Missing benchmark results for {rec['tag']}")
     out = {}
     for item in res["results"]:
         pp = item["pp"]
         out[f"pp{pp}_pf"] = item["prefill_tok_s"]["mean"]
-        out[f"pp{pp}_dec"] = item.get("decode_median") or item["decode_tok_s"]["mean"]
+        decode = item.get("decode_median") or item["decode_tok_s"]["mean"]
+        if not math.isfinite(decode) or decode <= 0:
+            raise RuntimeError(f"Invalid decode rate for {rec['tag']}")
+        out[f"pp{pp}_dec"] = decode
     out["vram"] = rec["peak_vram_mib"] or 0
     out["hit_pct"] = res.get("expert", {}).get("hit_rate_pct", 0.0)
     out["resident"] = res.get("expert", {}).get("resident", 0)
@@ -283,6 +289,7 @@ def cmd_ab(args):
     ctrl = load_config(Path(args.control))
     cand = load_config(Path(args.candidate))
     suites = args.suites.split(",")
+    regressions = []
     for s in suites:
         if args.warmup:
             run_one(ctrl, s, f"{args.tag}-{s}-warmup-ctrl", reps=1, isolated_profile=not args.shared_profile)
@@ -304,6 +311,16 @@ def cmd_ab(args):
             {k: 0.5 * (c_runs[i][k] + c_runs[i + 1][k]) for k in c_runs[0]}
             for i in range(args.n)
         ]
+        if args.max_decode_regression_pct is not None:
+            for metric in t_runs[0]:
+                if not metric.endswith("_dec"):
+                    continue
+                control = median(run[metric] for run in c_runs)
+                candidate = median(run[metric] for run in t_runs)
+                if control <= 0 or candidate <= 0:
+                    regressions.append(f"{s}/{metric}: invalid decode rate")
+                elif candidate < control * (1 - args.max_decode_regression_pct / 100):
+                    regressions.append(f"{s}/{metric}: {control:.2f} -> {candidate:.2f} tok/s")
         print(f"\n=== A/B SUMMARY {args.tag} suite={s} ({ctrl['name']} vs {cand['name']}, n={args.n}) ===", flush=True)
         for k in t_runs[0]:
             if k in ("vram", "resident", "draft_made", "draft_acc", "draft_acc_pct", "hit_pct"):
@@ -316,6 +333,8 @@ def cmd_ab(args):
             mc, mt, eff, lo, hi = bootstrap_ci(ca, tb)
             beats_both = sum(1 for i in range(args.n) if t_runs[i][k] > c_runs[i][k] and t_runs[i][k] > c_runs[i + 1][k])
             print(f"  {k:16s}: {mc:.2f} -> {mt:.2f} ({eff:+.2f}% [{lo:+.2f}%; {hi:+.2f}%]) | beats_neighbors={beats_both}/{args.n}", flush=True)
+    if regressions:
+        raise SystemExit("Decode regression: " + "; ".join(regressions))
 
 
 def cmd_profile(args):
@@ -349,6 +368,8 @@ if __name__ == "__main__":
     pa.add_argument("--n", type=int, default=6)
     pa.add_argument("--warmup", action="store_true")
     pa.add_argument("--shared-profile", action="store_true")
+    pa.add_argument("--max-decode-regression-pct", type=float,
+                    help="Exit nonzero if any decode median falls below the control by more than this percentage")
     pa.set_defaults(func=cmd_ab)
 
     pp = sub.add_parser("profile")
@@ -360,6 +381,11 @@ if __name__ == "__main__":
     pp.set_defaults(func=cmd_profile)
 
     args = p.parse_args()
+    if hasattr(args, "n") and args.n < 1:
+        p.error("--n must be at least 1")
+    if getattr(args, "max_decode_regression_pct", None) is not None:
+        if not 0 <= args.max_decode_regression_pct < 100:
+            p.error("--max-decode-regression-pct must be between 0 and 100")
     CACHE_DIR.mkdir(parents=True, exist_ok=True)
     with LOCK_PATH.open("a") as lock_f:
         fcntl.flock(lock_f, fcntl.LOCK_EX)

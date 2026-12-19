@@ -18,6 +18,7 @@ jobs:
           persist-credentials: false
       - run: python3 tools/repo_audit.py --verbose
       - run: python3 tests/test_opencode_continuity.py -v
+      - run: python3 tests/test_decode_gate.py -v
       - run: rustup update stable
       - run: cargo test --locked --bin rustingstrata agent
       - run: cargo test --locked --test agent
