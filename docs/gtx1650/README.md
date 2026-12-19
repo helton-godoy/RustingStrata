@@ -12,6 +12,8 @@ construída sobre o upstream `RustingStudio/RustingStrata` 1.8.6. O código de
 produção ficou em `src/`; os scripts e os dados brutos de cada campanha ficam em
 [`bench/gtx1650/`](../../bench/gtx1650/README.md).
 
+Consulte também o [procedimento de atualização e persistência](update-continuity.md).
+
 ## Resultados em uma página
 
 Para comparar o merge com a versão anterior e executar o gate de decode, consulte
