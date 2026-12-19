@@ -110,3 +110,27 @@ sem Docker ou MCP, pois a fila usa um executor diferente. Os dez testes
 Node passaram, incluindo regressões para essas duas falhas. Também
 passaram os testes selecionados do agente, da integração nativa, do
 sandbox e do armazenamento de chats e projetos.
+
+## Pedidos que começam pelo sintoma
+
+A mensagem real “O jogo não inicia, verifique o problema e corrija.”
+caiu no chat comum porque a versão anterior exigia um verbo de ação no
+começo do texto. O cadastro do chat não tinha identificador de tarefa
+na fila. Naquele servidor não havia Docker nem MCP, então a resposta
+comum não dispunha das ferramentas do agente persistente. As hipóteses
+da resposta sobre o jogo não foram confirmadas por inspeção.
+
+O roteamento agora reconhece um pedido explícito depois da descrição do
+problema. Se o projeto estiver selecionado e as ferramentas de
+desenvolvimento estiverem desligadas, o envio é interrompido com aviso,
+preservando o texto. Com autorização, a mesma mensagem entra na fila.
+O teste protege os dois caminhos e verifica que perguntas explicativas
+podem continuar no chat comum.
+
+Em um teste de navegador com API simulada, a frase exata permaneceu no
+campo de envio enquanto as ferramentas estavam desligadas. Após a
+ativação, houve uma única chamada à fila e nenhuma chamada ao chat comum.
+Uma cópia do HTML atual do projeto também foi aberta na prévia isolada.
+Os cliques em JOGAR e CORRER avançaram da tela inicial até a corrida.
+A cópia usa `gameCanvas`, inicializa o canvas no script após o elemento
+e já limita `dt` a 0,05 s. Nenhum arquivo do jogo foi alterado.

@@ -165,6 +165,11 @@ test('project routing distinguishes development requests from chat questions', (
   const route = vm.runInNewContext(html.slice(start, end) + '\ndevelopmentRequest');
   assert.equal(route('Melhore a qualidade visual deste jogo.'), true);
   assert.equal(route('Please, fix the rendering.'), true);
+  assert.equal(route('O jogo não inicia, verifique o problema e corrija.'), true);
+  assert.equal(route('O canvas fica preto. Corrija o problema.'), true);
+  assert.equal(route('Você poderia corrigir o menu?'), true);
+  assert.equal(route('O jogo não inicia, não altere o arquivo.'), false);
+  assert.equal(route('Por que o jogo não inicia?'), false);
   assert.equal(route('Como funciona a física?'), false);
   assert.equal(route('Crie um resumo do código.'), false);
 });
@@ -202,4 +207,36 @@ test('project development tools remain available without Docker or MCP', () => {
   vm.runInContext(html.slice(start, end) + '\nsyncToolsControl()', context);
   assert.equal(indicator.hidden, false);
   assert.equal(label.textContent, 'development tools');
+});
+
+
+test('project bug report requires tools and preserves the draft before any inference', async () => {
+  const text = 'O jogo não inicia, verifique o problema e corrija.';
+  const chat = {};
+  const settings = {tools: {checked: false}, cmpon: {checked: false}, input: {value: ''}};
+  const statuses = [];
+  let queued = 0;
+  const routeStart = html.indexOf('function developmentRequest(');
+  const routeEnd = html.indexOf('async function startProjectJob(', routeStart);
+  const context = vm.createContext({
+    cur: chat, loop: null, pendingImages: [],
+    $: id => settings[id], renderPreview: () => {}, projOf: () => ({id: 'turboracer'}),
+    cmdShow: () => {}, status: (message) => statuses.push(message),
+    autoCompact: async () => { assert.fail('ordinary chat must not receive the bug report'); },
+    startProjectJob: async (active, project, request) => {
+      assert.equal(active, chat);
+      assert.equal(project.id, 'turboracer');
+      assert.equal(request, text);
+      queued++;
+      return true;
+    },
+  });
+  vm.runInContext('let busy;\n' + html.slice(routeStart, routeEnd) + sendSource, context);
+  assert.equal(await vm.runInContext('send(' + JSON.stringify(text) + ')', context), false);
+  assert.equal(settings.input.value, text);
+  assert.match(statuses[0], /Enable development tools/);
+  assert.equal(queued, 0);
+  settings.tools.checked = true;
+  assert.equal(await vm.runInContext('send(' + JSON.stringify(text) + ')', context), true);
+  assert.equal(queued, 1);
 });

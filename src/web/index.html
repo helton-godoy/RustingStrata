@@ -1373,8 +1373,11 @@ async function projCmd(a) {
 // agent when tools are enabled. Questions and explicit chat loops stay in chat.
 function developmentRequest(text) {
   const normalized = text.normalize('NFD').replace(/[\u0300-\u036f]/g, '').trim().toLowerCase();
-  if (normalized.endsWith('?') || /\b(?:um resumo|uma explicacao|a summary|an explanation)\b/.test(normalized)) return false;
-  return /^(?:(?:por favor|please)\s*[,!]?\s*)?(?:implemente|corrija|adicione|altere|refatore|desenvolva|melhore|atualize|crie|implement|fix|add|change|refactor|build|improve|update|create)\b/.test(normalized);
+  if (/\b(?:um resumo|uma explicacao|a summary|an explanation)\b/.test(normalized)) return false;
+  // A bug report often opens with the symptom and puts the action in the next clause.
+  const action = /(?:^|[,;.!:\n]\s*|\b(?:preciso|quero) que\s+)(?:(?:por favor|please)\s*[,!]?\s*)?(?:implemente|corrija|conserte|verifique|investigue|adicione|altere|refatore|desenvolva|melhore|atualize|crie|implement|fix|repair|investigate|add|change|refactor|build|improve|update|create)\b/;
+  const polite = /^(?:(?:voce|you)\s+)?(?:pode|poderia|can you|could you)\s+(?:corrigir|consertar|verificar|investigar|implementar|ajustar|fix|repair|investigate|implement)\b/;
+  return action.test(normalized) || polite.test(normalized);
 }
 async function startProjectJob(chat, project, prompt) {
   const jobId = chatId();
@@ -2420,8 +2423,14 @@ async function send(text, auto) {
   renderPreview();
   if (!text && !images.length) return false;
   const project = cur ? projOf(cur) : projNow();
-  if (!auto && !images.length && project && !cur?.goal && !loop && $('tools').checked
+  if (!auto && !images.length && project && !cur?.goal && !loop
       && !$('cmpon').checked && developmentRequest(text)) {
+    if (!$('tools').checked) {
+      $('input').value = text;
+      cmdShow();
+      status('Enable development tools to let the agent inspect and edit this project.', true);
+      return false;
+    }
     if (!cur) fresh(text.slice(0, 60));
     const started = await startProjectJob(cur, project, text);
     if (!started) { $('input').value = text; cmdShow(); }
