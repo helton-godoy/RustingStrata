@@ -17,7 +17,7 @@ com essa referência. As calibrações permanecem fora da atualização.
 ## Uso
 
 Continue iniciando o servidor com o launcher habitual e `serve --agent-serve`.
-A versão nova entra em uso na próxima inicialização. No chat web, selecione o
+A versão nova entra em uso na próxima inicialização. As tarefas persistentes não usam o limite total de rodadas da CLI interativa (`897cc76e`). No chat web, selecione o
 projeto, habilite as ferramentas e descreva a alteração. O encaminhamento
 automático cobre pedidos de desenvolvimento reconhecidos pela interface, como
 “Melhore a renderização do jogo”. A página do projeto mostra tarefas e controles.
@@ -65,7 +65,14 @@ No piloto da fila, um novo controlador leu um registro persistido em execução
 e carregou o checkpoint existente na geração seguinte. O Qwen4 corrigiu
 `calc.py`, executou a revisão e concluiu. Dois testes externos verificaram
 a função. O piloto da fila chegou a cerca de 5.600 tokens de contexto.
-A cobertura de compactação e troca de sessão vem de testes simulados.
+Um piloto adicional com histórico sintético atingiu 15.129 de 16.384 tokens.
+A compactação reduziu o contexto da rodada seguinte a 5.762 tokens. O modelo
+rejeitou várias atualizações de plano por referências inválidas. Após
+interromper o piloto, retomamos o mesmo checkpoint com as mensagens de
+evidência corrigidas em `d9ae0a88`. O modelo editou o arquivo na rodada 12,
+revisou na rodada 15 e concluiu na 17. Os dois testes externos passaram.
+A renovação automática diante de falhas e a segunda compactação ainda não
+foram observadas nesse piloto.
 
 A execução persistente foi testada sem uma conexão de navegador, e a
 recuperação usou uma fila persistida com estado de interrupção. Ainda faltam
