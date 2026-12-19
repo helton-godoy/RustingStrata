@@ -20,6 +20,22 @@ completo, a triagem obteve 33,4/38,7, 30,4 e 30,4, respectivamente.
 Essas rodadas únicas orientam o diagnóstico. A qualificação intercalada deve
 ser usada para avaliar a variação e o aceite.
 
+Na qualificação com seis candidatos e sete controles, o harness comparou cada
+candidato à média dos dois controles vizinhos. As medianas dessas comparações
+foram as seguintes.
+
+| Carga | Pré-merge | Merge | Variação e intervalo de 95% |
+| --- | ---: | ---: | --- |
+| Padrão, 512 | 30,07 | 31,65 | +5,24% [+0,63%; +8,71%] |
+| Padrão, 2048 | 35,00 | 34,35 | −1,86% [−2,87%; +1,22%] |
+| Código, 1024 | 22,48 | 22,80 | +1,45% [−3,75%; +7,62%] |
+| Prosa, 1024 | 22,50 | 23,40 | +4,00% [−0,22%; +15,23%] |
+
+Valores em tokens/s. As cargas de código e prosa ficaram abaixo dos resultados
+históricos de 30,90 e 29,70 tokens/s em ambos os builds durante a sessão.
+A causa dessa queda absoluta sob carga sustentada permanece sem confirmação.
+O perfil completo recuperou cerca de 30 tokens/s nessas cargas na triagem.
+
 O launcher `bench/gtx1650/scripts/run-qwen4-optimized.sh` já exporta os dois
 ajustes por padrão. Para iniciar o servidor com o modelo local, informe
 `MODEL` e execute o launcher com `serve`. O perfil de código com especulação
@@ -52,6 +68,19 @@ O fluxo do agente, a memória em três camadas e as permissões estão descritos
 e checkpoints locais. O OpenCode usa o perfil em `examples/opencode/` e o
 supervisor `tools/opencode_continuity.py`. Os checkpoints e transcrições devem
 permanecer no estado local do usuário.
+
+O piloto com contexto de 16.384 tokens executou o modelo local nas duas
+interfaces. Na CLI, a sessão foi interrompida após três etapas e retomada com
+`--resume`. O agente concluiu a tarefa de teste após compressão do contexto,
+com três testes aprovados. No OpenCode, a sessão foi compactada e retomada,
+com quatro testes aprovados e um commit local. O arquivo de plano do piloto
+OpenCode permaneceu fora do commit e deve ser incluído explicitamente quando
+fizer parte da entrega.
+
+O piloto da CLI revelou arquivos `__pycache__` nos checkpoints automáticos.
+O fluxo agora exclui caches e caminhos locais sensíveis da preparação automática
+e recusa commits que já contenham esses caminhos na área de preparação. Há um
+teste de regressão para ambos os casos.
 
 Para recuperar uma etapa, consulte os commits e use `git revert` no commit da
 correção. O histórico privado original conserva o merge e o checkpoint. A
