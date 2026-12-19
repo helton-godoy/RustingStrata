@@ -13,7 +13,7 @@ const response = (finish, used, text) => new Response(
   }) + '\n\ndata: [DONE]\n\n'
 );
 
-async function reproduce(used, finish = 'length') {
+async function reproduce(used, finish = 'length', { compact = true, allowTools = true } = {}) {
   const chat = {nodes: []};
   const output = {isConnected: false};
   const message = {querySelector: (selector) => selector === '.body' ? output : null};
@@ -22,9 +22,11 @@ async function reproduce(used, finish = 'length') {
     model: {value: 'test'},
     acont: {checked: true},
     acontmax: {value: 8},
-    acon: {checked: true},
+    acon: {checked: compact},
+    tools: {checked: allowTools},
   };
   const requests = [];
+  let compacted = 0;
   const stub = () => {};
   const context = vm.createContext({
     cur: chat, lastStats: {ctx: 16384}, AbortController, TextDecoder, performance,
@@ -32,29 +34,42 @@ async function reproduce(used, finish = 'length') {
     runSet: () => ({max_tokens: 4096}), sysJoin: stub, projOf: stub,
     path: () => chat.nodes, node: stub, prompt: () => ({msgs: []}), wire: () => [],
     add: (_, m) => chat.nodes.push(m), show: stub, body: stub, ic: stub,
+    toolset: () => ({defs: [{type: 'function'}], by: {}}),
     headers: stub, fields: () => ({}), status: stub, cutNote: stub, secs: stub,
     save: stub, stats: stub, sbar: stub,
-    autoCompact: () => { throw new Error('Unexpected compaction'); },
+    compact: async (_, options) => { assert.equal(options.bounded, true); compacted++; return true; },
     fetch: async (_, options) => {
       requests.push(JSON.parse(options.body));
       return requests.length === 1 ? response(finish, used, 'partial') : response('stop', used, ' continued');
     },
   });
-  vm.runInContext('let busy, live; const stick = false;\n' + replySource, context);
+  vm.runInContext('let busy, live, flow; const stick = false;\n' + replySource, context);
   await vm.runInContext('reply(false)', context);
-  return {requests, chat};
+  return {requests, chat, compacted};
 }
 
-test('full context stops the ordinary chat on the existing web path', async () => {
-  const {requests, chat} = await reproduce(16384);
-  assert.equal(requests.length, 1);
-  assert.equal(chat.nodes.at(-1).finish, 'length');
-  assert.equal(chat.nodes.at(-1).used, 16384);
+test('full context compacts and starts a fresh round with tools enabled', async () => {
+  const {requests, chat, compacted} = await reproduce(16384);
+  assert.equal(compacted, 1);
+  assert.equal(requests.length, 2);
+  assert.ok(requests[1].tools.length);
+  assert.equal(chat.nodes[0].finish, 'length');
+  assert.equal(chat.nodes[0].used, 16384);
+  assert.match(chat.nodes[1].content, /Resume the unfinished task/);
 });
 
-test('continuation boundary distinguishes 128 and 129 tokens of room', async () => {
-  assert.equal((await reproduce(16384 - 128)).requests.length, 1);
-  assert.equal((await reproduce(16384 - 129)).requests.length, 2);
+test('opt-out preserves the stop and 129 free tokens reuse the prefix', async () => {
+  assert.equal((await reproduce(16384 - 128, 'length', {compact: false})).requests.length, 1);
+  const {compacted, requests} = await reproduce(16384 - 129);
+  assert.equal(compacted, 0);
+  assert.equal(requests.length, 2);
+  assert.equal(requests[1].tools, undefined);
+});
+
+test('recovered round retains disabled tools', async () => {
+  const {requests} = await reproduce(16384, 'length', {allowTools: false});
+  assert.equal(requests.length, 2);
+  assert.equal(requests[1].tools, undefined);
 });
 
 test('natural finish and abort do not start automatic follow-up', async () => {
