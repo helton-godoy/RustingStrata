@@ -1596,10 +1596,35 @@ fn git_exec_with_author(root: &Path, args: &[&str]) -> Result<String> {
     Ok(stdout.into_owned())
 }
 
+// Automatic staging must leave interpreter caches and local credentials out of checkpoints.
+const STAGE_ALL: &[&str] = &[
+    "add", "-A", "--", ".",
+    ":(glob,exclude)**/__pycache__/**", ":(glob,exclude)**/*.pyc",
+    ":(glob,exclude)**/.env", ":(glob,exclude)**/.env.*",
+    ":(glob,exclude)**/*.pem", ":(glob,exclude)**/*.key",
+    ":(glob,exclude)**/*.p12", ":(glob,exclude)**/*.pfx",
+    ":(glob,exclude)**/.strata/**", ":(glob,exclude)**/.opencode/**",
+];
+
+fn check_staged_paths(root: &Path) -> Result<()> {
+    let paths = git_exec(root, &["diff", "--cached", "--name-only", "--diff-filter=ACMR", "-z"])?;
+    for path in paths.split('\0').filter(|path| !path.is_empty()) {
+        let path = Path::new(path);
+        let name = path.file_name().and_then(|name| name.to_str()).unwrap_or("");
+        let local_dir = path.components().any(|component| {
+            matches!(component.as_os_str().to_str(), Some("__pycache__" | ".strata" | ".opencode"))
+        });
+        let secret = name == ".env" || (name.starts_with(".env.") && name != ".env.example" && name != ".env.template")
+            || matches!(path.extension().and_then(|ext| ext.to_str()), Some("pyc" | "pem" | "key" | "p12" | "pfx"));
+        ensure!(!local_dir && !secret, "refusing to commit local or sensitive path {}", path.display());
+    }
+    Ok(())
+}
+
 fn git_commit(root: &Path, message: &str, paths: &[String]) -> Result<String> {
     ensure!(!message.trim().is_empty() && message.len() <= 2000, "invalid commit message");
     if paths.is_empty() {
-        git_exec(root, &["add", "-A"])?;
+        git_exec(root, STAGE_ALL)?;
     } else {
         for p in paths {
             let _ = validate_rel_components(p)?;
@@ -1610,6 +1635,7 @@ fn git_commit(root: &Path, message: &str, paths: &[String]) -> Result<String> {
         }
         git_exec(root, &add_args)?;
     }
+    check_staged_paths(root)?;
     git_exec_with_author(root, &["commit", "-m", message])
 }
 
@@ -1660,26 +1686,16 @@ pub fn git_checkpoint_commit(root: &Path, message: &str) -> Result<Option<String
     if git_exec(root, &["rev-parse", "--is-inside-work-tree"]).is_err() {
         return Ok(None);
     }
-    let stage_args = [
-        "add",
-        "-A",
-        "--",
-        ".",
-        ":!.env",
-        ":!.env.*",
-        ":!.strata",
-        ":!*.pem",
-        ":!*.key",
-    ];
     let status = git_exec(root, &["status", "--porcelain=v1", "--", ".", ":!.env", ":!.strata"])?;
     if status.trim().is_empty() {
         return Ok(None);
     }
-    git_exec(root, &stage_args)?;
+    git_exec(root, STAGE_ALL)?;
     let staged = git_exec(root, &["diff", "--cached", "--name-only"])?;
     if staged.trim().is_empty() {
         return Ok(None);
     }
+    check_staged_paths(root)?;
     git_exec_with_author(root, &["commit", "-m", message])?;
     let sha = git_exec(root, &["rev-parse", "--short", "HEAD"])?
         .trim()
@@ -2314,6 +2330,24 @@ mod tests {
         assert!(res_out.contains("Restored `main.rs`"));
         assert!(fs::read_to_string(repo.join("main.rs")).unwrap().contains("{ 2 }"));
 
+        let _ = fs::remove_dir_all(&repo);
+    }
+
+    #[test]
+    fn checkpoints_exclude_generated_files_and_reject_staged_credentials() {
+        let repo = temp_git_repo("checkpoint-privacy");
+        fs::create_dir_all(repo.join("__pycache__")).unwrap();
+        fs::write(repo.join("__pycache__/module.pyc"), b"cache").unwrap();
+        fs::write(repo.join("module.py"), "value = 1\n").unwrap();
+        git_checkpoint_commit(&repo, "checkpoint source").unwrap().unwrap();
+        let tracked = git_exec(&repo, &["ls-files"]).unwrap();
+        assert!(tracked.contains("module.py"));
+        assert!(!tracked.contains("__pycache__"));
+
+        fs::write(repo.join(".env"), "TOKEN=private\n").unwrap();
+        git_exec(&repo, &["add", "-f", ".env"]).unwrap();
+        fs::write(repo.join("module.py"), "value = 2\n").unwrap();
+        assert!(git_checkpoint_commit(&repo, "must reject").is_err());
         let _ = fs::remove_dir_all(&repo);
     }
 }
