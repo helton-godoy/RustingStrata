@@ -776,7 +776,11 @@ fn handle_internal_tool(
                 steps,
                 revision: state.plan.revision.saturating_add(1),
             };
-            new_plan.validate(&state.valid_evidence_ids)?;
+            if let Err(error) = new_plan.validate(&state.valid_evidence_ids) {
+                let observed = state.valid_evidence_ids.iter().rev().take(12).map(u64::to_string)
+                    .collect::<Vec<_>>().join(", ");
+                bail!("{error}. Recent valid evidence IDs: [{observed}]. If the needed evidence is missing, run the corresponding read, edit, test, or review tool before updating the plan.");
+            }
             let newly_done: Vec<String> = new_plan
                 .steps
                 .iter()
@@ -1122,6 +1126,7 @@ fn run_task_loop(
 ) -> Result<String> {
     let mut recent_sigs: Vec<String> = Vec::new();
     let mut invalid_streak = 0usize;
+    let mut rejected_turns = 0usize;
     let mut length_retries = 0usize;
     let mut recovering = false;
     let initial_decisions = state.decisions;
@@ -1554,6 +1559,11 @@ fn run_task_loop(
             }
         }
 
+        let rejected = !results.is_empty() && results.iter().all(|result| {
+            result.content.starts_with("Error:") || result.content.starts_with("Blocked:")
+        });
+        rejected_turns = if rejected { rejected_turns + 1 } else { 0 };
+
         let state_footer = compact::format_state_footer(
             &state.plan,
             &state.memory,
@@ -1574,6 +1584,15 @@ fn run_task_loop(
         save_session(checkpoint_path, proj_mem_path, state)?;
         let next = state.plan.ready_steps().first().map_or("", |step| step.id.as_str());
         progress(state.decisions, next);
+        if rejected_turns >= 3 && running() {
+            ensure!(!state.stagnation_handoff, "tool calls still fail after session renewal; checkpoint saved");
+            state.stagnation_handoff = true;
+            state.memory.working.last_error = Some("Three turns failed without a successful tool result. Read current files and verify the next ready step before updating the plan.".into());
+            perform_handoff(args, state, ctx, checkpoint_path, proj_mem_path)?;
+            rejected_turns = 0;
+            recent_sigs.clear();
+            recovering = true;
+        }
     }
 }
 
