@@ -1200,23 +1200,70 @@ function projList() {
   $('plist').replaceChildren(...(projects.length ? [row('', 'all chats', chats.length), ...projects.map(p => row(p.id, p.name, chats.filter(c => c.project === p.id).length))]
     : [el('p', 'note', 'Group chats that share instructions and files.')]));
 }
-$('pnew').onclick = async () => {
-  const p = { id: chatId(), name: 'New project', at: Date.now(), system: '' }, e = await projSave(p);
-  if (e) return status('Could not make the project: ' + e, true);
-  projects.unshift(p); projPick(p.id);
-  const n = document.querySelector('.pview .pname'); n?.focus(); n?.select();
-};
+async function configureProjectRoot() {
+  const root = await api('/api/project-root');
+  if (root.folder) return root.folder;
+  const folder = prompt('Choose where RustingStrata should keep new project folders.', root.suggestion || '');
+  if (!folder?.trim() || !confirm('Create and save the project root?\n' + folder.trim())) return null;
+  return (await api('/api/project-root', { folder: folder.trim(), confirmed: true })).folder;
+}
+async function provisionProject(project, name) {
+  if (project.folder) return true;
+  const base = await configureProjectRoot();
+  if (!base) return false;
+  status('Preparing a persistent project folder in ' + base + '…');
+  let result;
+  try {
+    result = await api('/api/project/provision', { id: project.id, name });
+  } catch (e) {
+    if (!e.message.startsWith('Existing workspace ')) throw e;
+    if (!confirm(e.message)) return false;
+    result = await api('/api/project/provision', { id: project.id, name, migrate: true });
+  }
+  project.folder = result.folder;
+  status('Project folder ready: ' + result.folder);
+  return true;
+}
+async function newProject(name) {
+  name = name?.trim().slice(0, 80);
+  if (!name) return;
+  const matches = projects.filter(p => p.name.toLowerCase() === name.toLowerCase());
+  let directoryName = name;
+  if (matches.length) {
+    const listed = matches.map(p => p.name + ' · ' + (p.folder || 'internal storage')).join('\n');
+    const answer = prompt('A project with this name exists:\n' + listed
+      + '\nEnter adopt for the same project, rename for a different folder, or migrate for assisted migration.', 'adopt');
+    if (!answer) return;
+    if (answer === 'adopt' || answer === 'migrate') {
+      const index = matches.length === 1 ? 0 : Number(prompt('Select the project number (starting from 1).', '1')) - 1;
+      const p = matches[index];
+      if (!p) return;
+      if (answer === 'adopt') {
+        if (confirm('Use the existing project root?\n' + (p.folder || 'internal storage'))) projPick(p.id);
+        return;
+      }
+      if (p.folder) return status('This project already has an external folder: ' + p.folder, true);
+      if (!await provisionProject(p, name)) return;
+      directoryName = prompt('Choose the directory name for the separate new project.', name);
+    } else if (answer === 'rename') directoryName = prompt('Choose a different directory name for the new project.', name);
+    else return;
+    if (!directoryName?.trim()) return;
+  }
+  if (!await configureProjectRoot()) return;
+  const project = { id: chatId(), name, at: Date.now(), system: '' };
+  const error = await projSave(project);
+  if (error) throw new Error(error);
+  projects.unshift(project);
+  if (await provisionProject(project, directoryName)) projPick(project.id);
+}
+$('pnew').onclick = () => newProject(prompt('Project name', 'New project')).catch(e => status(e.message, true));
 // `/project`: no argument lists them, `all` shows every chat, `new <name>` makes one, else opens the first whose name has it.
 async function projCmd(a) {
   if (!disk) return status('Projects need chats kept on this computer.', true);
   const [w, ...r] = a.split(/\s+/), low = a.toLowerCase();
   if (!a) return say('projects', projects.length ? projects.map(p => [p.name, `${chats.filter(c => c.project === p.id).length} chats` + (p.folder ? ', ' + p.folder : '')]) : [['none yet', '/project new <name>']]);
   if (low === 'all') return projPick('');
-  if (w.toLowerCase() === 'new') {
-    const p = { id: chatId(), name: r.join(' ').slice(0, 80) || 'New project', at: Date.now(), system: '' }, e = await projSave(p);
-    if (e) return status('Could not make the project: ' + e, true);
-    projects.unshift(p); return projPick(p.id);
-  }
+  if (w.toLowerCase() === 'new') return newProject(r.join(' ')).catch(e => status(e.message, true));
   const p = projects.find(p => p.name.toLowerCase() === low) || projects.find(p => p.name.toLowerCase().includes(low));
   p ? projPick(p.id) : status(`No project named "${a}". /project lists them.`, true);
 }
@@ -1275,7 +1322,10 @@ function projView(p) {
   kind.onchange = () => { shown(); if (kind.value === 'own' && p.folder) setFolder(''); };
   use.onclick = () => path.value.trim() && setFolder(path.value.trim());
   path.onkeydown = e => { if (e.key === 'Enter') use.click(); };
-  fold.append(msg, row, warn);
+  const move = act('file', 'move to project root', 'Copy the internal workspace and retain the original');
+  move.hidden = Boolean(p.folder);
+  move.onclick = () => provisionProject(p, p.name).then(ok => { if (ok) show(); }, e => status(e.message, true));
+  fold.append(msg, row, warn, move);
   // Files.
   const fcount = el('span', 'state', '…'), fbtn = act('file', 'open files', 'Open the files of this project');
   fbtn.onclick = () => filesOpen();
