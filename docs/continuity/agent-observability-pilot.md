@@ -22,7 +22,9 @@ com falha esperada no título e aprovação do canvas.
 - O navegador manteve o painel aberto sem rolagem horizontal em 360,
   768, 1366 e 1920 px de largura. A divisão com Arquivos apareceu em
   1366 e 1920 px. Abaixo de 1100 px, o painel mostrou uma aba por vez.
-  A divisão voltou automaticamente ao restaurar a largura.
+  A divisão voltou automaticamente ao restaurar a largura. Pelo teclado,
+  a seta esquerda no separador aumentou a largura de 460 para 476 px,
+  manteve o foco no separador e atualizou a indicação acessível.
 - A aba inicial foi fechada enquanto a tarefa estava ativa. Após reabrir,
   o mesmo chat mostrou o histórico e o estado da tarefa sem reenviar a
   solicitação.
