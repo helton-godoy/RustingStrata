@@ -42,6 +42,22 @@ impl History {
         }
     }
 
+    /// Rewrite the retained history on startup when disk contents have expired.
+    pub fn purge_expired(path: &Path) -> Result<()> {
+        let bytes = match fs::read(path) {
+            Ok(bytes) => bytes,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(error) => return Err(error.into()),
+        };
+        let mut history: Self = serde_json::from_slice(&bytes)?;
+        let old_count = history.events.len();
+        history.expire(unix_ms());
+        if old_count != history.events.len() {
+            history.save(path)?;
+        }
+        Ok(())
+    }
+
     pub fn record(&mut self, generation: u64, activity: Activity) -> Result<&Event> {
         Ok(self.append(generation, serde_json::to_value(activity)?))
     }

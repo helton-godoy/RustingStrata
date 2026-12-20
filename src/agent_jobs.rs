@@ -76,6 +76,14 @@ impl Queue {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
             Err(e) => return Err(e.into()),
         };
+        for job in &jobs {
+            if rusting_strata::sandbox::chat_ok(&job.id) {
+                let history_path = dir.join("activity").join(&job.id).with_extension("json");
+                if let Err(error) = activity::History::purge_expired(&history_path) {
+                    eprintln!("Could not expire agent activity for {}: {error:#}", job.id);
+                }
+            }
+        }
         let queue = Arc::new(Self {
             state,
             store: store.to_owned(),
@@ -554,6 +562,11 @@ mod tests {
             event.unix_ms = 0;
         }
         history.save(&store.join("activity/pilotjob.json")).unwrap();
+        let history_path = store.join("activity/pilotjob.json");
+        activity::History::purge_expired(&history_path).unwrap();
+        let on_disk: Value = serde_json::from_slice(&fs::read(&history_path).unwrap()).unwrap();
+        assert_eq!(on_disk["latest"], 2);
+        assert_eq!(on_disk["events"], json!([]));
         let expired = queue.observe("/api/agent/jobs/pilotjob/events?after=0").unwrap();
         assert_eq!(expired["events"], json!([]));
         assert_eq!(expired["next"], 2);
