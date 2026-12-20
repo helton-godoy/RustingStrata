@@ -1195,6 +1195,20 @@ fn prompt_user_task(lang: LangPref) -> Result<String> {
     Ok(line.trim().to_string())
 }
 
+fn record_compaction(
+    observe: Option<&dyn Fn(events::Activity)>,
+    turn: u64,
+    report: &compact::CompactionReport,
+) {
+    if report.used_llm_summary || report.dropped_turns > 0 || report.pruned_outputs > 0 {
+        events::evidence(observe, "compaction", turn, None, events::Detail::Compaction {
+            before: report.before_tokens,
+            after: report.after_tokens,
+            dropped: report.dropped_turns,
+        });
+    }
+}
+
 fn run_task_loop(
     args: &Args,
     client: &LlmClient,
@@ -1267,16 +1281,13 @@ fn run_task_loop(
             client,
         )?;
         drop(compaction);
-        if report.used_llm_summary || report.dropped_turns > 0 || report.pruned_outputs > 0 {
-            events::evidence(observe, "compaction", state.decisions + 1, None,
-                events::Detail::Compaction { before: report.before_tokens, after: report.after_tokens, dropped: report.dropped_turns });
-        }
+        record_compaction(observe, state.decisions + 1, &report);
         for w in &report.degradation_warnings {
             eprintln!("agent: [compaction warn] {w}");
         }
 
         if report.needs_handoff {
-            perform_handoff(args, state, ctx, checkpoint_path, proj_mem_path)?;
+            perform_handoff(args, state, ctx, checkpoint_path, proj_mem_path, observe)?;
             let (new_msgs, new_rep) = compact_to_fit(
                 sys_prompt,
                 &mut state.conv,
@@ -1289,6 +1300,7 @@ fn run_task_loop(
                 client,
                 client,
             )?;
+            record_compaction(observe, state.decisions + 1, &new_rep);
             ensure!(!new_rep.needs_handoff, "core task and plan still exceed context window even after handoff");
             msgs = new_msgs;
             report = new_rep;
@@ -1318,8 +1330,9 @@ fn run_task_loop(
                     client,
                     client,
                 )?;
+                record_compaction(observe, state.decisions + 1, &retry_rep);
                 if retry_rep.needs_handoff {
-                    perform_handoff(args, state, ctx, checkpoint_path, proj_mem_path)?;
+                    perform_handoff(args, state, ctx, checkpoint_path, proj_mem_path, observe)?;
                     save_session(checkpoint_path, proj_mem_path, state)?;
                     recovering = true;
                     continue;
@@ -1327,7 +1340,7 @@ fn run_task_loop(
                 let retry_payload = client.chat_payload(&retry_msgs, effort, args.max_tokens, json_mode, length_retries);
                 let (r_status, r_json) = client.post_retry("/v1/chat/completions", &retry_payload)?;
                 if !(200..300).contains(&r_status) {
-                    perform_handoff(args, state, ctx, checkpoint_path, proj_mem_path)?;
+                    perform_handoff(args, state, ctx, checkpoint_path, proj_mem_path, observe)?;
                     recovering = true;
                     continue;
                 }
@@ -1438,7 +1451,7 @@ fn run_task_loop(
             ensure!(!state.stagnation_handoff, "agent repeated an action without progress after session renewal");
             state.stagnation_handoff = true;
             state.memory.working.last_error = Some("Repeated action without progress. Inspect the latest evidence and choose an independent ready step if blocked.".into());
-            perform_handoff(args, state, ctx, checkpoint_path, proj_mem_path)?;
+            perform_handoff(args, state, ctx, checkpoint_path, proj_mem_path, observe)?;
             recent_sigs.clear();
             recovering = true;
             continue;
@@ -1720,7 +1733,7 @@ fn run_task_loop(
             ensure!(!state.stagnation_handoff, "tool calls still fail after session renewal; checkpoint saved");
             state.stagnation_handoff = true;
             state.memory.working.last_error = Some("Three turns failed without a successful tool result. Read current files and verify the next ready step before updating the plan.".into());
-            perform_handoff(args, state, ctx, checkpoint_path, proj_mem_path)?;
+            perform_handoff(args, state, ctx, checkpoint_path, proj_mem_path, observe)?;
             rejected_turns = 0;
             recent_sigs.clear();
             recovering = true;
@@ -1758,7 +1771,9 @@ fn perform_handoff(
     ctx: &mut ToolContext,
     checkpoint_path: &Path,
     proj_mem_path: &Path,
+    observe: Option<&dyn Fn(events::Activity)>,
 ) -> Result<()> {
+    let _handoff = events::Operation::start(observe, "session_handoff", state.decisions, None);
     ensure!(
         state.handoffs < args.max_handoffs,
         "reached --max-handoffs ({}); state preserved at {}",
