@@ -7,6 +7,13 @@ use serde_json::Value;
 use std::{collections::VecDeque, fs, path::Path, time::SystemTime};
 
 const MAX_EVENTS: usize = 512;
+const MAX_AGE_MS: u64 = 30 * 24 * 60 * 60 * 1_000;
+
+fn unix_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.as_millis() as u64)
+}
 
 #[derive(Debug, Deserialize, Serialize)]
 pub(super) struct Event {
@@ -25,7 +32,11 @@ pub(super) struct History {
 impl History {
     pub fn load(path: &Path) -> Result<Self> {
         match fs::read(path) {
-            Ok(bytes) => Ok(serde_json::from_slice(&bytes)?),
+            Ok(bytes) => {
+                let mut history: Self = serde_json::from_slice(&bytes)?;
+                history.expire(unix_ms());
+                Ok(history)
+            }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Self::default()),
             Err(error) => Err(error.into()),
         }
@@ -53,19 +64,30 @@ impl History {
     }
 
     fn append(&mut self, generation: u64, activity: Value) -> &Event {
+        let now = unix_ms();
+        self.expire(now);
         self.latest += 1;
         self.events.push_back(Event {
             seq: self.latest,
             generation,
-            unix_ms: SystemTime::now()
-                .duration_since(SystemTime::UNIX_EPOCH)
-                .map_or(0, |elapsed| elapsed.as_millis() as u64),
+            unix_ms: now,
             activity,
         });
         if self.events.len() > MAX_EVENTS {
             self.events.pop_front();
         }
         self.events.back().expect("event was just inserted")
+    }
+
+    fn expire(&mut self, now: u64) {
+        let cutoff = now.saturating_sub(MAX_AGE_MS);
+        while self
+            .events
+            .front()
+            .is_some_and(|event| event.unix_ms < cutoff)
+        {
+            self.events.pop_front();
+        }
     }
 
     pub fn save(&self, path: &Path) -> Result<()> {
@@ -76,6 +98,26 @@ impl History {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn retention_expiry_preserves_the_high_water_mark() -> Result<()> {
+        let mut history = History::default();
+        history.record(
+            1,
+            Activity {
+                operation: "tool",
+                stage: "ended",
+                turn: 1,
+                tool_id: None,
+                detail: None,
+            },
+        )?;
+        let then = history.events[0].unix_ms;
+        history.expire(then + MAX_AGE_MS + 1);
+        assert!(history.events.is_empty());
+        assert_eq!(history.latest, 1);
+        Ok(())
+    }
 
     #[test]
     fn restart_records_interruption_only_once() -> Result<()> {

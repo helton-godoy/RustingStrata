@@ -388,12 +388,12 @@ impl Queue {
                 _ => {}
             }
         }
-        let gap = after > history.latest || history.events.front()
-            .is_some_and(|event| after.saturating_add(1) < event.seq);
+        let earliest = history.events.front().map_or(history.latest.saturating_add(1), |event| event.seq);
+        let gap = after > history.latest || after.saturating_add(1) < earliest;
         let cursor = if after > history.latest { 0 } else { after };
         let events: Vec<_> = history.events.iter().filter(|event| event.seq > cursor)
             .take(limit).collect();
-        let next = events.last().map_or(cursor, |event| event.seq);
+        let next = events.last().map_or(history.latest, |event| event.seq);
         Ok(json!({
             "events": events, "next": next, "latest": history.latest, "gap": gap,
             "has_more": next < history.latest,
