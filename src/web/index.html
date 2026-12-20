@@ -639,6 +639,7 @@ body:not(.showagent) #agent-panel, body:not(.showagent) #agent-close { display: 
   <label>Filter by activity
     <select id="agent-panel-filter">
       <option value="">All activity</option>
+      <option value="plan_revision">Plan revisions</option>
       <option value="verification">Tests and checks</option>
       <option value="workspace_change">Workspace changes</option>
       <option value="compaction">Compaction</option>
@@ -3256,6 +3257,7 @@ function renderAgentPanel(snapshot, summary) {
         ? detail.status.replaceAll('_', ' ') + (detail.tests == null ? '' : ' · ' + detail.tests + ' tests')
         : detail?.type === 'compaction' ? detail.before + ' → ' + detail.after + ' tokens'
         : detail?.type === 'inference' ? detail.decode_tps.toFixed(1) + ' tok/s · ' + detail.completion_tokens + ' output tokens'
+        : detail?.type === 'plan' ? 'Revision ' + detail.revision + ' · ' + detail.done + '/' + detail.total
         : detail?.type === 'command' ? detail.timed_out ? 'Timed out'
           : detail.exit_code == null ? 'Exit code unavailable' : 'Exit code ' + detail.exit_code
         : event.activity.stage;

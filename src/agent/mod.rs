@@ -798,6 +798,12 @@ fn handle_internal_tool(
                 .map(|s| s.id.clone())
                 .collect();
             state.plan = new_plan;
+            if observe.is_some() {
+                let done = state.plan.steps.iter().filter(|step| step.status == StepStatus::Done).count();
+                events::evidence(observe, "plan_revision", turn_id, Some(tid), events::Detail::Plan {
+                    revision: state.plan.revision, done, total: state.plan.steps.len(),
+                });
+            }
             let mut checkpoint_note = String::new();
             if !newly_done.is_empty() && cli_args.auto_checkpoint && ctx.allow_git_write {
                 let msg = format!(

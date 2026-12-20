@@ -33,6 +33,11 @@ pub(crate) enum Detail {
         exit_code: Option<i64>,
         timed_out: bool,
     },
+    Plan {
+        revision: u32,
+        done: usize,
+        total: usize,
+    },
     Change,
 }
 
@@ -51,6 +56,7 @@ pub(super) fn tool_label(name: &str) -> &'static str {
         "run_cmd" => "run_cmd",
         "review_work" => "review_work",
         "finish" => "finish",
+        "git_inspect" => "git_inspect",
         _ => "tool",
     }
 }
