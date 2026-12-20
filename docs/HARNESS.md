@@ -125,3 +125,29 @@ O script verifica todos os arquivos rastreados e não-ignorados no Git contra:
 - conflitos com `.gitignore`, extensões pesadas/sensíveis (`.gguf`, `.safetensors`, `.bin`, `.pem`, `.key`, `.env*`) e arquivos acima de `10 MiB`.
 
 O mesmo check roda automaticamente em Pull Requests e pushes no workflow [`.github/workflows/ci.yml`](../.github/workflows/ci.yml).
+
+## Acompanhamento de tarefas na web
+
+Uma solicitação de desenvolvimento enviada pelo chat de um projeto aparece
+no cartão de progresso. Use **Details** para abrir o painel **Agent** e
+acompanhar o plano, as dependências, os resultados e a linha do tempo. A
+lista de tarefas do projeto também oferece **View activity**, inclusive
+para tarefas iniciadas pela API ou CLI. Em uma janela ampla, **Split with
+files** mantém **Agent** e **Files** visíveis lado a lado.
+
+O servidor mantém a execução quando a aba fecha. Ao voltar, o navegador
+reconsulta a tarefa e busca os eventos posteriores ao último cursor
+conhecido. Uma perda de conexão indica que a interface está mostrando o
+último estado conhecido. Os botões de controle enviam pedidos à fila,
+e o cartão acompanha o estado que ela reporta.
+
+A linha do tempo guarda até 512 eventos por tarefa e omite registros com
+mais de 30 dias. O painel avisa quando o histórico tem uma lacuna. Os
+checkpoints continuam em armazenamento próprio e não são removidos por
+essa rotação. A linha do tempo armazena resultados estruturados e
+identificadores de evidências. Saídas integrais e diffs detalhados não
+fazem parte desse registro.
+
+Defina `STRATA_AGENT_ACTIVITY=0` ao iniciar um servidor de teste para medir
+a execução sem gravação de atividade. Essa opção mantém a fila, os
+checkpoints e as verificações de qualidade ativos.
