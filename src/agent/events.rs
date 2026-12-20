@@ -27,6 +27,25 @@ pub(crate) enum Detail {
     Change,
 }
 
+/// Expose only known names. A malformed tool call can carry arbitrary text.
+pub(super) fn tool_label(name: &str) -> &'static str {
+    match name {
+        "plan_update" => "plan_update",
+        "plan_reflect" => "plan_reflect",
+        "list_dir" => "list_dir",
+        "search_files" => "search_files",
+        "read_file" => "read_file",
+        "edit_file" => "edit_file",
+        "write_file" => "write_file",
+        "delete_or_move" => "delete_or_move",
+        "check_project" => "check_project",
+        "run_cmd" => "run_cmd",
+        "review_work" => "review_work",
+        "finish" => "finish",
+        _ => "tool",
+    }
+}
+
 pub(super) fn evidence(
     observer: Option<&dyn Fn(Activity)>,
     operation: &'static str,
@@ -87,6 +106,12 @@ impl Drop for Operation<'_> {
 mod tests {
     use super::*;
     use std::cell::RefCell;
+
+    #[test]
+    fn tool_label_does_not_expose_unrecognized_model_text() {
+        assert_eq!(tool_label("read_file"), "read_file");
+        assert_eq!(tool_label("private arbitrary text"), "tool");
+    }
 
     #[test]
     fn observation_brackets_the_operation() {

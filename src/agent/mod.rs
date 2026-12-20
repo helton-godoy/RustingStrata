@@ -1462,7 +1462,7 @@ fn run_task_loop(
         for call in &calls {
             if !running() { break; }
             let tid = next_tool_id(state);
-            let _operation = events::Operation::start(observe, "tool", turn_id, Some(tid));
+            let _operation = events::Operation::start(observe, events::tool_label(&call.name), turn_id, Some(tid));
             eprintln!("agent: turn={turn_id} effort={effort} ctx={}/{} tool={}", report.after_tokens, report.ctx, call.name);
 
             if let Some(res) = handle_internal_tool(
