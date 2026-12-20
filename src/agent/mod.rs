@@ -3,6 +3,7 @@
 //! native tool calling / grammar fallback, and crash recovery.
 
 mod checks;
+pub(crate) mod events;
 pub mod compact;
 pub mod memory;
 pub mod plan;
@@ -1013,10 +1014,10 @@ fn run_quality_recipe(state: &mut SessionState, ctx: &mut ToolContext, tid: u64)
 }
 
 pub(super) fn run(args: Args) -> Result<()> {
-    run_controlled(args, None, false, &|| true, &|_, _| {}).map(|_| ())
+    run_controlled(args, None, false, &|| true, &|_, _| {}, None).map(|_| ())
 }
 
-pub(super) fn run_controlled(args: Args, key: Option<String>, confined: bool, running: &dyn Fn() -> bool, progress: &dyn Fn(u64, &str)) -> Result<String> {
+pub(super) fn run_controlled(args: Args, key: Option<String>, confined: bool, running: &dyn Fn() -> bool, progress: &dyn Fn(u64, &str), observe: Option<&dyn Fn(events::Activity)>) -> Result<String> {
     ensure!(valid_name(&args.session), "invalid --session name {:?}", args.session);
     ensure!(args.ctx >= 1024, "--ctx must be >= 1024");
     ensure!(args.max_tokens >= 128 && args.max_tokens < args.ctx, "invalid --max-tokens budget");
@@ -1127,7 +1128,7 @@ pub(super) fn run_controlled(args: Args, key: Option<String>, confined: bool, ru
     let sys_prompt = system_prompt(args.lang, args.protocol, &ctx);
 
     loop {
-        match run_task_loop(&args, &client, &sys_prompt, &mut state, &mut ctx, &checkpoint_path, &proj_mem_path, confined, running, progress) {
+        match run_task_loop(&args, &client, &sys_prompt, &mut state, &mut ctx, &checkpoint_path, &proj_mem_path, confined, running, progress, observe) {
             Ok(summary) => {
                 println!("{summary}");
                 if let Some(change) = state.last_write_id
@@ -1179,6 +1180,7 @@ fn run_task_loop(
     confined: bool,
     running: &dyn Fn() -> bool,
     progress: &dyn Fn(u64, &str),
+    observe: Option<&dyn Fn(events::Activity)>,
 ) -> Result<String> {
     let mut recent_sigs: Vec<String> = Vec::new();
     let mut invalid_streak = 0usize;
@@ -1225,6 +1227,7 @@ fn run_task_loop(
             .unwrap_or(0);
         let cfg = CompactionConfig::for_window(args.ctx, args.max_tokens);
 
+        let compaction = events::Operation::start(observe, "context_preparation", state.decisions + 1, None);
         let (mut msgs, mut report) = compact_to_fit(
             sys_prompt,
             &mut state.conv,
@@ -1237,6 +1240,7 @@ fn run_task_loop(
             client,
             client,
         )?;
+        drop(compaction);
         for w in &report.degradation_warnings {
             eprintln!("agent: [compaction warn] {w}");
         }
@@ -1263,7 +1267,9 @@ fn run_task_loop(
         let effort = resolve_effort(args, &state.plan, repeat_count, recovering);
         let json_mode = matches!(args.protocol, Protocol::Json);
         let payload = client.chat_payload(&msgs, effort, args.max_tokens, json_mode, length_retries);
+        let inference = events::Operation::start(observe, "inference", state.decisions + 1, None);
         let (mut status, mut resp_json) = client.post_retry("/v1/chat/completions", &payload)?;
+        drop(inference);
 
         if !(200..300).contains(&status) {
             let msg_txt = resp_json.to_string().to_ascii_lowercase();
@@ -1432,6 +1438,7 @@ fn run_task_loop(
         for call in &calls {
             if !running() { break; }
             let tid = next_tool_id(state);
+            let _operation = events::Operation::start(observe, "tool", turn_id, Some(tid));
             eprintln!("agent: turn={turn_id} effort={effort} ctx={}/{} tool={}", report.after_tokens, report.ctx, call.name);
 
             if let Some(res) = handle_internal_tool(

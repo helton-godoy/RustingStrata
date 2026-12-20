@@ -269,6 +269,11 @@ impl Queue {
                     eprintln!("Could not persist agent progress: {error:#}");
                 }
             },
+            Some(&|activity| {
+                if let Ok(json) = serde_json::to_string(&activity) {
+                    eprintln!("agent activity job={} generation={} {json}", job.id, job.generation);
+                }
+            }),
         )
     }
 
