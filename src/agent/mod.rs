@@ -774,6 +774,7 @@ fn handle_internal_tool(
     proj_mem_path: &Path,
     turn_id: u64,
     tid: u64,
+    observe: Option<&dyn Fn(events::Activity)>,
 ) -> Option<Result<String>> {
     match name {
         "plan_update" => Some((|| -> Result<String> {
@@ -961,7 +962,7 @@ fn handle_internal_tool(
                     let count = if current {
                         state.last_project_tests.as_ref().and_then(|tests| tests.report.tests_executed).unwrap_or_default()
                     } else {
-                        run_quality_recipe(state, ctx, tid)?
+                        run_quality_recipe(state, ctx, tid, observe)?
                     };
                     receipt = match cli_args.lang {
                         LangPref::PtBr => format!("\nVerificação do harness: {count} testes aprovados."),
@@ -984,12 +985,31 @@ fn handle_internal_tool(
     }
 }
 
-fn run_quality_recipe(state: &mut SessionState, ctx: &mut ToolContext, tid: u64) -> Result<u64> {
+fn record_verification(
+    observe: Option<&dyn Fn(events::Activity)>,
+    turn: u64,
+    tid: u64,
+    report: &checks::Report,
+) {
+    let status = match report.status.as_str() {
+        "passed" => "passed",
+        "failed" => "failed",
+        "no_tests" => "no_tests",
+        "missing_runtime" => "missing_runtime",
+        "timeout" => "timeout",
+        _ => "unverified",
+    };
+    events::evidence(observe, "verification", turn, Some(tid),
+        events::Detail::Verification { status, tests: report.tests_executed });
+}
+
+fn run_quality_recipe(state: &mut SessionState, ctx: &mut ToolContext, tid: u64, observe: Option<&dyn Fn(events::Activity)>) -> Result<u64> {
     let mut count = 0u64;
     let mut failures = Vec::new();
     for spec in checks::project_recipe(&ctx.active_root)? {
         for action in spec.actions {
             let report = ctx.check_project(&spec.cwd, &action, spec.ecosystem.as_deref())?;
+            record_verification(observe, state.decisions, tid, &report);
             let details = serde_json::to_string(&report)?;
             state.memory.push_evidence(ArchivedEvidence {
                 id: tid, action: format!("pre_finish_{action}"), target: spec.cwd.clone(),
@@ -1241,6 +1261,10 @@ fn run_task_loop(
             client,
         )?;
         drop(compaction);
+        if report.used_llm_summary || report.dropped_turns > 0 || report.pruned_outputs > 0 {
+            events::evidence(observe, "compaction", state.decisions + 1, None,
+                events::Detail::Compaction { before: report.before_tokens, after: report.after_tokens, dropped: report.dropped_turns });
+        }
         for w in &report.degradation_warnings {
             eprintln!("agent: [compaction warn] {w}");
         }
@@ -1450,6 +1474,7 @@ fn run_task_loop(
                 proj_mem_path,
                 turn_id,
                 tid,
+                observe,
             ) {
                 let (ok, text) = match res {
                     Ok(s) => (true, s),
@@ -1524,6 +1549,7 @@ fn run_task_loop(
             if call.name == "check_project" && ok {
                 let report: checks::Report = serde_json::from_str(&raw_content)?;
                 ok = report.passed();
+                record_verification(observe, turn_id, tid, &report);
                 if report.action == "test" && call.args["cwd"].as_str().unwrap_or(".") == "."
                     && call.args["ecosystem"].is_null()
                 {
@@ -1534,6 +1560,7 @@ fn run_task_loop(
             }
             if matches!(call.name.as_str(), "edit_file" | "write_file" | "delete_or_move") && ok {
                 state.stagnation_handoff = false;
+                events::evidence(observe, "workspace_change", turn_id, Some(tid), events::Detail::Change);
                 state.last_write_id = Some(tid);
                 state.memory.working.note_modified(&target);
                 if call.name != "delete_or_move"
@@ -1787,19 +1814,19 @@ mod tests {
         let args = TestArgs::parse_from(["fixture", "--root", ".", "--session", "gate", "--task", "test"]).agent;
         let finish = json!({"summary":"Changed fixture"});
         let memory_path = root.join("memory.json");
-        let rejected = handle_internal_tool("finish", &finish, &args, &mut state, &mut ctx, &memory_path, 3, 3);
+        let rejected = handle_internal_tool("finish", &finish, &args, &mut state, &mut ctx, &memory_path, 3, 3, None);
         assert!(rejected.unwrap().unwrap_err().to_string().contains("no_tests"));
         assert!(state.finished.is_none());
 
         let test = "import unittest\nimport main\n\nclass ValueTest(unittest.TestCase):\n    def test_value(self):\n        self.assertEqual(main.value, 42)\n";
         fs::write(root.join("tests/test_value.py"), test.replace("42", "41")).unwrap();
-        let failed = handle_internal_tool("finish", &finish, &args, &mut state, &mut ctx, &memory_path, 4, 4);
+        let failed = handle_internal_tool("finish", &finish, &args, &mut state, &mut ctx, &memory_path, 4, 4, None);
         let error = failed.unwrap().unwrap_err().to_string();
         assert!(error.contains("tests/test_value.py:6") && error.contains("self.assertEqual"), "{error}");
         assert!(state.finished.is_none());
 
         fs::write(root.join("tests/test_value.py"), test).unwrap();
-        let accepted = handle_internal_tool("finish", &finish, &args, &mut state, &mut ctx, &memory_path, 5, 5);
+        let accepted = handle_internal_tool("finish", &finish, &args, &mut state, &mut ctx, &memory_path, 5, 5, None);
         assert!(accepted.unwrap().unwrap().contains("1 testes aprovados"));
         assert_eq!(state.last_review_id, Some(5));
         fs::remove_dir_all(root).unwrap();

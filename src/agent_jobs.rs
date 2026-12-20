@@ -517,7 +517,7 @@ mod tests {
         let mut history = activity::History::default();
         for stage in ["started", "ended"] {
             history.record(2, agent::events::Activity {
-                operation: "tool", stage, turn: 1, tool_id: Some(1),
+                operation: "tool", stage, turn: 1, tool_id: Some(1), detail: None,
             }).unwrap();
         }
         history.save(&store.join("activity/pilotjob.json")).unwrap();

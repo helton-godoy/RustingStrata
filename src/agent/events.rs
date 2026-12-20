@@ -8,6 +8,41 @@ pub(crate) struct Activity {
     pub stage: &'static str,
     pub turn: u64,
     pub tool_id: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub detail: Option<Detail>,
+}
+
+#[derive(Clone, Copy, Debug, Serialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub(crate) enum Detail {
+    Verification {
+        status: &'static str,
+        tests: Option<u64>,
+    },
+    Compaction {
+        before: usize,
+        after: usize,
+        dropped: usize,
+    },
+    Change,
+}
+
+pub(super) fn evidence(
+    observer: Option<&dyn Fn(Activity)>,
+    operation: &'static str,
+    turn: u64,
+    tool_id: Option<u64>,
+    detail: Detail,
+) {
+    if let Some(emit) = observer {
+        emit(Activity {
+            operation,
+            stage: "observed",
+            turn,
+            tool_id,
+            detail: Some(detail),
+        });
+    }
 }
 
 pub(super) struct Operation<'a> {
@@ -27,6 +62,7 @@ impl<'a> Operation<'a> {
             stage: "started",
             turn,
             tool_id,
+            detail: None,
         };
         if let Some(emit) = observer {
             emit(activity);

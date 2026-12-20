@@ -3113,6 +3113,7 @@ $('agent-close').onclick = () => {
 let agentActivityCursor = 0;
 let agentActivity = [];
 let agentHistoryGap = false;
+let agentSelectedStep = '';
 function renderAgentPanel(snapshot, summary) {
   const heading = $('agent-panel-state');
   if (heading.textContent !== summary) heading.textContent = summary;
@@ -3122,17 +3123,47 @@ function renderAgentPanel(snapshot, summary) {
   if (plan.dataset.steps !== signature) {
     plan.dataset.steps = signature;
     const states = {pending: 'Pending', in_progress: 'In progress', done: 'Done', blocked: 'Blocked', failed: 'Failed'};
-    plan.replaceChildren(...steps.map(step => el('li', '', esc((states[step.status] || step.status) + ' · ' + step.title))));
+    if (!steps.some(step => step.id === agentSelectedStep)) agentSelectedStep = '';
+    plan.replaceChildren(...steps.map(step => {
+      const row = document.createElement('li');
+      const button = document.createElement('button');
+      button.type = 'button';
+      button.className = 'act';
+      button.dataset.step = step.id;
+      button.textContent = (states[step.status] || step.status) + ' · ' + step.title;
+      button.onclick = () => {
+        agentSelectedStep = agentSelectedStep === step.id ? '' : step.id;
+        renderAgentPanel(snapshot, $('agent-panel-state').textContent);
+      };
+      row.append(button);
+      return row;
+    }));
   }
-  $('agent-panel-history-status').textContent = agentHistoryGap ? 'Some earlier events are unavailable.' : '';
+  for (const button of plan.querySelectorAll('button')) {
+    button.setAttribute('aria-pressed', String(button.dataset.step === agentSelectedStep));
+  }
+  const selected = steps.find(step => step.id === agentSelectedStep);
+  const visibleEvents = selected
+    ? agentActivity.filter(event => selected.evidence?.includes(event.activity.tool_id))
+    : agentActivity;
+  $('agent-panel-history-status').textContent = [
+    selected ? 'Evidence for ' + selected.title : '',
+    agentHistoryGap ? 'Some earlier events are unavailable.' : '',
+    selected && !visibleEvents.length ? 'No linked events yet.' : '',
+  ].filter(Boolean).join(' · ');
   const timeline = $('agent-panel-history');
-  const fingerprint = agentActivity.map(event => event.seq).join(',');
+  const fingerprint = visibleEvents.map(event => event.seq).join(',');
   if (timeline.dataset.events !== fingerprint) {
     timeline.dataset.events = fingerprint;
-    timeline.replaceChildren(...agentActivity.slice().reverse().map(event => {
+    timeline.replaceChildren(...visibleEvents.slice().reverse().map(event => {
       const time = new Date(event.unix_ms).toLocaleTimeString();
       const operation = event.activity.operation.replaceAll('_', ' ');
-      return el('li', '', esc(time + ' · ' + operation + ' ' + event.activity.stage));
+      const detail = event.activity.detail;
+      const evidence = detail?.type === 'verification'
+        ? detail.status.replaceAll('_', ' ') + (detail.tests == null ? '' : ' · ' + detail.tests + ' tests')
+        : detail?.type === 'compaction' ? detail.before + ' → ' + detail.after + ' tokens'
+        : event.activity.stage;
+      return el('li', '', esc(time + ' · ' + operation + ' · ' + evidence));
     }));
   }
 }
@@ -3179,6 +3210,7 @@ async function pollAgentProgress() {
     agentActivityCursor = 0;
     agentActivity = [];
     agentHistoryGap = false;
+    agentSelectedStep = '';
     restoreAgentSplit();
     renderAgentProgress(null);
   }

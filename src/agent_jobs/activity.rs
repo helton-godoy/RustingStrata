@@ -68,6 +68,7 @@ mod tests {
             stage: "started",
             turn: 4,
             tool_id: Some(2),
+            detail: None,
         };
         for _ in 0..=MAX_EVENTS {
             history.record(1, activity)?;
