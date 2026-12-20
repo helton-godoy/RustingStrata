@@ -129,11 +129,21 @@ O mesmo check roda automaticamente em Pull Requests e pushes no workflow [`.gith
 ## Acompanhamento de tarefas na web
 
 Uma solicitação de desenvolvimento enviada pelo chat de um projeto aparece
-no cartão de progresso. Use **Details** para abrir o painel **Agent** e
+no cartão de progresso. O cartão separa a atividade atual da última
+sincronização bem-sucedida (**Last sync**) e mostra a revisão do plano
+(**Plan revision**). Use **Details** para abrir o painel **Agent** e
 acompanhar o plano, as dependências, os resultados e a linha do tempo. A
 lista de tarefas do projeto também oferece **View activity**, inclusive
 para tarefas iniciadas pela API ou CLI. Em uma janela ampla, **Split with
 files** mantém **Agent** e **Files** visíveis lado a lado.
+
+O painel filtra a linha do tempo por atividade, arquivo, ferramenta e
+somente falhas. Ao selecionar uma etapa, ou quando uma etapa está
+bloqueada ou falhou, o painel mostra seus critérios de aceitação, número
+de tentativas e reflexão/causa registrada; se houver etapas independentes
+prontas, ele também indica quais podem seguir. Largura do painel direito,
+divisão com arquivos, etapa selecionada e rolagem ficam guardadas por
+projeto, enquanto a largura da lista de conversas continua global.
 
 O servidor mantém a execução quando a aba fecha. Ao voltar, o navegador
 reconsulta a tarefa e busca os eventos posteriores ao último cursor
@@ -141,14 +151,35 @@ conhecido. Uma perda de conexão indica que a interface está mostrando o
 último estado conhecido. Os botões de controle enviam pedidos à fila,
 e o cartão acompanha o estado que ela reporta.
 
-A linha do tempo guarda até 512 eventos por tarefa e omite registros com
-mais de 30 dias. O painel avisa quando o histórico tem uma lacuna. Os
-checkpoints continuam em armazenamento próprio e não são removidos por
-essa rotação. A linha do tempo armazena resultados estruturados e
-identificadores de evidências. Alterações podem incluir um caminho
-relativo validado para abrir a prévia, quando o arquivo ainda está
-disponível. Saídas integrais e diffs detalhados não fazem parte desse
-registro.
+### Histórico e retenção
+
+O histórico recente guarda até **512 eventos por tarefa**. Antes de
+remover o evento mais antigo, o servidor o grava em segmentos privados.
+Use **Load older activity** para recuperar páginas anteriores e **Return
+to latest** para voltar ao acompanhamento recente. O arquivo tem cota
+de 256 MiB por projeto e retenção de 30 dias. A remoção ocorre pelos
+segmentos mais antigos. Eventos vencidos deixam de aparecer na consulta.
+A interface mantém até 4.096 eventos antigos carregados por vez.
+Os checkpoints permanecem em armazenamento próprio.
+
+Os novos eventos de verificação, revisão, comando e alteração de arquivo
+podem incluir **Stored evidence**. O painel consulta esse anexo somente
+quando a seção é aberta. Os anexos incluem resultados de verificações,
+saídas filtradas ou o trecho alterado de arquivos de texto pequenos.
+O trecho mostra linhas removidas e adicionadas e pode ser truncado.
+Os anexos têm limite de 64 KiB por registro, expiração em 30 dias e
+cota própria de 256 MiB por projeto. A remoção começa pelos mais antigos.
+Use **Pin evidence** para preservar um anexo da expiração e da remoção
+automática. **Pinned evidence** permite recuperá-lo mesmo após a rotação
+do histórico. Anexos fixados também contam para a cota. Se ocuparem toda
+a cota, novos anexos podem deixar de ser armazenados.
+
+Alterações também podem incluir um caminho relativo validado para abrir
+a prévia quando o arquivo ainda está disponível. A filtragem de texto
+omite padrões conhecidos de credenciais e linhas suspeitas. Ela é
+heurística. Restrinja o acesso ao diretório de estado e revise anexos
+antes de compartilhá-los. Falhas de gravação podem gerar lacunas no
+arquivo histórico, registradas no terminal do servidor.
 
 Defina `STRATA_AGENT_ACTIVITY=0` ao iniciar um servidor de teste para medir
 a execução sem gravação de atividade. Essa opção mantém a fila, os
