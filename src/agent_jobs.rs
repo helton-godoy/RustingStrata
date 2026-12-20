@@ -236,26 +236,57 @@ impl Queue {
 
     fn run_job(&self, job: &Job, args: agent::Args, key: Option<String>) -> Result<String> {
         ensure!(rusting_strata::sandbox::chat_ok(&job.id), "invalid stored job id");
+        let observation_enabled = std::env::var_os("STRATA_AGENT_ACTIVITY").as_deref()
+            != Some(std::ffi::OsStr::new("0"));
         let history_path = self.state.with_file_name("activity").join(&job.id).with_extension("json");
         let plan_path = history_path.with_extension("plan.json");
         let published_plan = std::cell::Cell::new(None);
-        let history = std::cell::RefCell::new(match activity::History::load(&history_path) {
-            Ok(mut history) => {
-                if let Some(event) = history.reconcile(job.generation) {
-                    if let Ok(json) = serde_json::to_string(event) {
-                        eprintln!("agent activity job={} {json}", job.id);
+        let history = std::cell::RefCell::new(if observation_enabled {
+            match activity::History::load(&history_path) {
+                Ok(mut history) => {
+                    if let Some(event) = history.reconcile(job.generation) {
+                        if let Ok(json) = serde_json::to_string(event) {
+                            eprintln!("agent activity job={} {json}", job.id);
+                        }
+                        if let Err(error) = history.save(&history_path) {
+                            eprintln!("Could not persist interrupted agent activity: {error:#}");
+                        }
                     }
-                    if let Err(error) = history.save(&history_path) {
-                        eprintln!("Could not persist interrupted agent activity: {error:#}");
+                    Some(history)
+                }
+                Err(error) => {
+                    eprintln!("agent activity unavailable: {error:#}");
+                    None
+                }
+            }
+        } else {
+            None
+        });
+        let observe = |activity| {
+            let mut history = history.borrow_mut();
+            if let Some(records) = history.as_mut() {
+                let persisted = records
+                    .record(job.generation, activity)
+                    .and_then(|event| Ok(serde_json::to_string(event)?))
+                    .and_then(|json| {
+                        records.save(&history_path)?;
+                        Ok(json)
+                    });
+                match persisted {
+                    Ok(json) => {
+                        eprintln!("agent activity job={} {json}", job.id);
+                        return;
+                    }
+                    Err(error) => {
+                        eprintln!("agent activity could not be saved: {error:#}");
+                        *history = None;
                     }
                 }
-                Some(history)
             }
-            Err(error) => {
-                eprintln!("agent activity unavailable: {error:#}");
-                None
+            if let Ok(json) = serde_json::to_string(&activity) {
+                eprintln!("agent activity job={} generation={} {json}", job.id, job.generation);
             }
-        });
+        };
         agent::run_controlled(
             args,
             key,
@@ -275,7 +306,7 @@ impl Queue {
                         .is_ok_and(|root| root == job.root)
             },
             &|turn, next, plan| {
-                if published_plan.get() != Some(plan.revision) {
+                if observation_enabled && published_plan.get() != Some(plan.revision) {
                     let steps: Vec<_> = plan.steps.iter().map(|step| json!({
                         "id": step.id,
                         "title": step.title.chars().take(240).collect::<String>(),
@@ -309,31 +340,7 @@ impl Queue {
                     eprintln!("Could not persist agent progress: {error:#}");
                 }
             },
-            Some(&|activity| {
-                let mut history = history.borrow_mut();
-                if let Some(records) = history.as_mut() {
-                    let persisted = records
-                        .record(job.generation, activity)
-                        .and_then(|event| Ok(serde_json::to_string(event)?))
-                        .and_then(|json| {
-                            records.save(&history_path)?;
-                            Ok(json)
-                        });
-                    match persisted {
-                        Ok(json) => {
-                            eprintln!("agent activity job={} {json}", job.id);
-                            return;
-                        }
-                        Err(error) => {
-                            eprintln!("agent activity could not be saved: {error:#}");
-                            *history = None;
-                        }
-                    }
-                }
-                if let Ok(json) = serde_json::to_string(&activity) {
-                    eprintln!("agent activity job={} generation={} {json}", job.id, job.generation);
-                }
-            }),
+            observation_enabled.then_some(&observe as &dyn Fn(agent::events::Activity)),
         )
     }
 
