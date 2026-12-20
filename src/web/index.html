@@ -3148,6 +3148,8 @@ function renderAgentPanel(snapshot, summary) {
     : agentActivity;
   $('agent-panel-history-status').textContent = [
     selected ? 'Evidence for ' + selected.title : '',
+    snapshot?.activity_enabled === false ? 'Activity recording is disabled.' : '',
+    snapshot?.activity_available === false ? 'Activity history is unavailable.' : '',
     agentHistoryGap ? 'Some earlier events are unavailable.' : '',
     selected && !visibleEvents.length ? 'No linked events yet.' : '',
   ].filter(Boolean).join(' · ');

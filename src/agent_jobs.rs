@@ -51,6 +51,10 @@ pub(super) struct Queue {
     _lock: fs::File,
 }
 
+fn activity_enabled() -> bool {
+    std::env::var_os("STRATA_AGENT_ACTIVITY").as_deref() != Some(std::ffi::OsStr::new("0"))
+}
+
 impl Queue {
     pub(super) fn open(
         store: &Path,
@@ -236,8 +240,7 @@ impl Queue {
 
     fn run_job(&self, job: &Job, args: agent::Args, key: Option<String>) -> Result<String> {
         ensure!(rusting_strata::sandbox::chat_ok(&job.id), "invalid stored job id");
-        let observation_enabled = std::env::var_os("STRATA_AGENT_ACTIVITY").as_deref()
-            != Some(std::ffi::OsStr::new("0"));
+        let observation_enabled = activity_enabled();
         let history_path = self.state.with_file_name("activity").join(&job.id).with_extension("json");
         let plan_path = history_path.with_extension("plan.json");
         let published_plan = std::cell::Cell::new(None);
@@ -371,6 +374,7 @@ impl Queue {
                 "id": job.id, "project": job.project, "generation": job.generation,
                 "status": job.status, "plan": plan, "latest": history.as_ref().ok().map(|h| h.latest),
                 "activity_available": history.is_ok(),
+                "activity_enabled": activity_enabled(),
                 "activity": history.as_ref().ok().and_then(|h| h.events.back()),
             }));
         }
