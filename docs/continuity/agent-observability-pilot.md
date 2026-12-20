@@ -50,9 +50,12 @@ no evento 40. No navegador, os cliques no canvas abriram a seleção e
 iniciaram uma corrida que percorreu mais de 14 metros. A verificação
 posterior do SHA-256 confirmou a integridade do HTML original.
 
+No turno 7, o agente executou review_work após inspecionar o diff.
+O checkpoint registrou a aprovação da revisão de um arquivo.
+
 ## Qualificação pendente
 
-Ainda é necessário confirmar a revisão e o encerramento pelo agente. O ensaio de duas compactações na mesma execução,
+Ainda é necessário confirmar o encerramento pelo agente. O ensaio de duas compactações na mesma execução,
 a comparação de decode por carga e a validação dos limites de latência
 também continuam pendentes.
 
