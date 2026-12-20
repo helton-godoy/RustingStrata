@@ -53,9 +53,15 @@ posterior do SHA-256 confirmou a integridade do HTML original.
 No turno 7, o agente executou review_work após inspecionar o diff.
 O checkpoint registrou a aprovação da revisão de um arquivo.
 
+No turno 9, a tarefa terminou no estado completed, com o plano em 5/5 e
+dois testes aprovados pela verificação automática do encerramento. A API
+retornou 68 eventos consecutivos, de duas gerações, sem lacunas. O contexto
+reportado no último turno foi de 10.212/16.384 tokens.
+
 ## Qualificação pendente
 
-Ainda é necessário confirmar o encerramento pelo agente. O ensaio de duas compactações na mesma execução,
+O ensaio de pressão usa outra cópia isolada do mesmo jogo com oito arquivos
+de critérios. A tarefa começou após o primeiro piloto. O ensaio de duas compactações na mesma execução,
 a comparação de decode por carga e a validação dos limites de latência
 também continuam pendentes.
 
