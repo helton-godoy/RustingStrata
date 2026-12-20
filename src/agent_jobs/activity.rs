@@ -32,7 +32,27 @@ impl History {
     }
 
     pub fn record(&mut self, generation: u64, activity: Activity) -> Result<&Event> {
-        let activity = serde_json::to_value(activity)?;
+        Ok(self.append(generation, serde_json::to_value(activity)?))
+    }
+
+    /// The old process may have stopped after an action took effect.
+    /// Record the uncertainty without manufacturing a success or rerunning it.
+    pub fn reconcile(&mut self, generation: u64) -> Option<&Event> {
+        let prior = self
+            .events
+            .iter()
+            .rev()
+            .find(|event| event.activity["stage"] != "observed")?;
+        if prior.generation >= generation || prior.activity["stage"] != "started" {
+            return None;
+        }
+        let mut interrupted = prior.activity.clone();
+        interrupted["stage"] = Value::String("interrupted".into());
+        interrupted["previous_generation"] = Value::from(prior.generation);
+        Some(self.append(generation, interrupted))
+    }
+
+    fn append(&mut self, generation: u64, activity: Value) -> &Event {
         self.latest += 1;
         self.events.push_back(Event {
             seq: self.latest,
@@ -45,7 +65,7 @@ impl History {
         if self.events.len() > MAX_EVENTS {
             self.events.pop_front();
         }
-        Ok(self.events.back().expect("event was just inserted"))
+        self.events.back().expect("event was just inserted")
     }
 
     pub fn save(&self, path: &Path) -> Result<()> {
@@ -56,6 +76,28 @@ impl History {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn restart_records_interruption_only_once() -> Result<()> {
+        let mut history = History::default();
+        history.record(
+            1,
+            Activity {
+                operation: "inference",
+                stage: "started",
+                turn: 2,
+                tool_id: None,
+                detail: None,
+            },
+        )?;
+        let recovered = history.reconcile(2).unwrap();
+        assert_eq!(recovered.seq, 2);
+        assert_eq!(recovered.activity["stage"], "interrupted");
+        assert_eq!(recovered.activity["previous_generation"], 1);
+        assert!(history.reconcile(2).is_none());
+        assert!(history.reconcile(3).is_none());
+        Ok(())
+    }
 
     #[test]
     fn rotation_preserves_the_cursor_across_reload() -> Result<()> {

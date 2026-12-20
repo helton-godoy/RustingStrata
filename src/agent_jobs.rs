@@ -240,7 +240,17 @@ impl Queue {
         let plan_path = history_path.with_extension("plan.json");
         let published_plan = std::cell::Cell::new(None);
         let history = std::cell::RefCell::new(match activity::History::load(&history_path) {
-            Ok(history) => Some(history),
+            Ok(mut history) => {
+                if let Some(event) = history.reconcile(job.generation) {
+                    if let Ok(json) = serde_json::to_string(event) {
+                        eprintln!("agent activity job={} {json}", job.id);
+                    }
+                    if let Err(error) = history.save(&history_path) {
+                        eprintln!("Could not persist interrupted agent activity: {error:#}");
+                    }
+                }
+                Some(history)
+            }
             Err(error) => {
                 eprintln!("agent activity unavailable: {error:#}");
                 None
