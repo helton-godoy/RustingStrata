@@ -3833,19 +3833,26 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
                     // docs/USAGE.md says to set a key there.
                     if let Ok(r) = &q && let route = r.path.split('?').next().unwrap_or_default()
                         && (matches!((r.method.as_str(), route), ("GET", "/api/mcp") | ("POST", "/api/mcp/reload" | "/api/mcp/call"))
-                            || rusting_strata::sandbox::route(&r.method, route) || rusting_strata::chats::route(&r.method, route) || route == "/api/agent/jobs") {
+                            || rusting_strata::sandbox::route(&r.method, route) || rusting_strata::chats::route(&r.method, route) || route == "/api/agent/jobs" || route.starts_with("/api/agent/jobs/")) {
                         if !local(r) {
                             return reply(json!({"error": {"message": "tools and saved chats need an API key (--api-key) for requests from another computer or through a proxy", "type": "forbidden"}}), "403 Forbidden");
                         }
                         if tools_ok(r) {
-                            if route == "/api/agent/jobs" {
+                            if route == "/api/agent/jobs" || route.starts_with("/api/agent/jobs/") {
                                 let Some(queue) = &agent_queue else {
                                     return reply(json!({"error": {"message": "Persistent agent queue unavailable"}}), "503 Service Unavailable");
                                 };
                                 if !matches!(r.method.as_str(), "GET" | "POST") {
                                     return reply(json!({"error": {"message": "Unsupported method"}}), "405 Method Not Allowed");
                                 }
-                                return match queue.answer(&r.method, &r.body) {
+                                let result = if route == "/api/agent/jobs" {
+                                    queue.answer(&r.method, &r.body)
+                                } else if r.method == "GET" {
+                                    queue.observe(&r.path)
+                                } else {
+                                    return reply(json!({"error": {"message": "Unsupported method"}}), "405 Method Not Allowed");
+                                };
+                                return match result {
                                     Ok(value) => reply(value, "200 OK"),
                                     Err(error) => reply(json!({"error": {"message": format!("{error:#}")}}), "400 Bad Request"),
                                 };

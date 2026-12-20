@@ -316,6 +316,47 @@ impl Queue {
         self.checks().as_ref().map(|_| ()).map_err(|err| anyhow::anyhow!("{err}"))
     }
 
+    pub(super) fn observe(&self, path: &str) -> Result<Value> {
+        let (route, query) = path.split_once('?').unwrap_or((path, ""));
+        let tail = route.strip_prefix("/api/agent/jobs/").context("invalid activity route")?;
+        let (id, view) = tail.split_once('/').context("missing activity view")?;
+        ensure!(rusting_strata::sandbox::chat_ok(id), "invalid job id");
+        let job = self.jobs.lock().unwrap_or_else(|e| e.into_inner())
+            .iter().find(|job| job.id == id).cloned().context("unknown job")?;
+        ensure!(self.project_root(&job.project)? == job.root, "project root changed");
+
+        let history_path = self.state.with_file_name("activity").join(id).with_extension("json");
+        let history = activity::History::load(&history_path);
+        if view == "snapshot" {
+            return Ok(json!({
+                "id": job.id, "project": job.project, "generation": job.generation,
+                "status": job.status, "latest": history.as_ref().ok().map(|h| h.latest),
+                "activity_available": history.is_ok(),
+                "activity": history.as_ref().ok().and_then(|h| h.events.back()),
+            }));
+        }
+        ensure!(view == "events", "unknown activity view");
+        let history = history.context("activity history unavailable")?;
+        let (mut after, mut limit) = (0_u64, 100_usize);
+        for (key, value) in query.split('&').filter_map(|part| part.split_once('=')) {
+            match key {
+                "after" => after = value.parse().context("invalid activity cursor")?,
+                "limit" => limit = value.parse::<usize>().context("invalid activity limit")?.clamp(1, 100),
+                _ => {}
+            }
+        }
+        let gap = after > history.latest || history.events.front()
+            .is_some_and(|event| after.saturating_add(1) < event.seq);
+        let cursor = if after > history.latest { 0 } else { after };
+        let events: Vec<_> = history.events.iter().filter(|event| event.seq > cursor)
+            .take(limit).collect();
+        let next = events.last().map_or(cursor, |event| event.seq);
+        Ok(json!({
+            "events": events, "next": next, "latest": history.latest, "gap": gap,
+            "has_more": next < history.latest,
+        }))
+    }
+
     pub(super) fn answer(&self, method: &str, body: &[u8]) -> Result<Value> {
         if method == "GET" {
             let checks = self.checks();
@@ -446,6 +487,25 @@ mod tests {
         let persisted: Vec<Job> = serde_json::from_slice(&fs::read(&queue.state).unwrap()).unwrap();
         assert_eq!(persisted.len(), 1);
         assert_eq!(persisted[0].status, Status::Cancelled);
+        let snapshot = queue.observe("/api/agent/jobs/pilotjob/snapshot").unwrap();
+        assert_eq!(snapshot["status"], "cancelled");
+        assert_eq!(snapshot["generation"], 2);
+        assert!(snapshot.get("root").is_none());
+        assert!(snapshot.get("task").is_none());
+        let mut history = activity::History::default();
+        for stage in ["started", "ended"] {
+            history.record(2, agent::events::Activity {
+                operation: "tool", stage, turn: 1, tool_id: Some(1),
+            }).unwrap();
+        }
+        history.save(&store.join("activity/pilotjob.json")).unwrap();
+        let first = queue.observe("/api/agent/jobs/pilotjob/events?limit=1").unwrap();
+        assert_eq!(first["next"], 1);
+        assert_eq!(first["has_more"], true);
+        let rest = queue.observe("/api/agent/jobs/pilotjob/events?after=1").unwrap();
+        assert_eq!(rest["events"][0]["activity"]["stage"], "ended");
+        assert_eq!(rest["has_more"], false);
+        assert_eq!(queue.observe("/api/agent/jobs/pilotjob/events?after=99").unwrap()["gap"], true);
         drop(queue);
         fs::remove_dir_all(base).unwrap();
     }
