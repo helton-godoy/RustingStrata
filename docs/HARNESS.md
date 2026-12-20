@@ -145,8 +145,10 @@ A linha do tempo guarda até 512 eventos por tarefa e omite registros com
 mais de 30 dias. O painel avisa quando o histórico tem uma lacuna. Os
 checkpoints continuam em armazenamento próprio e não são removidos por
 essa rotação. A linha do tempo armazena resultados estruturados e
-identificadores de evidências. Saídas integrais e diffs detalhados não
-fazem parte desse registro.
+identificadores de evidências. Alterações podem incluir um caminho
+relativo validado para abrir a prévia, quando o arquivo ainda está
+disponível. Saídas integrais e diffs detalhados não fazem parte desse
+registro.
 
 Defina `STRATA_AGENT_ACTIVITY=0` ao iniciar um servidor de teste para medir
 a execução sem gravação de atividade. Essa opção mantém a fila, os
