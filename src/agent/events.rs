@@ -29,6 +29,10 @@ pub(crate) enum Detail {
         completion_tokens: u64,
         decode_tps: f64,
     },
+    Command {
+        exit_code: Option<i64>,
+        timed_out: bool,
+    },
     Change,
 }
 

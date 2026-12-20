@@ -3166,6 +3166,8 @@ function renderAgentPanel(snapshot, summary) {
         ? detail.status.replaceAll('_', ' ') + (detail.tests == null ? '' : ' · ' + detail.tests + ' tests')
         : detail?.type === 'compaction' ? detail.before + ' → ' + detail.after + ' tokens'
         : detail?.type === 'inference' ? detail.decode_tps.toFixed(1) + ' tok/s · ' + detail.completion_tokens + ' output tokens'
+        : detail?.type === 'command' ? detail.timed_out ? 'Timed out'
+          : detail.exit_code == null ? 'Exit code unavailable' : 'Exit code ' + detail.exit_code
         : event.activity.stage;
       return el('li', '', esc(time + ' · ' + operation + ' · ' + evidence));
     }));

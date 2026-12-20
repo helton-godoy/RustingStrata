@@ -1613,6 +1613,13 @@ fn run_task_loop(
                 state.memory.working.active_worktree = ctx.active_worktree.clone();
                 state.memory.working.active_branch = ctx.active_branch.clone();
             }
+            if observe.is_some() && call.name == "run_cmd"
+                && let Ok(result) = serde_json::from_str::<Value>(&raw_content)
+                && let Some(timed_out) = result["timed_out"].as_bool()
+            {
+                events::evidence(observe, "command_result", turn_id, Some(tid),
+                    events::Detail::Command { exit_code: result["exit_code"].as_i64(), timed_out });
+            }
             if matches!(call.name.as_str(), "check_project" | "run_cmd" | "web_service" | "http_request") {
                 state.last_verify_attempt_id = Some(tid);
                 if ok && check_command_success(&call.name, &raw_content) {
