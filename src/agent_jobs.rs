@@ -237,6 +237,8 @@ impl Queue {
     fn run_job(&self, job: &Job, args: agent::Args, key: Option<String>) -> Result<String> {
         ensure!(rusting_strata::sandbox::chat_ok(&job.id), "invalid stored job id");
         let history_path = self.state.with_file_name("activity").join(&job.id).with_extension("json");
+        let plan_path = history_path.with_extension("plan.json");
+        let published_plan = std::cell::Cell::new(None);
         let history = std::cell::RefCell::new(match activity::History::load(&history_path) {
             Ok(history) => Some(history),
             Err(error) => {
@@ -262,7 +264,24 @@ impl Queue {
                         .project_root(&job.project)
                         .is_ok_and(|root| root == job.root)
             },
-            &|turn, next| {
+            &|turn, next, plan| {
+                if published_plan.get() != Some(plan.revision) {
+                    let steps: Vec<_> = plan.steps.iter().map(|step| json!({
+                        "id": step.id,
+                        "title": step.title.chars().take(240).collect::<String>(),
+                        "status": step.status,
+                        "depends_on": step.depends_on,
+                        "evidence": step.evidence,
+                    })).collect();
+                    let projection = json!({"revision": plan.revision, "steps": steps});
+                    match serde_json::to_vec(&projection)
+                        .map_err(anyhow::Error::from)
+                        .and_then(|bytes| agent::write_server_state(&plan_path, &bytes))
+                    {
+                        Ok(()) => published_plan.set(Some(plan.revision)),
+                        Err(error) => eprintln!("Could not publish agent plan: {error:#}"),
+                    }
+                }
                 if let Err(error) = self.update(|jobs| {
                     if let Some(current) = jobs.iter_mut().find(|current| {
                         current.id == job.id
@@ -328,9 +347,12 @@ impl Queue {
         let history_path = self.state.with_file_name("activity").join(id).with_extension("json");
         let history = activity::History::load(&history_path);
         if view == "snapshot" {
+            let plan = fs::read(history_path.with_extension("plan.json")).ok()
+                .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok());
+
             return Ok(json!({
                 "id": job.id, "project": job.project, "generation": job.generation,
-                "status": job.status, "latest": history.as_ref().ok().map(|h| h.latest),
+                "status": job.status, "plan": plan, "latest": history.as_ref().ok().map(|h| h.latest),
                 "activity_available": history.is_ok(),
                 "activity": history.as_ref().ok().and_then(|h| h.events.back()),
             }));

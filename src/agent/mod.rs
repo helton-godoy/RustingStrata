@@ -1014,10 +1014,10 @@ fn run_quality_recipe(state: &mut SessionState, ctx: &mut ToolContext, tid: u64)
 }
 
 pub(super) fn run(args: Args) -> Result<()> {
-    run_controlled(args, None, false, &|| true, &|_, _| {}, None).map(|_| ())
+    run_controlled(args, None, false, &|| true, &|_, _, _| {}, None).map(|_| ())
 }
 
-pub(super) fn run_controlled(args: Args, key: Option<String>, confined: bool, running: &dyn Fn() -> bool, progress: &dyn Fn(u64, &str), observe: Option<&dyn Fn(events::Activity)>) -> Result<String> {
+pub(super) fn run_controlled(args: Args, key: Option<String>, confined: bool, running: &dyn Fn() -> bool, progress: &dyn Fn(u64, &str, &Plan), observe: Option<&dyn Fn(events::Activity)>) -> Result<String> {
     ensure!(valid_name(&args.session), "invalid --session name {:?}", args.session);
     ensure!(args.ctx >= 1024, "--ctx must be >= 1024");
     ensure!(args.max_tokens >= 128 && args.max_tokens < args.ctx, "invalid --max-tokens budget");
@@ -1179,7 +1179,7 @@ fn run_task_loop(
     proj_mem_path: &Path,
     confined: bool,
     running: &dyn Fn() -> bool,
-    progress: &dyn Fn(u64, &str),
+    progress: &dyn Fn(u64, &str, &Plan),
     observe: Option<&dyn Fn(events::Activity)>,
 ) -> Result<String> {
     let mut recent_sigs: Vec<String> = Vec::new();
@@ -1654,7 +1654,7 @@ fn run_task_loop(
         });
         save_session(checkpoint_path, proj_mem_path, state)?;
         let next = state.plan.ready_steps().first().map_or("", |step| step.id.as_str());
-        progress(state.decisions, next);
+        progress(state.decisions, next, &state.plan);
         if rejected_turns >= 3 && running() {
             ensure!(!state.stagnation_handoff, "tool calls still fail after session renewal; checkpoint saved");
             state.stagnation_handoff = true;

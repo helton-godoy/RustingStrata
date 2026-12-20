@@ -532,6 +532,11 @@ progress { width: 100%; height: 6px; accent-color: var(--accent); margin-top: 10
   dialog > header button[role=tab] { padding-inline: 6px; }
 }
 @media (prefers-reduced-motion: reduce) { *, *::before, *::after { animation: none !important; transition: none !important; } }
+#agent-progress { padding: 8px 16px; border-top: 1px solid var(--line, #343434); overflow: auto; max-height: min(24vh, 12rem); }
+#agent-progress-text { font-weight: 600; overflow-wrap: anywhere; }
+#agent-progress-plan { margin: 4px 0 0; padding-inline-start: 22px; }
+#agent-progress-plan:empty { display: none; }
+
 </style>
 </head>
 <body>
@@ -563,6 +568,10 @@ progress { width: 100%; height: 6px; accent-color: var(--accent); margin-top: 10
     <div id="status" class="work" role="status">connecting…</div>
   </div>
   <div id="chat"><div id="msgs"></div></div>
+  <section id="agent-progress" hidden aria-label="Development task">
+    <div id="agent-progress-text" role="status"></div>
+    <ol id="agent-progress-plan"></ol>
+  </section>
   <form id="form">
     <div id="bars" hidden></div>
     <div class="box">
@@ -3057,18 +3066,79 @@ function sbar(s = lastStats) {
     `<span class="dev wide">${esc(s ? [s.backend, s.device || s.system?.cpu].filter(Boolean).join(' · ').toLowerCase() : 'offline')}</span>`,
   ].join('');
 }
+let observedAgentJob = '';
+let observedAgentSnapshot = null;
+let agentPollInFlight = false;
+let agentPollFailures = 0;
+function renderAgentProgress(snapshot, stale = false) {
+  const card = $('agent-progress');
+  card.hidden = !cur?.agentJob;
+  if (card.hidden) return;
+  const labels = { queued: 'Queued', running: 'Running', paused: 'Paused',
+    cancelled: 'Cancelled', completed: 'Completed', blocked: 'Blocked' };
+  const operation = snapshot?.activity;
+  const activity = operation?.generation === snapshot?.generation
+    && operation?.activity?.stage === 'started' && snapshot?.status === 'running'
+    ? ' · ' + operation.activity.operation.replaceAll('_', ' ') : '';
+  const steps = snapshot?.plan?.steps || [];
+  const count = steps.length ? ` · ${steps.filter(step => step.status === 'done').length}/${steps.length}` : '';
+  const summary = (labels[snapshot?.status] || 'Checking task') + activity + count
+    + (stale ? ' · Progress unavailable' : '');
+  if ($('agent-progress-text').textContent !== summary) $('agent-progress-text').textContent = summary;
+  const visible = steps.filter(step => step.status === 'in_progress').concat(
+    steps.filter(step => step.status === 'pending').slice(0, 1));
+  const list = $('agent-progress-plan');
+  const signature = JSON.stringify(visible);
+  if (list.dataset.steps !== signature) {
+    list.dataset.steps = signature;
+    list.replaceChildren(...visible.map(step => {
+      const item = document.createElement('li');
+      item.textContent = (step.status === 'pending' ? 'Pending · ' : 'In progress · ') + step.title;
+      return item;
+    }));
+  }
+}
+async function pollAgentProgress() {
+  if (agentPollInFlight) return;
+  const id = cur?.agentJob || '';
+  if (observedAgentJob !== id) {
+    observedAgentJob = id;
+    observedAgentSnapshot = null;
+    agentPollFailures = 0;
+    renderAgentProgress(null);
+  }
+  agentPollInFlight = true;
+  try {
+    if (!id) return;
+    if (['completed', 'cancelled'].includes(observedAgentSnapshot?.status)) return;
+    const snapshot = await api('/api/agent/jobs/' + encodeURIComponent(id) + '/snapshot');
+    if (cur?.agentJob !== id) return;
+    observedAgentSnapshot = snapshot;
+    agentPollFailures = 0;
+    renderAgentProgress(snapshot);
+  } catch {
+    if (cur?.agentJob === id) {
+      agentPollFailures++;
+      renderAgentProgress(observedAgentSnapshot, true);
+    }
+  } finally {
+    agentPollInFlight = false;
+    agentPollTimer = setTimeout(pollAgentProgress, Math.min(30000, (document.hidden ? 10000 : 2000)
+      * 2 ** Math.min(4, agentPollFailures)));
+  }
+}
+document.addEventListener('visibilitychange', () => {
+  if (!document.hidden) {
+    clearTimeout(agentPollTimer);
+    pollAgentProgress();
+  }
+});
+let agentPollTimer = setTimeout(pollAgentProgress, 0);
+
 async function stats() {
   clearTimeout(statsTimer);
   let s = null;
   try { s = await api('/api/stats'); } catch {}
-  const chat = cur;
-  if (chat?.agentJob && !busy) {
-    try {
-      const { jobs } = await api('/api/agent/jobs');
-      const task = jobs.find(job => job.id === chat.agentJob);
-      if (cur === chat && task && !busy) status(task.status + ' · ' + task.message, task.status === 'blocked');
-    } catch (_) { /* Preserve chat status if the server is offline. */ }
-  }
   clearTimeout(statsTimer);   // another call may have set one while this one waited
   statsTimer = setTimeout(stats, document.hidden ? 10000 : s?.busy || s?.loading ? 700 : 2500);
   const firstStats = !lastStats;
