@@ -583,6 +583,7 @@ body:not(.showagent) #agent-panel, body:not(.showagent) #agent-close { display: 
   <section id="agent-progress" hidden aria-label="Development task">
     <button id="agent-progress-details" class="act" type="button">Details</button>
     <div id="agent-progress-text" role="status"></div>
+    <small id="agent-progress-timing" class="note"></small>
     <ol id="agent-progress-plan"></ol>
   </section>
   <form id="form">
@@ -3188,6 +3189,14 @@ function renderAgentProgress(snapshot, stale = false) {
   const summary = (labels[snapshot?.status] || 'Checking task') + activity + count
     + (stale ? ' · Progress unavailable' : '');
   if ($('agent-progress-text').textContent !== summary) $('agent-progress-text').textContent = summary;
+  const timing = $('agent-progress-timing');
+  const elapsed = activity && Number.isFinite(operation.unix_ms)
+    ? Math.floor(Math.max(0, Date.now() - operation.unix_ms) / 1000)
+    : null;
+  const seconds = elapsed === null ? '' : elapsed < 60
+    ? elapsed + ' s' : Math.floor(elapsed / 60) + ' min ' + elapsed % 60 + ' s';
+  const timingText = stale ? 'Showing the last known state' : seconds;
+  if (timing.textContent !== timingText) timing.textContent = timingText;
   const visible = steps.filter(step => step.status === 'in_progress').concat(
     steps.filter(step => step.status === 'pending').slice(0, 1));
   renderAgentPanel(snapshot, summary);
