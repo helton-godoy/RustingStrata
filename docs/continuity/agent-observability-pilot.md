@@ -85,3 +85,8 @@ intervalo inclui espera pelo servidor compartilhado. Não o usar como
 medida de decode ou de sobrecarga da gravação de eventos. A comparação
 de desempenho aguarda a conclusão das tarefas e um intervalo sem
 inferências concorrentes.
+
+Em uma instância de verificação sem inferência, importei apenas a tarefa
+já concluída e o histórico do piloto. A ação **View activity** abriu
+o plano em 5/5 sem enfileirar nova execução. O filtro de verificações
+mostrou somente os dois resultados com dois testes aprovados.
