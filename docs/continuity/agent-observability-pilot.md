@@ -58,12 +58,36 @@ dois testes aprovados pela verificação automática do encerramento. A API
 retornou 68 eventos consecutivos, de duas gerações, sem lacunas. O contexto
 reportado no último turno foi de 10.212/16.384 tokens.
 
-## Qualificação pendente
+## Correções pontuais da fase 7
 
-O ensaio de pressão usa outra cópia isolada do mesmo jogo com oito arquivos
-de critérios. A tarefa começou após o primeiro piloto. O ensaio de duas compactações na mesma execução,
-a comparação de decode por carga e a validação dos limites de latência
-também continuam pendentes.
+- A verificação que estoura o tempo (`timed_out`) agora chega à linha do
+  tempo como `timed_out`, em vez de cair em `unverified`; há teste unitário
+  cobrindo o mapeamento.
+- A projeção do plano no snapshot inclui fase, critérios de aceitação,
+  tentativas, reflexão/causa e indicador de etapa pronta. O cartão mostra
+  última sincronização e revisão do plano; o painel filtra por atividade,
+  arquivo, ferramenta e falhas, mostra contexto de bloqueio e trabalho
+  independente, e persiste largura, seleção e rolagem por projeto.
+- A retenção atual guarda até 512 eventos por tarefa e limita a
+  consulta aos últimos 30 dias. A política de anexos detalhados e o
+  limite de 256 MiB por projeto ainda estão pendentes.
+- A suíte web passou de 13 para 19 testes, cobrindo plano vazio, falha
+  parcial, replanejamento, desconexão e persistência separada por projeto.
+  Os testes Rust direcionados e a suíte unitária do binário passam
+  (149 testes, 1 ignorado).
+
+## Ensaio de pressão concluído
+
+O Qwen4 retomou a tarefa na geração 2 com CUDA ativo e contexto de
+16.384 tokens. O histórico persistido contém 225 eventos. Foram
+observadas oito compactações reais na mesma execução. No turno 7, o
+contexto passou de 13.079 para 7.611 tokens. No turno 9, passou de
+15.651 para 7.654 tokens. A tarefa terminou no turno 29, com plano 3/3,
+revisão aprovada e dois testes aprovados pela verificação automática.
+Uma execução independente da suíte confirmou os dois resultados.
+O SHA-256 do HTML original permaneceu igual.
+
+A comparação com atividade ligada e desligada continua pendente.
 
 ## Comparação de desempenho
 
