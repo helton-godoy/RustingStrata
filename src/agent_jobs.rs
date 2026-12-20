@@ -664,6 +664,15 @@ mod tests {
         assert_eq!(snapshot["generation"], 2);
         assert!(snapshot.get("root").is_none());
         assert!(snapshot.get("task").is_none());
+        artifacts::save(&queue.state, "pilotproject", "pilotjob", 7, &json!({"status":"passed"})).unwrap();
+        let evidence = queue.observe("/api/agent/jobs/pilotjob/artifacts/7").unwrap();
+        assert_eq!(evidence["data"]["status"], "passed");
+        assert_eq!(evidence["pinned"], false);
+        queue.answer("POST", br#"{"action":"pin_artifact","id":"pilotjob","seq":7,"pinned":true}"#).unwrap();
+        assert_eq!(queue.observe("/api/agent/jobs/pilotjob/pinned").unwrap()["sequences"], json!([7]));
+        assert_eq!(queue.observe("/api/agent/jobs/pilotjob/artifacts/7").unwrap()["pinned"], true);
+        assert!(queue.observe("/api/agent/jobs/otherjob/artifacts/7").is_err());
+        assert!(queue.answer("POST", br#"{"action":"pin_artifact","id":"otherjob","seq":7,"pinned":true}"#).is_err());
         let mut history = activity::History::default();
         for stage in ["started", "ended"] {
             history.record(2, agent::events::Activity {

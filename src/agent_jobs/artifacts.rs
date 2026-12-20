@@ -211,6 +211,8 @@ mod tests {
         let dir = directory(&state, "project1")?;
         set_pin(&state, "project1", "pilotjob", 1, true)?;
         assert_eq!(pinned_for_job(&state, "project1", "pilotjob")?, vec![1]);
+        let old = SystemTime::now() - Duration::from_secs(31 * 24 * 60 * 60);
+        fs::File::open(dir.join(filename("pilotjob", 1)?))?.set_modified(old)?;
         prune(&dir, SystemTime::now(), 0)?;
         assert_eq!(read(&state, "project1", "pilotjob", 1)?["pinned"], true);
         set_pin(&state, "project1", "pilotjob", 1, false)?;

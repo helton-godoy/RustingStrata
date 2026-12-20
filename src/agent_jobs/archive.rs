@@ -230,4 +230,22 @@ mod tests {
         fs::remove_dir_all(base)?;
         Ok(())
     }
+
+    #[test]
+    fn expired_events_are_never_replayed() -> Result<()> {
+        let base = std::env::temp_dir().join(format!("strata-archive-expiry-{}", std::process::id()));
+        let state = base.join("queue.json");
+        let event = Event {
+            seq: 1, generation: 1, unix_ms: 0, artifact: false,
+            activity: json!({"operation":"tool", "stage":"ended"}),
+        };
+        append(&state, "project1", "pilotjob", &event)?;
+        assert_eq!(page(&state, "project1", "pilotjob", 2)?["events"], json!([]));
+        let path = job_dir(&state, "project1", "pilotjob")?.join("00000000000000000000.json");
+        fs::File::open(&path)?.set_modified(SystemTime::UNIX_EPOCH)?;
+        purge_project(&state, "project1")?;
+        assert!(!path.exists());
+        fs::remove_dir_all(base)?;
+        Ok(())
+    }
 }

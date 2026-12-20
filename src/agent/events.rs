@@ -171,4 +171,17 @@ mod tests {
         assert_eq!(events.borrow()[1].stage, "ended");
         assert_eq!(events.borrow()[1].tool_id, Some(4));
     }
+
+    #[test]
+    fn private_artifacts_never_appear_in_serialized_activity() {
+        let events = RefCell::new(Vec::new());
+        let emit = |event| events.borrow_mut().push(event);
+        evidence_with_artifact(
+            Some(&emit), "review_result", 1, Some(2), Detail::Review { passed: true },
+            serde_json::json!({"report": "private evidence"}),
+        );
+        let events = events.into_inner();
+        assert!(events[0].artifact.is_some());
+        assert!(!serde_json::to_string(&events[0]).unwrap().contains("private evidence"));
+    }
 }
