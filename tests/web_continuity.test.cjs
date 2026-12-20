@@ -305,6 +305,17 @@ test('agent polling recovers history during chat work and ignores a switched pro
   await pending;
   assert.equal(renders.at(-1).snapshot.status, 'running');
   assert.equal(calls.length, 3);
+
+  context.api = async (url) => {
+    calls.push(url);
+    if (url.endsWith('/snapshot')) throw Object.assign(new Error('Unknown route'), {httpStatus: 404});
+    if (url === '/api/agent/jobs') return {jobs: [{id: 'differentjob', status: 'completed'}]};
+    assert.fail('A legacy server has no event stream');
+  };
+  await vm.runInContext('pollAgentProgress()', context);
+  assert.equal(renders.at(-1).snapshot.status, 'completed');
+  assert.equal(renders.at(-1).snapshot.activity_available, false);
+  assert.deepEqual(calls.slice(-2), ['/api/agent/jobs/differentjob/snapshot', '/api/agent/jobs']);
 });
 
 test('the activity GET request passes its timeout signal to fetch', async () => {
