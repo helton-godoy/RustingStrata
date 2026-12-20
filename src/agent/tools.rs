@@ -2306,6 +2306,15 @@ mod tests {
     }
 
     #[test]
+    fn activity_paths_exclude_private_and_unusable_entries() {
+        assert_eq!(observable_path("src/main.rs").as_deref(), Some("src/main.rs"));
+        for rejected in [".env", "data/credentials.json", "ssl/server.pem", "../outside.txt",
+            "/tmp/private", "src/bad\nname", "src/../hidden"] {
+            assert!(observable_path(rejected).is_none(), "{rejected:?}");
+        }
+    }
+
+    #[test]
     fn project_checks_expose_only_offline_commands_when_permitted() {
         let repo = TempSnapshot(temp_git_repo("project-checks"));
         let root = repo.0.canonicalize().unwrap();
