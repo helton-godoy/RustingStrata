@@ -24,6 +24,11 @@ pub(crate) enum Detail {
         after: usize,
         dropped: usize,
     },
+    Inference {
+        prompt_tokens: u64,
+        completion_tokens: u64,
+        decode_tps: f64,
+    },
     Change,
 }
 

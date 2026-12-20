@@ -3165,6 +3165,7 @@ function renderAgentPanel(snapshot, summary) {
       const evidence = detail?.type === 'verification'
         ? detail.status.replaceAll('_', ' ') + (detail.tests == null ? '' : ' · ' + detail.tests + ' tests')
         : detail?.type === 'compaction' ? detail.before + ' → ' + detail.after + ' tokens'
+        : detail?.type === 'inference' ? detail.decode_tps.toFixed(1) + ' tok/s · ' + detail.completion_tokens + ' output tokens'
         : event.activity.stage;
       return el('li', '', esc(time + ' · ' + operation + ' · ' + evidence));
     }));

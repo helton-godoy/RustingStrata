@@ -1332,6 +1332,18 @@ fn run_task_loop(
             }
         }
         let _ = status;
+        if observe.is_some()
+            && let (Some(prompt_tokens), Some(completion_tokens), Some(decode_tps)) = (
+                resp_json["usage"]["prompt_tokens"].as_u64(),
+                resp_json["usage"]["completion_tokens"].as_u64(),
+                resp_json["timings"]["predicted_per_second"].as_f64(),
+            )
+            && completion_tokens > 0
+            && decode_tps > 0.0
+        {
+            events::evidence(observe, "inference_metrics", state.decisions + 1, None,
+                events::Detail::Inference { prompt_tokens, completion_tokens, decode_tps });
+        }
 
         let choice = resp_json["choices"].get(0).context("missing completion choice")?;
         let finish_reason = choice["finish_reason"].as_str().unwrap_or("");
