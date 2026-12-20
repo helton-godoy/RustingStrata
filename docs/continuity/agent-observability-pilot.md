@@ -36,10 +36,19 @@ com falha esperada no título e aprovação do canvas.
   executados e uma falha no título. O teste do canvas passou.
 - A suíte web, incluindo reconexão e troca de chat, passou com 13 testes.
 
+## Correção e verificação funcional
+
+O Qwen4 alterou apenas a linha do título em Turbo_Racer-v1.html.
+O diff contra a referência confirmou que os testes permaneceram intactos.
+A execução independente da suíte passou com dois testes. No turno 5,
+o agente também executou check_project e gravou dois testes aprovados
+no evento 40. No navegador, os cliques no canvas abriram a seleção e
+iniciaram uma corrida que percorreu mais de 14 metros. A verificação
+posterior do SHA-256 confirmou a integridade do HTML original.
+
 ## Qualificação pendente
 
-Ainda é necessário confirmar o resultado final da tarefa, a revisão e a
-corrida no navegador. O ensaio de duas compactações na mesma execução,
+Ainda é necessário confirmar a revisão e o encerramento pelo agente. O ensaio de duas compactações na mesma execução,
 a comparação de decode por carga e a validação dos limites de latência
 também continuam pendentes.
 
