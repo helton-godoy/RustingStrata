@@ -542,6 +542,8 @@ body:not(.showagent) #agent-panel, body:not(.showagent) #agent-close { display: 
 #agent-panel { flex: 1; min-height: 0; overflow: auto; padding: 12px; overflow-wrap: anywhere; }
 #agent-panel header { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
 #agent-panel li { margin-block: 5px; }
+#agent-panel-plan small { display: block; margin-inline-start: 8px; }
+#agent-panel-plan button[aria-pressed=true] { border-color: var(--accent); }
 #agent-panel h3 { margin-block: 12px 4px; }
 @media (min-width: 1100px) and (min-height: 640px) {
   body.showagent.agent-split #fpanel { display: flex; border-top: 1px solid var(--line); }
@@ -3203,6 +3205,14 @@ function renderAgentPanel(snapshot, summary) {
         renderAgentPanel(snapshot, $('agent-panel-state').textContent);
       };
       row.append(button);
+      const dependencies = (step.depends_on || []).map(id => steps.find(candidate => candidate.id === id));
+      if (dependencies.some(Boolean)) {
+        const dependency = document.createElement('small');
+        dependency.className = 'note';
+        dependency.textContent = 'Depends on ' + dependencies.filter(Boolean)
+          .map(parent => parent.title + ' (' + (states[parent.status] || parent.status) + ')').join(', ');
+        row.append(dependency);
+      }
       return row;
     }));
   }
