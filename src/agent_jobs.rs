@@ -549,6 +549,16 @@ mod tests {
         assert_eq!(rest["events"][0]["activity"]["stage"], "ended");
         assert_eq!(rest["has_more"], false);
         assert_eq!(queue.observe("/api/agent/jobs/pilotjob/events?after=99").unwrap()["gap"], true);
+        // An expired replay window still advances a client to the durable cursor.
+        for event in &mut history.events {
+            event.unix_ms = 0;
+        }
+        history.save(&store.join("activity/pilotjob.json")).unwrap();
+        let expired = queue.observe("/api/agent/jobs/pilotjob/events?after=0").unwrap();
+        assert_eq!(expired["events"], json!([]));
+        assert_eq!(expired["next"], 2);
+        assert_eq!(expired["gap"], true);
+        assert_eq!(expired["has_more"], false);
         drop(queue);
         fs::remove_dir_all(base).unwrap();
     }
