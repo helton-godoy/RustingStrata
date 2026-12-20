@@ -1482,6 +1482,25 @@ function projectJobs(project) {
         const summary = el('p', 'note');
         summary.textContent = job.status + ' · ' + job.task.slice(0, 100) + ' · ' + job.message;
         row.append(summary);
+        const details = el('button');
+        details.type = 'button';
+        details.textContent = 'View activity';
+        details.onclick = () => {
+          if (busy) return status('Finish the current chat reply before switching tasks.', true);
+          if (!cur || cur.project !== project.id) {
+            projPick(project.id);
+            fresh('Development activity');
+          }
+          const prior = Array.isArray(cur.agentJobs) ? cur.agentJobs : [];
+          cur.agentJobs = [...new Set([...prior, cur.agentJob, job.id].filter(Boolean))];
+          cur.agentJob = job.id;
+          save(cur);
+          show();
+          dock('agent');
+          clearTimeout(agentPollTimer);
+          pollAgentProgress();
+        };
+        row.append(details);
         for (const action of ['pause', 'resume', 'cancel']) {
           if (!(action === 'pause' ? ['queued', 'running'] : action === 'resume' ? ['paused', 'blocked'] : ['queued', 'running', 'paused', 'blocked']).includes(job.status)) continue;
           const button = el('button'); button.type = 'button'; button.textContent = action;
