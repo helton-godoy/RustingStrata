@@ -90,3 +90,10 @@ Em uma instância de verificação sem inferência, importei apenas a tarefa
 já concluída e o histórico do piloto. A ação **View activity** abriu
 o plano em 5/5 sem enfileirar nova execução. O filtro de verificações
 mostrou somente os dois resultados com dois testes aprovados.
+
+Validei a prévia de arquivos com uma cópia do histórico que recebeu uma
+referência sintética ao HTML já corrigido. Clicar no arquivo da linha do
+tempo abriu **Preview of Turbo_Racer-v1.html** na área **Files**, enquanto
+o plano continuou visível em **Agent**. A referência sintética verifica a
+integração da interface. Ela não constitui evidência de uma nova edição
+pelo agente.
