@@ -26,3 +26,6 @@ As extensões posteriores de arquivo histórico e anexos são descritas em
 posteriores e reverta os commits correspondentes em ordem inversa, mantendo
 os dados privados do servidor em backup separado. A reversão do código não
 restaura anexos removidos pela política de retenção.
+
+O ensaio final e a comparação de desempenho estão registrados em
+[Qualificação com Qwen4](agent-observability-pilot.md).

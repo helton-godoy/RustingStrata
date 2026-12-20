@@ -68,9 +68,9 @@ reportado no último turno foi de 10.212/16.384 tokens.
   última sincronização e revisão do plano; o painel filtra por atividade,
   arquivo, ferramenta e falhas, mostra contexto de bloqueio e trabalho
   independente, e persiste largura, seleção e rolagem por projeto.
-- A retenção atual guarda até 512 eventos por tarefa e limita a
-  consulta aos últimos 30 dias. A política de anexos detalhados e o
-  limite de 256 MiB por projeto ainda estão pendentes.
+- Naquele ponto, a retenção guardava até 512 eventos por tarefa e
+  limitava a consulta aos últimos 30 dias. A política posterior de
+  arquivo histórico e anexos está descrita em [Harness](../HARNESS.md).
 - A suíte web passou de 13 para 19 testes, cobrindo plano vazio, falha
   parcial, replanejamento, desconexão e persistência separada por projeto.
   Os testes Rust direcionados e a suíte unitária do binário passam
@@ -87,7 +87,7 @@ revisão aprovada e dois testes aprovados pela verificação automática.
 Uma execução independente da suíte confirmou os dois resultados.
 O SHA-256 do HTML original permaneceu igual.
 
-A comparação com atividade ligada e desligada continua pendente.
+A comparação posterior está registrada ao fim deste documento.
 
 ## Comparação de desempenho
 
@@ -138,3 +138,69 @@ aproximada de 75 ms.
 Os 20 eventos apareceram em menos de três segundos. O resultado valida o
 trajeto do registro persistido até a interface local. A medição não inclui
 o tempo anterior à gravação nem substitui o ensaio com inferência ativa.
+
+## Qualificação da versão com arquivo histórico
+
+Uma nova cópia do Turbo Racer recebeu a solicitação comum pelo chat.
+As ferramentas do projeto foram acionadas automaticamente. O navegador
+foi fechado durante a execução. O controlador isolado foi reiniciado
+durante a tarefa e retomou na geração 2, usando o mesmo identificador.
+
+O agente concluiu as seis etapas. Foram registrados 157 eventos e
+cinco compactações na mesma execução. A revisão passou e a verificação
+do agente aprovou dois testes. Uma execução independente de unittest
+também aprovou os dois testes. O HTML teve apenas o título alterado,
+os oito arquivos de notas permaneceram iguais e os cinco casos de
+qualidade conferiram. O SHA-256 do HTML original permaneceu igual.
+
+No navegador, abri uma evidência de verificação e a fixei. A seção
+**Pinned evidence** recuperou o registro após a reinicialização.
+Os dados agregados estão em
+[Qualificação](agent-observability-qualification.json).
+
+O controlador de teste encaminhou a inferência ao Qwen4 já carregado
+na GTX 1650. O adaptador de teste definiu o endereço desse motor e o
+contexto de 16.384 tokens. A reinicialização testada foi a do
+controlador. O motor CUDA permaneceu ativo.
+
+## Comparação controlada de atividade
+
+Quatro execuções isoladas alternaram gravação desligada, ligada,
+ligada e desligada. Todas passaram na verificação independente do
+título e dos dois testes. A mediana agregada de decode foi
+27,884 tok/s sem gravação e 28,214 tok/s com gravação, em 12 e 14
+requisições respectivamente. A diferença observada foi de 1,183%.
+
+| Contexto do prompt | Sem gravação | Com gravação |
+| --- | ---: | ---: |
+| 1.000–2.999 tokens | 26,038 tok/s | 27,245 tok/s |
+| 3.000–7.999 tokens | 27,884 tok/s | 29,362 tok/s |
+
+A consulta da API a cada dois segundos recuperou 125 eventos.
+A latência mediana foi 868 ms e o percentil 95 foi 1.915 ms.
+Essa medida termina na leitura da API e não inclui a renderização
+do navegador. Duas execuções por modo e respostas de tamanhos variados
+limitam a comparação. Não houve amostras comparáveis acima de 8.000
+tokens nessa bateria. Os resultados não demonstram ganho causal de
+decode. Veja os [dados agregados](agent-observability-performance.json).
+
+## Regressões e limites da suíte
+
+`cargo test --bin rustingstrata` passou com 155 testes e um ignorado.
+`cargo test --test agent` passou com nove testes.
+`node --test tests/web_continuity.test.cjs` passou com 22 testes.
+
+A execução de todos os alvos foi interrompida após falhas de testes de
+GPU. Os três casos foram repetidos individualmente na versão atual e
+no ponto de segurança `cbaf5d17`. Ambos apresentaram os mesmos resultados
+com o Qwen4 ocupando a GPU.
+
+- `sensenova_loop_mhc_cpu_matches_gpu` excedeu a tolerância no prefill.
+- `cuda_qsa_gather_matches_masked_attention_at_sparse_and_causal_boundaries`
+  retornou falta de memória CUDA no maior contexto.
+- `a_prefill_chunk_stays_on_its_slot_after_between` tentou acessar um
+  segundo slot quando apenas um coube na memória disponível.
+
+Esses resultados impedem afirmar aprovação da suíte completa de GPU.
+Uma qualificação desses casos exige GPU livre e investigação da
+diferença numérica do primeiro teste.

@@ -1,0 +1,72 @@
+{
+  "model": "Qwen4 35B A3B IQ4_XS",
+  "context_tokens": 16384,
+  "backend": "CUDA",
+  "status": "completed",
+  "generations": [
+    1,
+    2
+  ],
+  "events": 157,
+  "interrupted_events": [
+    24
+  ],
+  "compactions": [
+    {
+      "seq": 27,
+      "after": 3786,
+      "before": 16757,
+      "dropped": 1,
+      "type": "compaction"
+    },
+    {
+      "seq": 57,
+      "after": 5279,
+      "before": 32197,
+      "dropped": 2,
+      "type": "compaction"
+    },
+    {
+      "seq": 98,
+      "after": 10111,
+      "before": 12346,
+      "dropped": 0,
+      "type": "compaction"
+    },
+    {
+      "seq": 118,
+      "after": 11755,
+      "before": 12820,
+      "dropped": 0,
+      "type": "compaction"
+    },
+    {
+      "seq": 127,
+      "after": 6151,
+      "before": 12684,
+      "dropped": 7,
+      "type": "compaction"
+    }
+  ],
+  "plan_done": 6,
+  "tests_passed": 2,
+  "independent_tests_passed": true,
+  "original_unchanged": true,
+  "notes_unchanged": 8,
+  "title_only_html_change": true,
+  "quality_cases_verified": 5,
+  "decode_by_prompt_load": {
+    "1k-3k": {
+      "samples": 1,
+      "median_tps": 15.273
+    },
+    "3k-8k": {
+      "samples": 7,
+      "median_tps": 25.781
+    },
+    ">=8k": {
+      "samples": 8,
+      "median_tps": 27.779
+    }
+  }
+}

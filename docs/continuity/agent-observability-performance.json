@@ -1,0 +1,68 @@
+{
+  "method": "four isolated project runs, activity off/on/on/off, shared CUDA inference, 2 s API polling",
+  "context_tokens": 16384,
+  "model": "Qwen4 35B A3B IQ4_XS",
+  "rounds": [
+    {
+      "round": 1,
+      "activity": false,
+      "decode_median_tps": 23.911,
+      "requests": 6,
+      "tests_passed": true
+    },
+    {
+      "round": 2,
+      "activity": true,
+      "decode_median_tps": 27.048,
+      "requests": 8,
+      "tests_passed": true
+    },
+    {
+      "round": 3,
+      "activity": true,
+      "decode_median_tps": 30.692,
+      "requests": 6,
+      "tests_passed": true
+    },
+    {
+      "round": 4,
+      "activity": false,
+      "decode_median_tps": 29.384,
+      "requests": 6,
+      "tests_passed": true
+    }
+  ],
+  "pooled": {
+    "off": {
+      "requests": 12,
+      "decode_median_tps": 27.884
+    },
+    "on": {
+      "requests": 14,
+      "decode_median_tps": 28.214
+    }
+  },
+  "by_prompt_load": {
+    "1k-3k": {
+      "off_median_tps": 26.038,
+      "on_median_tps": 27.245
+    },
+    "3k-8k": {
+      "off_median_tps": 27.884,
+      "on_median_tps": 29.362
+    }
+  },
+  "decode_delta_pct": 1.183,
+  "polling_latency_ms": {
+    "n": 125,
+    "median": 868.0,
+    "p95": 1915.0,
+    "max": 1952.0
+  },
+  "limitations": [
+    "Two runs per mode with variable model output",
+    "Polling latency measures API receipt, not browser paint",
+    "The isolated controller used a test adapter to the already loaded inference server",
+    "No result for prompts of 8k tokens or more"
+  ]
+}
