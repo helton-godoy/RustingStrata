@@ -38,6 +38,9 @@ pub(crate) enum Detail {
         done: usize,
         total: usize,
     },
+    Review {
+        passed: bool,
+    },
     Change,
 }
 

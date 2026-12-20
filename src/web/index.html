@@ -642,6 +642,7 @@ body:not(.showagent) #agent-panel, body:not(.showagent) #agent-close { display: 
       <option value="plan_revision">Plan revisions</option>
       <option value="verification">Tests and checks</option>
       <option value="workspace_change">Workspace changes</option>
+      <option value="review_result">Reviews</option>
       <option value="compaction">Compaction</option>
       <option value="interrupted">Interruptions</option>
     </select>
@@ -3257,6 +3258,7 @@ function renderAgentPanel(snapshot, summary) {
         ? detail.status.replaceAll('_', ' ') + (detail.tests == null ? '' : ' · ' + detail.tests + ' tests')
         : detail?.type === 'compaction' ? detail.before + ' → ' + detail.after + ' tokens'
         : detail?.type === 'inference' ? detail.decode_tps.toFixed(1) + ' tok/s · ' + detail.completion_tokens + ' output tokens'
+        : detail?.type === 'review' ? detail.passed ? 'Passed' : 'Blocked'
         : detail?.type === 'plan' ? 'Revision ' + detail.revision + ' · ' + detail.done + '/' + detail.total
         : detail?.type === 'command' ? detail.timed_out ? 'Timed out'
           : detail.exit_code == null ? 'Exit code unavailable' : 'Exit code ' + detail.exit_code

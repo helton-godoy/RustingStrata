@@ -1498,6 +1498,10 @@ fn run_task_loop(
                     Ok(s) => (true, s),
                     Err(e) => (false, format!("Error: {e:#}")),
                 };
+                if call.name == "review_work" {
+                    events::evidence(observe, "review_result", turn_id, Some(tid),
+                        events::Detail::Review { passed: ok });
+                }
                 if ok {
                     state.valid_evidence_ids.insert(tid);
                 }
