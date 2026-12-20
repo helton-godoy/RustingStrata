@@ -324,9 +324,9 @@ mark { background: var(--accent-soft); color: var(--accent); }
 .fchips .act { padding: 2px 10px; }
 /* The right panel: files, run settings and the server, one tab at a time. */
 #dock { display: none; flex-direction: column; min-height: 0; min-width: 0; position: fixed; right: 0; top: 0; bottom: 0; width: var(--dock-width); z-index: 5; border-left: 1px solid var(--line); background: var(--surface); box-shadow: var(--shadow-up); }
-body:is(.showfiles, .showpanel, .showrun) #dock { display: flex; animation: slidein var(--mid) var(--ease); }
+body:is(.showfiles, .showpanel, .showrun, .showagent) #dock { display: flex; animation: slidein var(--mid) var(--ease); }
 @media (min-width: 1100px) {
-  body:is(.showfiles, .showpanel, .showrun) {
+  body:is(.showfiles, .showpanel, .showrun, .showagent) {
     --dock-width: clamp(252px, var(--dock-preferred, min(460px, 36vw)), min(640px, calc(100vw - var(--side-width) - 380px)));
     grid-template-columns: var(--side-width) minmax(0, 1fr) var(--dock-width);
   }
@@ -533,10 +533,22 @@ progress { width: 100%; height: 6px; accent-color: var(--accent); margin-top: 10
 }
 @media (prefers-reduced-motion: reduce) { *, *::before, *::after { animation: none !important; transition: none !important; } }
 #agent-progress { padding: 8px 16px; border-top: 1px solid var(--line, #343434); overflow: auto; max-height: min(24vh, 12rem); }
+#agent-progress-details { float: inline-end; }
 #agent-progress-text { font-weight: 600; overflow-wrap: anywhere; }
 #agent-progress-plan { margin: 4px 0 0; padding-inline-start: 22px; }
 #agent-progress-plan:empty { display: none; }
 
+body:not(.showagent) #agent-panel, body:not(.showagent) #agent-close { display: none; }
+#agent-panel { flex: 1; min-height: 0; overflow: auto; padding: 12px; overflow-wrap: anywhere; }
+#agent-panel header { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+#agent-panel li { margin-block: 5px; }
+#agent-panel h3 { margin-block: 12px 4px; }
+@media (min-width: 1100px) and (min-height: 640px) {
+  body.showagent.agent-split #fpanel { display: flex; border-top: 1px solid var(--line); }
+}
+@media (max-width: 1099px), (max-height: 639px) {
+  #agent-split { display: none; }
+}
 </style>
 </head>
 <body>
@@ -569,6 +581,7 @@ progress { width: 100%; height: 6px; accent-color: var(--accent); margin-top: 10
   </div>
   <div id="chat"><div id="msgs"></div></div>
   <section id="agent-progress" hidden aria-label="Development task">
+    <button id="agent-progress-details" class="act" type="button">Details</button>
     <div id="agent-progress-text" role="status"></div>
     <ol id="agent-progress-plan"></ol>
   </section>
@@ -596,6 +609,8 @@ progress { width: 100%; height: 6px; accent-color: var(--accent); margin-top: 10
 <aside id="dock" aria-label="Side panel">
 <div id="dock-grip" class="panel-grip" role="separator" aria-label="Side panel width" aria-controls="dock" aria-orientation="vertical" tabindex="0" title="Resize side panel. Double-click to reset."></div>
 <div class="docktabs" role="tablist" aria-label="Side panel">
+  <button role="tab" data-dock="agent" type="button" aria-selected="false">agent</button>
+  <button id="agent-close" class="act only" type="button" aria-label="Close agent panel" data-ic="x"></button>
   <button role="tab" data-dock="files" type="button" aria-selected="false" data-ic="file">files</button>
   <button role="tab" data-dock="run" type="button" aria-selected="false" data-ic="sliders">run</button>
   <button role="tab" data-dock="server" type="button" aria-selected="false" data-ic="server">server</button>
@@ -603,6 +618,14 @@ progress { width: 100%; height: 6px; accent-color: var(--accent); margin-top: 10
   <button id="rclose" class="act only" type="button" aria-label="Close run settings" title="Close" data-ic="x"></button>
   <button id="pclose" class="act only" type="button" aria-label="Close details" title="Close" data-ic="x"></button>
 </div>
+<section id="agent-panel" role="tabpanel" aria-label="Agent">
+  <header><strong id="agent-panel-state">Development task</strong>
+    <button id="agent-split" class="act" type="button" aria-pressed="false">Split with files</button>
+  </header>
+  <h3>Plan</h3><ol id="agent-panel-plan"></ol>
+  <h3>Activity</h3><p id="agent-panel-history-status" class="note"></p>
+  <ol id="agent-panel-history" reversed></ol>
+</section>
 <div id="fpanel" role="tabpanel" aria-label="Files">
   <header>
     <button id="fnew" class="act" type="button" data-ic="plus">new</button>
@@ -1100,11 +1123,12 @@ resizePanel('side', 1);
 resizePanel('dock', -1);
 
 // The right panel shows one of files (body class showfiles), run settings (showrun) and the server (showpanel).
-const DOCK = { files: 'showfiles', run: 'showrun', server: 'showpanel' };
+const DOCK = { agent: 'showagent', files: 'showfiles', run: 'showrun', server: 'showpanel' };
 function dock(name) {
   document.body.classList.remove(...Object.values(DOCK));
   if (name === 'files') return filesOpen();
   if (name) document.body.classList.add(DOCK[name]);
+  if (name === 'agent') restoreAgentSplit();
 }
 for (const b of document.querySelectorAll('[data-dock]')) b.onclick = () => dock(b.dataset.dock);
 new MutationObserver(() => {
@@ -1112,13 +1136,13 @@ new MutationObserver(() => {
   for (const b of document.querySelectorAll('[data-dock]')) b.setAttribute('aria-selected', b.dataset.dock === on);
   store.set('dock', on || '');
 }).observe(document.body, { attributes: true, attributeFilter: ['class'] });
-$('sbar').onclick = () => { document.body.classList.toggle('showpanel'); document.body.classList.remove('showrun'); };
+$('sbar').onclick = () => { document.body.classList.toggle('showpanel'); document.body.classList.remove('showrun', 'showagent'); };
 $('pclose').onclick = () => document.body.classList.remove('showpanel');
 $('rclose').onclick = () => document.body.classList.remove('showrun');
 const dismissesDock = e => e.key === 'Escape' && !$('dlg').open;
 document.addEventListener('keydown', e => {
   if (!dismissesDock(e)) return;
-  document.body.classList.remove('showpanel', 'showside');
+  document.body.classList.remove('showpanel', 'showside', 'showagent');
   if (!e.target.closest?.('#run textarea, #run input')) document.body.classList.remove('showrun');
 });
 $('menu').onclick = () => document.body.classList.toggle('showside');
@@ -1839,7 +1863,7 @@ async function sfetch(path, body) {
 const fq = (c, p) => `/api/sandbox/file?chat=${c}&path=${encodeURIComponent(p)}`;
 let fretry = 0;
 async function files() {
-  if (!fopenp()) return;
+  if (!fopenp() && !document.body.matches('.showagent.agent-split')) return;
   const k = fkey();
   $('fnew').disabled = $('fup').disabled = !k;
   if (fsel && fsel.chat !== k) fview(null);
@@ -1889,7 +1913,7 @@ function fview(mode) {
 }
 // Opens the panel, and file `path` in it.
 function filesOpen(path) {
-  document.body.classList.add('showfiles'); document.body.classList.remove('showpanel', 'showrun');
+  document.body.classList.add('showfiles'); document.body.classList.remove('showpanel', 'showrun', 'showagent');
   files();
   if (path) fopen(path);
 }
@@ -3066,6 +3090,52 @@ function sbar(s = lastStats) {
     `<span class="dev wide">${esc(s ? [s.backend, s.device || s.system?.cpu].filter(Boolean).join(' · ').toLowerCase() : 'offline')}</span>`,
   ].join('');
 }
+const agentSplitMedia = matchMedia('(min-width: 1100px) and (min-height: 640px)');
+function agentSplitKey() { return 'agent-split-' + ($('cproj').value || 'default'); }
+function restoreAgentSplit() {
+  const enabled = agentSplitMedia.matches && store.get(agentSplitKey(), 'false') === 'true';
+  const changed = enabled && !document.body.classList.contains('agent-split');
+  document.body.classList.toggle('agent-split', enabled);
+  $('agent-split').setAttribute('aria-pressed', String(enabled));
+  $('agent-split').textContent = enabled ? 'Return to tabs' : 'Split with files';
+  if (changed && document.body.classList.contains('showagent')) files();
+}
+agentSplitMedia.addEventListener('change', restoreAgentSplit);
+$('agent-split').onclick = () => {
+  store.set(agentSplitKey(), !document.body.classList.contains('agent-split'));
+  restoreAgentSplit();
+};
+$('agent-progress-details').onclick = () => dock('agent');
+$('agent-close').onclick = () => {
+  dock(null);
+  if (!$('agent-progress').hidden) $('agent-progress-details').focus();
+};
+let agentActivityCursor = 0;
+let agentActivity = [];
+let agentHistoryGap = false;
+function renderAgentPanel(snapshot, summary) {
+  const heading = $('agent-panel-state');
+  if (heading.textContent !== summary) heading.textContent = summary;
+  const steps = snapshot?.plan?.steps || [];
+  const plan = $('agent-panel-plan');
+  const signature = JSON.stringify(steps);
+  if (plan.dataset.steps !== signature) {
+    plan.dataset.steps = signature;
+    const states = {pending: 'Pending', in_progress: 'In progress', done: 'Done', blocked: 'Blocked', failed: 'Failed'};
+    plan.replaceChildren(...steps.map(step => el('li', '', esc((states[step.status] || step.status) + ' · ' + step.title))));
+  }
+  $('agent-panel-history-status').textContent = agentHistoryGap ? 'Some earlier events are unavailable.' : '';
+  const timeline = $('agent-panel-history');
+  const fingerprint = agentActivity.map(event => event.seq).join(',');
+  if (timeline.dataset.events !== fingerprint) {
+    timeline.dataset.events = fingerprint;
+    timeline.replaceChildren(...agentActivity.slice().reverse().map(event => {
+      const time = new Date(event.unix_ms).toLocaleTimeString();
+      const operation = event.activity.operation.replaceAll('_', ' ');
+      return el('li', '', esc(time + ' · ' + operation + ' ' + event.activity.stage));
+    }));
+  }
+}
 let observedAgentJob = '';
 let observedAgentSnapshot = null;
 let agentPollInFlight = false;
@@ -3073,7 +3143,7 @@ let agentPollFailures = 0;
 function renderAgentProgress(snapshot, stale = false) {
   const card = $('agent-progress');
   card.hidden = !cur?.agentJob;
-  if (card.hidden) return;
+  if (card.hidden) { renderAgentPanel(null, 'No development task'); return; }
   const labels = { queued: 'Queued', running: 'Running', paused: 'Paused',
     cancelled: 'Cancelled', completed: 'Completed', blocked: 'Blocked' };
   const operation = snapshot?.activity;
@@ -3087,6 +3157,7 @@ function renderAgentProgress(snapshot, stale = false) {
   if ($('agent-progress-text').textContent !== summary) $('agent-progress-text').textContent = summary;
   const visible = steps.filter(step => step.status === 'in_progress').concat(
     steps.filter(step => step.status === 'pending').slice(0, 1));
+  renderAgentPanel(snapshot, summary);
   const list = $('agent-progress-plan');
   const signature = JSON.stringify(visible);
   if (list.dataset.steps !== signature) {
@@ -3105,14 +3176,27 @@ async function pollAgentProgress() {
     observedAgentJob = id;
     observedAgentSnapshot = null;
     agentPollFailures = 0;
+    agentActivityCursor = 0;
+    agentActivity = [];
+    agentHistoryGap = false;
+    restoreAgentSplit();
     renderAgentProgress(null);
   }
   agentPollInFlight = true;
   try {
     if (!id) return;
-    if (['completed', 'cancelled'].includes(observedAgentSnapshot?.status)) return;
+    if (['completed', 'cancelled'].includes(observedAgentSnapshot?.status)
+        && observedAgentSnapshot.latest === agentActivityCursor) return;
     const snapshot = await api('/api/agent/jobs/' + encodeURIComponent(id) + '/snapshot');
     if (cur?.agentJob !== id) return;
+    if (snapshot.latest !== null && snapshot.latest !== agentActivityCursor) {
+      const batch = await api('/api/agent/jobs/' + encodeURIComponent(id) + '/events?after=' + agentActivityCursor);
+      if (cur?.agentJob !== id) return;
+      if (batch.gap) agentActivity = [];
+      agentHistoryGap ||= batch.gap;
+      agentActivity = agentActivity.concat(batch.events).slice(-512);
+      agentActivityCursor = batch.next;
+    }
     observedAgentSnapshot = snapshot;
     agentPollFailures = 0;
     renderAgentProgress(snapshot);
