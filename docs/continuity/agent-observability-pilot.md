@@ -77,3 +77,11 @@ no mesmo processo de inferência e sem outra tarefa concorrente. Registre
 tokens gerados, tempo de decode, tempo até o primeiro token e duração
 total. Se o modelo escolher ferramentas ou tamanhos de saída diferentes,
 registre a diferença e não atribua o tempo total à instrumentação.
+
+Durante o piloto, o servidor de inferência já atendia uma tarefa de
+desenvolvimento independente. Uma preparação de contexto do primeiro
+piloto durou cerca de 144 segundos, conforme os eventos 62 e 63. Esse
+intervalo inclui espera pelo servidor compartilhado. Não o usar como
+medida de decode ou de sobrecarga da gravação de eventos. A comparação
+de desempenho aguarda a conclusão das tarefas e um intervalo sem
+inferências concorrentes.
