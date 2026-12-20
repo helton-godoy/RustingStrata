@@ -3,6 +3,7 @@
 //! native tool calling / grammar fallback, and crash recovery.
 
 mod checks;
+mod evidence;
 pub(crate) mod events;
 pub mod compact;
 pub mod memory;
@@ -1002,11 +1003,14 @@ fn record_verification(
         "failed" => "failed",
         "no_tests" => "no_tests",
         "missing_runtime" => "missing_runtime",
-        "timeout" => "timeout",
+        "timed_out" => "timed_out",
         _ => "unverified",
     };
-    events::evidence(observe, "verification", turn, Some(tid),
-        events::Detail::Verification { status, tests: report.tests_executed });
+    if observe.is_some() {
+        events::evidence_with_artifact(observe, "verification", turn, Some(tid),
+            events::Detail::Verification { status, tests: report.tests_executed },
+            evidence::verification(report));
+    }
 }
 
 fn run_quality_recipe(state: &mut SessionState, ctx: &mut ToolContext, tid: u64, observe: Option<&dyn Fn(events::Activity)>) -> Result<u64> {
@@ -1512,8 +1516,11 @@ fn run_task_loop(
                     Err(e) => (false, format!("Error: {e:#}")),
                 };
                 if call.name == "review_work" {
-                    events::evidence(observe, "review_result", turn_id, Some(tid),
-                        events::Detail::Review { passed: ok });
+                    if observe.is_some() {
+                        events::evidence_with_artifact(observe, "review_result", turn_id, Some(tid),
+                            events::Detail::Review { passed: ok },
+                            json!({"passed": ok, "report": evidence::filtered_text(&text, 40)}));
+                    }
                 }
                 if ok {
                     state.valid_evidence_ids.insert(tid);
@@ -1561,6 +1568,13 @@ fn run_task_loop(
                 save_session(checkpoint_path, proj_mem_path, state)?;
             }
 
+            let prior_file = if observe.is_some()
+                && matches!(call.name.as_str(), "edit_file" | "write_file" | "delete_or_move")
+            {
+                call.args["path"].as_str().and_then(|path| evidence::snapshot(&ctx.active_root, path))
+            } else {
+                None
+            };
             let exec_res = ctx.execute_external(&call.name, &call.args);
             state.pending_external = None;
 
@@ -1599,7 +1613,15 @@ fn run_task_loop(
                     let detail = tools::observable_path(&target).map_or(events::Detail::Change, |path| {
                         events::Detail::FileChange { path }
                     });
-                    events::evidence(observe, "workspace_change", turn_id, Some(tid), detail);
+                    let after_path = call.args["dest"].as_str().unwrap_or(&target);
+                    let change = prior_file.and_then(|before|
+                        evidence::snapshot(&ctx.active_root, after_path)
+                            .and_then(|after| evidence::change(before, after)));
+                    if let Some(change) = change {
+                        events::evidence_with_artifact(observe, "workspace_change", turn_id, Some(tid), detail, change);
+                    } else {
+                        events::evidence(observe, "workspace_change", turn_id, Some(tid), detail);
+                    }
                 }
                 state.last_write_id = Some(tid);
                 state.memory.working.note_modified(&target);
@@ -1645,8 +1667,14 @@ fn run_task_loop(
                 && let Ok(result) = serde_json::from_str::<Value>(&raw_content)
                 && let Some(timed_out) = result["timed_out"].as_bool()
             {
-                events::evidence(observe, "command_result", turn_id, Some(tid),
-                    events::Detail::Command { exit_code: result["exit_code"].as_i64(), timed_out });
+                events::evidence_with_artifact(observe, "command_result", turn_id, Some(tid),
+                    events::Detail::Command { exit_code: result["exit_code"].as_i64(), timed_out },
+                    json!({
+                        "exit_code": result["exit_code"],
+                        "timed_out": timed_out,
+                        "stdout": evidence::filtered_text(result["stdout"].as_str().unwrap_or_default(), 40),
+                        "stderr": evidence::filtered_text(result["stderr"].as_str().unwrap_or_default(), 40)
+                    }));
             }
             if matches!(call.name.as_str(), "check_project" | "run_cmd" | "web_service" | "http_request") {
                 state.last_verify_attempt_id = Some(tid);
@@ -1946,6 +1974,30 @@ mod tests {
         assert_eq!(st.uncertain_ops.len(), 1);
         assert_eq!(st.uncertain_ops[0].id, 7);
         assert!(st.memory.working.last_error.as_deref().unwrap().contains("edit_file"));
+    }
+
+    #[test]
+    fn verification_event_preserves_timed_out_status() {
+        let report: checks::Report = serde_json::from_value(json!({
+            "ecosystem": "python",
+            "action": "test",
+            "status": "timed_out",
+            "tests_executed": null,
+            "command": "python3 -m unittest",
+            "exit_code": null,
+            "elapsed_ms": null,
+            "diagnostics": "tempo esgotado",
+            "output": ""
+        })).unwrap();
+        let seen = std::cell::RefCell::new(Vec::new());
+        let emit = |activity| seen.borrow_mut().push(activity);
+        record_verification(Some(&emit), 4, 9, &report);
+        let events = seen.into_inner();
+        assert_eq!(events.len(), 1);
+        let event = serde_json::to_value(&events[0]).unwrap();
+        assert_eq!(event["operation"], "verification");
+        assert_eq!(event["detail"]["type"], "verification");
+        assert_eq!(event["detail"]["status"], "timed_out");
     }
 
     #[test]

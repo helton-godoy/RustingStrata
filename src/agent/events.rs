@@ -10,6 +10,9 @@ pub(crate) struct Activity {
     pub tool_id: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub detail: Option<Detail>,
+    /// Private evidence is stored separately and never serialized into the timeline or logs.
+    #[serde(skip)]
+    pub artifact: Option<serde_json::Value>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -81,6 +84,27 @@ pub(super) fn evidence(
             turn,
             tool_id,
             detail: Some(detail),
+            artifact: None,
+        });
+    }
+}
+
+pub(super) fn evidence_with_artifact(
+    observer: Option<&dyn Fn(Activity)>,
+    operation: &'static str,
+    turn: u64,
+    tool_id: Option<u64>,
+    detail: Detail,
+    artifact: serde_json::Value,
+) {
+    if let Some(emit) = observer {
+        emit(Activity {
+            operation,
+            stage: "observed",
+            turn,
+            tool_id,
+            detail: Some(detail),
+            artifact: Some(artifact),
         });
     }
 }
@@ -103,6 +127,7 @@ impl<'a> Operation<'a> {
             turn,
             tool_id,
             detail: None,
+            artifact: None,
         };
         if let Some(emit) = observer {
             emit(activity.clone());

@@ -7,20 +7,23 @@ use serde_json::Value;
 use std::{collections::VecDeque, fs, path::Path, time::SystemTime};
 
 const MAX_EVENTS: usize = 512;
+pub(super) const HOT_LIMIT: usize = MAX_EVENTS;
 const MAX_AGE_MS: u64 = 30 * 24 * 60 * 60 * 1_000;
 
-fn unix_ms() -> u64 {
+pub(super) fn unix_ms() -> u64 {
     SystemTime::now()
         .duration_since(SystemTime::UNIX_EPOCH)
         .map_or(0, |elapsed| elapsed.as_millis() as u64)
 }
 
-#[derive(Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 pub(super) struct Event {
     pub seq: u64,
     pub generation: u64,
     pub unix_ms: u64,
     pub activity: Value,
+    #[serde(default)]
+    pub artifact: bool,
 }
 
 #[derive(Default, Deserialize, Serialize)]
@@ -58,7 +61,7 @@ impl History {
         Ok(())
     }
 
-    pub fn record(&mut self, generation: u64, activity: Activity) -> Result<&Event> {
+    pub fn record(&mut self, generation: u64, activity: Activity) -> Result<&mut Event> {
         Ok(self.append(generation, serde_json::to_value(activity)?))
     }
 
@@ -79,7 +82,7 @@ impl History {
         Some(self.append(generation, interrupted))
     }
 
-    fn append(&mut self, generation: u64, activity: Value) -> &Event {
+    fn append(&mut self, generation: u64, activity: Value) -> &mut Event {
         let now = unix_ms();
         self.expire(now);
         self.latest += 1;
@@ -88,11 +91,12 @@ impl History {
             generation,
             unix_ms: now,
             activity,
+            artifact: false,
         });
         if self.events.len() > MAX_EVENTS {
             self.events.pop_front();
         }
-        self.events.back().expect("event was just inserted")
+        self.events.back_mut().expect("event was just inserted")
     }
 
     fn expire(&mut self, now: u64) {
@@ -126,6 +130,7 @@ mod tests {
                 turn: 1,
                 tool_id: None,
                 detail: None,
+                artifact: None,
             },
         )?;
         let then = history.events[0].unix_ms;
@@ -146,6 +151,7 @@ mod tests {
                 turn: 2,
                 tool_id: None,
                 detail: None,
+                artifact: None,
             },
         )?;
         let recovered = history.reconcile(2).unwrap();
@@ -169,6 +175,7 @@ mod tests {
             turn: 4,
             tool_id: Some(2),
             detail: None,
+                artifact: None,
         };
         for _ in 0..=MAX_EVENTS {
             history.record(1, activity.clone())?;

@@ -1,5 +1,7 @@
 //! Persistent, single-worker tasks owned by the inference server.
 mod activity;
+mod artifacts;
+mod archive;
 
 use crate::agent;
 use anyhow::{Context, Result, bail, ensure};
@@ -55,6 +57,33 @@ fn activity_enabled() -> bool {
     std::env::var_os("STRATA_AGENT_ACTIVITY").as_deref() != Some(std::ffi::OsStr::new("0"))
 }
 
+fn plan_projection(plan: &agent::plan::Plan) -> Value {
+    let ready: std::collections::BTreeSet<&str> = plan
+        .ready_steps()
+        .into_iter()
+        .map(|step| step.id.as_str())
+        .collect();
+    let steps: Vec<_> = plan
+        .steps
+        .iter()
+        .map(|step| {
+            json!({
+                "id": step.id,
+                "title": step.title.chars().take(240).collect::<String>(),
+                "phase": step.phase,
+                "status": step.status,
+                "depends_on": step.depends_on,
+                "evidence": step.evidence,
+                "acceptance": step.acceptance.chars().take(512).collect::<String>(),
+                "attempts": step.attempts,
+                "reflection": step.reflection.as_ref().map(|text| text.chars().take(512).collect::<String>()),
+                "ready": ready.contains(step.id.as_str()),
+            })
+        })
+        .collect();
+    json!({"revision": plan.revision, "steps": steps})
+}
+
 impl Queue {
     pub(super) fn open(
         store: &Path,
@@ -82,6 +111,15 @@ impl Queue {
                 if let Err(error) = activity::History::purge_expired(&history_path) {
                     eprintln!("Could not expire agent activity for {}: {error:#}", job.id);
                 }
+            }
+        }
+        let projects: std::collections::BTreeSet<_> = jobs.iter().map(|job| &job.project).collect();
+        for project in projects {
+            if let Err(error) = artifacts::purge_project(&state, project) {
+                eprintln!("Could not expire agent artifacts: {error:#}");
+            }
+            if let Err(error) = archive::purge_project(&state, project) {
+                eprintln!("Could not expire archived agent activity: {error:#}");
             }
         }
         let queue = Arc::new(Self {
@@ -255,6 +293,12 @@ impl Queue {
         let history = std::cell::RefCell::new(if observation_enabled {
             match activity::History::load(&history_path) {
                 Ok(mut history) => {
+                    if history.events.len() >= activity::HOT_LIMIT
+                        && let Some(oldest) = history.events.front()
+                        && let Err(error) = archive::append(&self.state, &job.project, &job.id, oldest)
+                    {
+                        eprintln!("Could not archive agent activity before recovery: {error:#}");
+                    }
                     if let Some(event) = history.reconcile(job.generation) {
                         if let Ok(json) = serde_json::to_string(event) {
                             eprintln!("agent activity job={} {json}", job.id);
@@ -276,9 +320,24 @@ impl Queue {
         let observe = |activity: agent::events::Activity| {
             let mut history = history.borrow_mut();
             if let Some(records) = history.as_mut() {
+                if records.events.len() >= activity::HOT_LIMIT
+                    && let Some(oldest) = records.events.front()
+                    && let Err(error) = archive::append(&self.state, &job.project, &job.id, oldest)
+                {
+                    eprintln!("Could not archive agent activity: {error:#}");
+                }
                 let persisted = records
                     .record(job.generation, activity.clone())
-                    .and_then(|event| Ok(serde_json::to_string(event)?))
+                    .and_then(|event| {
+                        if let Some(payload) = activity.artifact.as_ref() {
+                            let evidence = json!({"activity": event.activity, "evidence": payload});
+                            match artifacts::save(&self.state, &job.project, &job.id, event.seq, &evidence) {
+                                Ok(()) => event.artifact = true,
+                                Err(error) => eprintln!("Could not store agent evidence: {error:#}"),
+                            }
+                        }
+                        Ok(serde_json::to_string(event)?)
+                    })
                     .and_then(|json| {
                         records.save(&history_path)?;
                         Ok(json)
@@ -318,14 +377,7 @@ impl Queue {
             },
             &|turn, next, plan| {
                 if observation_enabled && published_plan.get() != Some(plan.revision) {
-                    let steps: Vec<_> = plan.steps.iter().map(|step| json!({
-                        "id": step.id,
-                        "title": step.title.chars().take(240).collect::<String>(),
-                        "status": step.status,
-                        "depends_on": step.depends_on,
-                        "evidence": step.evidence,
-                    })).collect();
-                    let projection = json!({"revision": plan.revision, "steps": steps});
+                    let projection = plan_projection(plan);
                     match serde_json::to_vec(&projection)
                         .map_err(anyhow::Error::from)
                         .and_then(|bytes| agent::write_server_state(&plan_path, &bytes))
@@ -372,6 +424,20 @@ impl Queue {
             .iter().find(|job| job.id == id).cloned().context("unknown job")?;
         ensure!(self.project_root(&job.project)? == job.root, "project root changed");
 
+        if let Some(seq) = view.strip_prefix("artifacts/") {
+            let seq = seq.parse::<u64>().context("invalid artifact sequence")?;
+            return artifacts::read(&self.state, &job.project, id, seq);
+        }
+        if view == "pinned" {
+            return Ok(json!({"sequences": artifacts::pinned_for_job(&self.state, &job.project, id)?}));
+        }
+        if view == "archive" {
+            let before = query.split('&').filter_map(|part| part.split_once('='))
+                .find(|(key, _)| *key == "before")
+                .context("missing archive cursor")?.1.parse::<u64>().context("invalid archive cursor")?;
+            return archive::page(&self.state, &job.project, id, before);
+        }
+
         let history_path = self.state.with_file_name("activity").join(id).with_extension("json");
         let history = activity::History::load(&history_path);
         if view == "snapshot" {
@@ -384,6 +450,7 @@ impl Queue {
                 "activity_available": history.is_ok(),
                 "activity_enabled": activity_enabled(),
                 "activity": history.as_ref().ok().and_then(|h| h.events.back()),
+                "synced_at": activity::unix_ms(),
             }));
         }
         ensure!(view == "events", "unknown activity view");
@@ -423,6 +490,15 @@ impl Queue {
             .filter(|id| rusting_strata::sandbox::chat_ok(id))
             .context("invalid job id")?;
         let action = data["action"].as_str().context("missing action")?;
+        if action == "pin_artifact" {
+            let job = self.jobs.lock().unwrap_or_else(|e| e.into_inner())
+                .iter().find(|job| job.id == id).cloned().context("unknown job")?;
+            ensure!(self.project_root(&job.project)? == job.root, "project root changed");
+            let seq = data["seq"].as_u64().context("invalid artifact sequence")?;
+            let pinned = data["pinned"].as_bool().context("invalid pin state")?;
+            artifacts::set_pin(&self.state, &job.project, id, seq, pinned)?;
+            return Ok(json!({"seq": seq, "pinned": pinned}));
+        }
         if action == "start" {
             let project = data["project"].as_str().context("missing project id")?;
             let task = data["task"]
@@ -492,6 +568,51 @@ mod tests {
     use super::*;
 
     #[test]
+    fn plan_projection_keeps_blocking_context_and_attempts() {
+        let plan: agent::plan::Plan = serde_json::from_value(json!({
+            "revision": 3,
+            "steps": [{
+                "id": "audit-notes",
+                "title": "Auditar critérios",
+                "phase": "explore",
+                "depends_on": [],
+                "acceptance": "Ler notes1.md até notes8.md",
+                "status": "blocked",
+                "evidence": [],
+                "attempts": 2,
+                "reflection": "notes4.md não pôde ser lido"
+            }, {
+                "id": "fix-title",
+                "title": "Corrigir título",
+                "phase": "implement",
+                "depends_on": ["audit-notes"],
+                "acceptance": "Título esperado",
+                "status": "pending",
+                "evidence": []
+            }, {
+                "id": "independent",
+                "title": "Atualizar documentação",
+                "phase": "plan",
+                "depends_on": [],
+                "acceptance": "Documentação revisada",
+                "status": "pending",
+                "evidence": []
+            }]
+        })).unwrap();
+        let projection = plan_projection(&plan);
+        assert_eq!(projection["revision"], 3);
+        assert_eq!(projection["steps"][0]["phase"], "explore");
+        assert_eq!(projection["steps"][0]["acceptance"], "Ler notes1.md até notes8.md");
+        assert_eq!(projection["steps"][0]["attempts"], 2);
+        assert_eq!(projection["steps"][0]["reflection"], "notes4.md não pôde ser lido");
+        assert_eq!(projection["steps"][0]["ready"], false);
+        assert_eq!(projection["steps"][1]["attempts"], 0);
+        assert_eq!(projection["steps"][1]["reflection"], Value::Null);
+        assert_eq!(projection["steps"][1]["ready"], false);
+        assert_eq!(projection["steps"][2]["ready"], true);
+    }
+
+    #[test]
     fn agent_queue_lifecycle_is_durable_and_start_is_idempotent() {
         let base = std::env::temp_dir().join(format!("strata-queue-unit-{}", std::process::id()));
         let store = base.join("store");
@@ -547,6 +668,7 @@ mod tests {
         for stage in ["started", "ended"] {
             history.record(2, agent::events::Activity {
                 operation: "tool", stage, turn: 1, tool_id: Some(1), detail: None,
+                artifact: None,
             }).unwrap();
         }
         history.save(&store.join("activity/pilotjob.json")).unwrap();
