@@ -629,6 +629,9 @@ body:not(.showagent) #agent-panel, body:not(.showagent) #agent-close { display: 
     <button class="act" type="button" data-agent-action="cancel" hidden>Cancel task</button>
   </div>
   <p id="agent-panel-action-status" class="note" role="status"></p>
+  <label id="agent-history-picker" hidden>Execution
+    <select id="agent-history-job" aria-label="Development execution"></select>
+  </label>
   <h3>Plan</h3><ol id="agent-panel-plan"></ol>
   <h3>Activity</h3><p id="agent-panel-history-status" class="note"></p>
   <ol id="agent-panel-history" reversed></ol>
@@ -1432,6 +1435,8 @@ async function startProjectJob(chat, project, prompt) {
     return false;
   }
   add(chat, { role: 'user', content: prompt });
+  const priorJobs = Array.isArray(chat.agentJobs) ? chat.agentJobs : [];
+  chat.agentJobs = [...new Set([...priorJobs, chat.agentJob, jobId].filter(Boolean))];
   chat.agentJob = jobId;
   chat.at = Date.now();
   save(chat);
@@ -3146,7 +3151,30 @@ let agentActivityCursor = 0;
 let agentActivity = [];
 let agentHistoryGap = false;
 let agentSelectedStep = '';
+$('agent-history-job').onchange = () => {
+  const selected = $('agent-history-job').value;
+  if (!cur || !Array.isArray(cur.agentJobs) || !cur.agentJobs.includes(selected)) return;
+  cur.agentJob = selected;
+  save(cur);
+  clearTimeout(agentPollTimer);
+  pollAgentProgress();
+};
 function renderAgentPanel(snapshot, summary) {
+  const picker = $('agent-history-job');
+  const jobs = Array.isArray(cur?.agentJobs) ? cur.agentJobs : [];
+  $('agent-history-picker').hidden = jobs.length < 2;
+  const jobSignature = jobs.join(',');
+  if (picker.dataset.jobs !== jobSignature) {
+    const options = jobs.map((id, index) => {
+      const option = document.createElement('option');
+      option.value = id;
+      option.textContent = 'Execution ' + (index + 1);
+      return option;
+    });
+    picker.replaceChildren(...options.reverse());
+    picker.dataset.jobs = jobSignature;
+  }
+  if (cur?.agentJob && picker.value !== cur.agentJob) picker.value = cur.agentJob;
   const actions = {
     queued: ['pause', 'cancel'], running: ['pause', 'cancel'],
     paused: ['resume', 'cancel'], blocked: ['resume', 'cancel'],
