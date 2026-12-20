@@ -28,6 +28,12 @@ com falha esperada no título e aprovação do canvas.
   após já concluir o turno 1. A última atividade era a sequência 11,
   geração 1. O mesmo identificador retomou na sequência 12, geração 2,
   e concluiu chamadas de leitura no turno 2.
+- Na geração 2, o agente publicou um plano de cinco etapas, com inspeção
+  concluída, teste inicial em curso e correção pendente. O cartão e o
+  painel completo reproduziram esses estados.
+- O checkpoint registra a execução inicial dos testes pelo próprio agente
+  no sandbox project-checks. O comando retornou código 1, com dois testes
+  executados e uma falha no título. O teste do canvas passou.
 - A suíte web, incluindo reconexão e troca de chat, passou com 13 testes.
 
 ## Qualificação pendente
