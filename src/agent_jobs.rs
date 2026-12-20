@@ -1,4 +1,6 @@
 //! Persistent, single-worker tasks owned by the inference server.
+mod activity;
+
 use crate::agent;
 use anyhow::{Context, Result, bail, ensure};
 use clap::Parser;
@@ -233,6 +235,15 @@ impl Queue {
     }
 
     fn run_job(&self, job: &Job, args: agent::Args, key: Option<String>) -> Result<String> {
+        ensure!(rusting_strata::sandbox::chat_ok(&job.id), "invalid stored job id");
+        let history_path = self.state.with_file_name("activity").join(&job.id).with_extension("json");
+        let history = std::cell::RefCell::new(match activity::History::load(&history_path) {
+            Ok(history) => Some(history),
+            Err(error) => {
+                eprintln!("agent activity unavailable: {error:#}");
+                None
+            }
+        });
         agent::run_controlled(
             args,
             key,
@@ -270,6 +281,26 @@ impl Queue {
                 }
             },
             Some(&|activity| {
+                let mut history = history.borrow_mut();
+                if let Some(records) = history.as_mut() {
+                    let persisted = records
+                        .record(job.generation, activity)
+                        .and_then(|event| Ok(serde_json::to_string(event)?))
+                        .and_then(|json| {
+                            records.save(&history_path)?;
+                            Ok(json)
+                        });
+                    match persisted {
+                        Ok(json) => {
+                            eprintln!("agent activity job={} {json}", job.id);
+                            return;
+                        }
+                        Err(error) => {
+                            eprintln!("agent activity could not be saved: {error:#}");
+                            *history = None;
+                        }
+                    }
+                }
                 if let Ok(json) = serde_json::to_string(&activity) {
                     eprintln!("agent activity job={} generation={} {json}", job.id, job.generation);
                 }
