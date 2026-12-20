@@ -268,3 +268,40 @@ test('project bug report requires tools and preserves the draft before any infer
   assert.equal(await vm.runInContext('send(' + JSON.stringify(text) + ')', context), true);
   assert.equal(queued, 1);
 });
+
+test('agent polling recovers history during chat work and ignores a switched project', async () => {
+  const start = html.indexOf('async function pollAgentProgress()');
+  const end = html.indexOf("document.addEventListener('visibilitychange'", start);
+  const calls = [];
+  const renders = [];
+  let finish;
+  const context = vm.createContext({
+    cur: {agentJob: 'turbojob'}, busy: true, document: {hidden: false},
+    renderAgentProgress: (snapshot, stale) => renders.push({snapshot, stale}),
+    restoreAgentSplit() {},
+    setTimeout: () => 1,
+    async api(url) {
+      calls.push(url);
+      if (url.endsWith('/events?after=0')) return {events: [{seq: 2}], next: 2, gap: true};
+      if (calls.length === 1) return {latest: 2, status: 'running'};
+      return new Promise(resolve => { finish = resolve; });
+    },
+  });
+  vm.runInContext(`
+    let observedAgentJob = '', observedAgentSnapshot = null, agentPollFailures = 0;
+    let agentPollInFlight = false, agentPollTimer, agentActivityCursor = 0;
+    let agentActivity = [], agentHistoryGap = false, agentSelectedStep = '';
+    ${html.slice(start, end)}
+  `, context);
+  await vm.runInContext('pollAgentProgress()', context);
+  assert.equal(calls.length, 2);
+  assert.equal(vm.runInContext('agentActivityCursor', context), 2);
+  assert.equal(vm.runInContext('agentHistoryGap', context), true);
+  assert.equal(renders.at(-1).snapshot.status, 'running');
+  const pending = vm.runInContext('pollAgentProgress()', context);
+  context.cur = {agentJob: 'differentjob'};
+  finish({latest: 9, status: 'completed'});
+  await pending;
+  assert.equal(renders.at(-1).snapshot.status, 'running');
+  assert.equal(calls.length, 3);
+});
