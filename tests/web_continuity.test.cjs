@@ -279,6 +279,7 @@ test('agent polling recovers history during chat work and ignores a switched pro
     cur: {agentJob: 'turbojob'}, busy: true, document: {hidden: false},
     renderAgentProgress: (snapshot, stale) => renders.push({snapshot, stale}),
     restoreAgentSplit() {},
+    $: () => ({textContent: ""}),
     setTimeout: () => 1,
     async api(url) {
       calls.push(url);

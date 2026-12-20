@@ -623,6 +623,12 @@ body:not(.showagent) #agent-panel, body:not(.showagent) #agent-close { display: 
   <header><strong id="agent-panel-state">Development task</strong>
     <button id="agent-split" class="act" type="button" aria-pressed="false">Split with files</button>
   </header>
+  <div id="agent-panel-actions" class="fchips">
+    <button class="act" type="button" data-agent-action="pause" hidden>Pause</button>
+    <button class="act" type="button" data-agent-action="resume" hidden>Resume</button>
+    <button class="act" type="button" data-agent-action="cancel" hidden>Cancel task</button>
+  </div>
+  <p id="agent-panel-action-status" class="note" role="status"></p>
   <h3>Plan</h3><ol id="agent-panel-plan"></ol>
   <h3>Activity</h3><p id="agent-panel-history-status" class="note"></p>
   <ol id="agent-panel-history" reversed></ol>
@@ -3111,11 +3117,43 @@ $('agent-close').onclick = () => {
   dock(null);
   if (!$('agent-progress').hidden) $('agent-progress-details').focus();
 };
+const agentActionButtons = [...$('agent-panel-actions').querySelectorAll('button')];
+let agentActionPending = false;
+for (const button of agentActionButtons) button.onclick = async () => {
+  const id = cur?.agentJob;
+  if (!id || agentActionPending) return;
+  const action = button.dataset.agentAction;
+  if (action === 'cancel' && !confirm('Cancel this development task?')) return;
+  const notice = $('agent-panel-action-status');
+  agentActionPending = true;
+  for (const control of agentActionButtons) control.disabled = true;
+  notice.textContent = '';
+  try {
+    await api('/api/agent/jobs', {action, id});
+    if (cur?.agentJob !== id) return;
+    notice.textContent = action === 'pause' ? 'Pause requested. Waiting for the server state.'
+      : action === 'resume' ? 'Resume requested.' : 'Cancellation requested.';
+    clearTimeout(agentPollTimer);
+    pollAgentProgress();
+  } catch (error) {
+    if (cur?.agentJob === id) notice.textContent = error.message;
+  } finally {
+    agentActionPending = false;
+    for (const control of agentActionButtons) control.disabled = false;
+  }
+};
 let agentActivityCursor = 0;
 let agentActivity = [];
 let agentHistoryGap = false;
 let agentSelectedStep = '';
 function renderAgentPanel(snapshot, summary) {
+  const actions = {
+    queued: ['pause', 'cancel'], running: ['pause', 'cancel'],
+    paused: ['resume', 'cancel'], blocked: ['resume', 'cancel'],
+  };
+  for (const button of agentActionButtons) {
+    button.hidden = !(actions[snapshot?.status] || []).includes(button.dataset.agentAction);
+  }
   const heading = $('agent-panel-state');
   if (heading.textContent !== summary) heading.textContent = summary;
   const steps = snapshot?.plan?.steps || [];
@@ -3225,6 +3263,7 @@ async function pollAgentProgress() {
     agentActivity = [];
     agentHistoryGap = false;
     agentSelectedStep = '';
+    $('agent-panel-action-status').textContent = '';
     restoreAgentSplit();
     renderAgentProgress(null);
   }
