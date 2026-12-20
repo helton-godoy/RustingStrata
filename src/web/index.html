@@ -635,7 +635,17 @@ body:not(.showagent) #agent-panel, body:not(.showagent) #agent-close { display: 
     <select id="agent-history-job" aria-label="Development execution"></select>
   </label>
   <h3>Plan</h3><ol id="agent-panel-plan"></ol>
-  <h3>Activity</h3><p id="agent-panel-history-status" class="note"></p>
+  <h3>Activity</h3>
+  <label>Filter by activity
+    <select id="agent-panel-filter">
+      <option value="">All activity</option>
+      <option value="verification">Tests and checks</option>
+      <option value="workspace_change">Workspace changes</option>
+      <option value="compaction">Compaction</option>
+      <option value="interrupted">Interruptions</option>
+    </select>
+  </label>
+  <p id="agent-panel-history-status" class="note"></p>
   <ol id="agent-panel-history" reversed></ol>
 </section>
 <div id="fpanel" role="tabpanel" aria-label="Files">
@@ -3161,6 +3171,8 @@ $('agent-history-job').onchange = () => {
   clearTimeout(agentPollTimer);
   pollAgentProgress();
 };
+$('agent-panel-filter').onchange = () =>
+  renderAgentPanel(observedAgentSnapshot, $('agent-panel-state').textContent);
 function renderAgentPanel(snapshot, summary) {
   const picker = $('agent-history-job');
   const jobs = Array.isArray(cur?.agentJobs) ? cur.agentJobs : [];
@@ -3220,15 +3232,17 @@ function renderAgentPanel(snapshot, summary) {
     button.setAttribute('aria-pressed', String(button.dataset.step === agentSelectedStep));
   }
   const selected = steps.find(step => step.id === agentSelectedStep);
-  const visibleEvents = selected
-    ? agentActivity.filter(event => selected.evidence?.includes(event.activity.tool_id))
-    : agentActivity;
+  const filter = $('agent-panel-filter').value;
+  const visibleEvents = agentActivity.filter(event => {
+    if (selected && !selected.evidence?.includes(event.activity.tool_id)) return false;
+    return !filter || event.activity.operation === filter || event.activity.stage === filter;
+  });
   $('agent-panel-history-status').textContent = [
     selected ? 'Evidence for ' + selected.title : '',
     snapshot?.activity_enabled === false ? 'Activity recording is disabled.' : '',
     snapshot?.activity_available === false ? 'Activity history is unavailable.' : '',
     agentHistoryGap ? 'Some earlier events are unavailable.' : '',
-    selected && !visibleEvents.length ? 'No linked events yet.' : '',
+    (selected || filter) && !visibleEvents.length ? 'No matching events.' : '',
   ].filter(Boolean).join(' · ');
   const timeline = $('agent-panel-history');
   const fingerprint = visibleEvents.map(event => event.seq).join(',');
