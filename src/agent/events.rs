@@ -2,7 +2,7 @@
 
 use serde::Serialize;
 
-#[derive(Clone, Copy, Debug, Serialize)]
+#[derive(Clone, Debug, Serialize)]
 pub(crate) struct Activity {
     pub operation: &'static str,
     pub stage: &'static str,
@@ -12,7 +12,7 @@ pub(crate) struct Activity {
     pub detail: Option<Detail>,
 }
 
-#[derive(Clone, Copy, Debug, Serialize)]
+#[derive(Clone, Debug, Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub(crate) enum Detail {
     Verification {
@@ -40,6 +40,9 @@ pub(crate) enum Detail {
     },
     Review {
         passed: bool,
+    },
+    FileChange {
+        path: String,
     },
     Change,
 }
@@ -102,7 +105,7 @@ impl<'a> Operation<'a> {
             detail: None,
         };
         if let Some(emit) = observer {
-            emit(activity);
+            emit(activity.clone());
         }
         Self { observer, activity }
     }
@@ -114,7 +117,7 @@ impl Drop for Operation<'_> {
             // Leaving the scope does not imply the operation succeeded.
             emit(Activity {
                 stage: "ended",
-                ..self.activity
+                ..self.activity.clone()
             });
         }
     }

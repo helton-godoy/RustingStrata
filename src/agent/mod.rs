@@ -1582,7 +1582,12 @@ fn run_task_loop(
             }
             if matches!(call.name.as_str(), "edit_file" | "write_file" | "delete_or_move") && ok {
                 state.stagnation_handoff = false;
-                events::evidence(observe, "workspace_change", turn_id, Some(tid), events::Detail::Change);
+                if observe.is_some() {
+                    let detail = tools::observable_path(&target).map_or(events::Detail::Change, |path| {
+                        events::Detail::FileChange { path }
+                    });
+                    events::evidence(observe, "workspace_change", turn_id, Some(tid), detail);
+                }
                 state.last_write_id = Some(tid);
                 state.memory.working.note_modified(&target);
                 if call.name != "delete_or_move"

@@ -1314,6 +1314,16 @@ fn is_sensitive_filename(name: &str) -> bool {
     false
 }
 
+pub(super) fn observable_path(path: &str) -> Option<String> {
+    if path.len() > 240 || path.chars().any(char::is_control)
+        || !rusting_strata::sandbox::path_ok(path)
+    {
+        return None;
+    }
+    let parts = validate_rel_components(path).ok()?;
+    (!parts.is_empty()).then(|| parts.join("/"))
+}
+
 fn validate_rel_components(rel: &str) -> Result<Vec<String>> {
     ensure!(
         !rel.is_empty() && !rel.contains('\0') && !rel.contains('\\'),

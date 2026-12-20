@@ -3283,7 +3283,19 @@ function renderAgentPanel(snapshot, summary) {
         : detail?.type === 'command' ? detail.timed_out ? 'Timed out'
           : detail.exit_code == null ? 'Exit code unavailable' : 'Exit code ' + detail.exit_code
         : event.activity.stage;
-      return el('li', '', esc(time + ' · ' + operation + ' · ' + evidence));
+      const row = el('li', '', esc(time + ' · ' + operation + ' · ' + evidence));
+      if (detail?.type === 'file_change' && snapshot?.project === cur?.project) {
+        const file = document.createElement('button');
+        file.type = 'button';
+        file.className = 'act';
+        file.textContent = detail.path;
+        file.onclick = () => {
+          if (document.body.matches('.showagent.agent-split')) fopen(detail.path);
+          else filesOpen(detail.path);
+        };
+        row.append(' ', file);
+      }
+      return row;
     }));
   }
 }

@@ -265,11 +265,11 @@ impl Queue {
         } else {
             None
         });
-        let observe = |activity| {
+        let observe = |activity: agent::events::Activity| {
             let mut history = history.borrow_mut();
             if let Some(records) = history.as_mut() {
                 let persisted = records
-                    .record(job.generation, activity)
+                    .record(job.generation, activity.clone())
                     .and_then(|event| Ok(serde_json::to_string(event)?))
                     .and_then(|json| {
                         records.save(&history_path)?;

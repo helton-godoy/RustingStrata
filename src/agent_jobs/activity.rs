@@ -155,7 +155,7 @@ mod tests {
             detail: None,
         };
         for _ in 0..=MAX_EVENTS {
-            history.record(1, activity)?;
+            history.record(1, activity.clone())?;
         }
         history.save(&path)?;
         let mut history = History::load(&path)?;
