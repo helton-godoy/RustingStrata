@@ -97,3 +97,20 @@ tempo abriu **Preview of Turbo_Racer-v1.html** na área **Files**, enquanto
 o plano continuou visível em **Agent**. A referência sintética verifica a
 integração da interface. Ela não constitui evidência de uma nova edição
 pelo agente.
+
+## Latência da atualização no navegador
+
+Medi 20 eventos sintéticos em uma cópia do histórico, com a tarefa
+marcada como pausada para a fila não executar inferência. A medição
+começou na gravação atômica do evento e terminou na primeira leitura
+que o encontrou na linha do tempo da aba ativa. A consulta mantinha o
+intervalo normal de dois segundos. A leitura do DOM teve resolução
+aproximada de 75 ms.
+
+| Amostras | Mediana | P95 | Máximo |
+|---|---:|---:|---:|
+| 20 | 1,538 s | 1,928 s | 1,929 s |
+
+Os 20 eventos apareceram em menos de três segundos. O resultado valida o
+trajeto do registro persistido até a interface local. A medição não inclui
+o tempo anterior à gravação nem substitui o ensaio com inferência ativa.
