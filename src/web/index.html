@@ -978,8 +978,9 @@ const headers = () => {
   return h;
 };
 async function api(path, body, signal) {
-  const r = await fetch(path, body ? { method: 'POST', headers: headers(), body: JSON.stringify(body), signal } : { headers: headers() });
+  const r = await fetch(path, body ? { method: 'POST', headers: headers(), body: JSON.stringify(body), signal } : { headers: headers(), signal });
   const j = await r.json().catch(() => ({}));
+  signal?.throwIfAborted();
   if (!r.ok) throw new Error(j.error?.message || r.statusText);
   return j;
 }
@@ -3347,17 +3348,17 @@ async function pollAgentProgress() {
     if (!id) return;
     if (['completed', 'cancelled'].includes(observedAgentSnapshot?.status)
         && observedAgentSnapshot.latest === agentActivityCursor) return;
-    const snapshot = await api('/api/agent/jobs/' + encodeURIComponent(id) + '/snapshot');
+    const snapshot = await api('/api/agent/jobs/' + encodeURIComponent(id) + '/snapshot', undefined, AbortSignal.timeout(8000));
     if (cur?.agentJob !== id) return;
+    observedAgentSnapshot = snapshot;
     if (snapshot.latest !== null && snapshot.latest !== agentActivityCursor) {
-      const batch = await api('/api/agent/jobs/' + encodeURIComponent(id) + '/events?after=' + agentActivityCursor);
+      const batch = await api('/api/agent/jobs/' + encodeURIComponent(id) + '/events?after=' + agentActivityCursor, undefined, AbortSignal.timeout(8000));
       if (cur?.agentJob !== id) return;
       if (batch.gap) agentActivity = [];
       agentHistoryGap ||= batch.gap;
       agentActivity = agentActivity.concat(batch.events).slice(-512);
       agentActivityCursor = batch.next;
     }
-    observedAgentSnapshot = snapshot;
     agentPollFailures = 0;
     renderAgentProgress(snapshot);
   } catch {

@@ -276,7 +276,7 @@ test('agent polling recovers history during chat work and ignores a switched pro
   const renders = [];
   let finish;
   const context = vm.createContext({
-    cur: {agentJob: 'turbojob'}, busy: true, document: {hidden: false},
+    cur: {agentJob: 'turbojob'}, busy: true, document: {hidden: false}, AbortSignal,
     renderAgentProgress: (snapshot, stale) => renders.push({snapshot, stale}),
     restoreAgentSplit() {},
     $: () => ({textContent: ""}),
@@ -305,4 +305,19 @@ test('agent polling recovers history during chat work and ignores a switched pro
   await pending;
   assert.equal(renders.at(-1).snapshot.status, 'running');
   assert.equal(calls.length, 3);
+});
+
+test('the activity GET request passes its timeout signal to fetch', async () => {
+  const signal = AbortSignal.timeout(8000);
+  const source = html.slice(html.indexOf('async function api('), html.indexOf('const status = (t, bad)'));
+  const context = vm.createContext({
+    signal, headers: () => ({}),
+    fetch: async (url, options) => {
+      assert.equal(url, '/activity');
+      assert.equal(options.signal, signal);
+      return {ok: true, json: async () => ({latest: 1})};
+    },
+  });
+  vm.runInContext(source, context);
+  assert.equal((await vm.runInContext("api('/activity', undefined, signal)", context)).latest, 1);
 });
