@@ -545,6 +545,11 @@ body:not(.showagent) #agent-panel, body:not(.showagent) #agent-close { display: 
 #agent-panel-plan small { display: block; margin-inline-start: 8px; }
 #agent-panel-plan button[aria-pressed=true] { border-color: var(--accent); }
 #agent-panel h3 { margin-block: 12px 4px; }
+#agent-panel .filters { display: flex; flex-wrap: wrap; align-items: end; gap: 8px; }
+#agent-panel .filters label { flex: 1 1 8rem; min-width: 0; }
+#agent-panel .filters label.check { flex: 0 0 auto; display: flex; align-items: center; gap: 4px; }
+#agent-panel .filters select { width: 100%; }
+#agent-progress-sync { display: block; }
 @media (min-width: 1100px) and (min-height: 640px) {
   body.showagent.agent-split #fpanel { display: flex; border-top: 1px solid var(--line); }
 }
@@ -586,6 +591,7 @@ body:not(.showagent) #agent-panel, body:not(.showagent) #agent-close { display: 
     <button id="agent-progress-details" class="act" type="button">Details</button>
     <div id="agent-progress-text" role="status"></div>
     <small id="agent-progress-timing" class="note"></small>
+    <small id="agent-progress-sync" class="note"></small>
     <ol id="agent-progress-plan"></ol>
   </section>
   <form id="form">
@@ -597,7 +603,7 @@ body:not(.showagent) #agent-panel, body:not(.showagent) #agent-close { display: 
         <button id="attach" type="button" title="Attach an image" data-ic="image">image</button>
         <input id="file" type="file" accept="image/*" hidden>
         <span class="opt"><label>think<select id="think" aria-label="Thinking"><option value="off">off</option><option value="low">low</option><option value="high">high</option><option value="xhigh">xhigh</option></select></label><button class="info" type="button" aria-label="About think" aria-describedby="tip-think">i<span class="tip" id="tip-think" role="tooltip"><b>think</b>How much the model reasons before it answers. Higher is slower and often better on hard questions. The lowest level turns thinking off.</span></button></span>
-        <span class="opt" id="toolsl" hidden><label><input id="tools" type="checkbox"><span id="toolsn">tools</span></label><button class="info" type="button" aria-label="About tools" aria-describedby="tip-tools">i<span class="tip" id="tip-tools" role="tooltip"><b>tools</b>Project tasks can inspect and edit project files without Docker or MCP. Enable isolated test commands separately in Development tasks. For standalone chats, enable optional Docker or MCP tools in Settings.</span></button></span>
+        <span class="opt" id="toolsl" hidden><label><input id="tools" type="checkbox"><span id="toolsn">tools</span></label><button class="info" type="button" aria-label="About tools" aria-describedby="tip-tools">i<span class="tip" id="tip-tools" role="tooltip"><b>tools</b>Project development requests use file tools automatically. Enable isolated test commands separately in Development tasks. The checkbox controls optional tools in standalone chats.</span></button></span>
         <span class="opt"><label><input id="cmpon" type="checkbox">compare</label><button class="info" type="button" aria-label="About compare" aria-describedby="tip-cmp">i<span class="tip" id="tip-cmp" role="tooltip"><b>compare</b>Answers your next message twice and shows both side by side. A uses the model and settings in use. B uses the ones you choose in the row below.</span></button></span>
         <button id="ctxm" type="button" hidden aria-describedby="tip-ctx"><span id="ctxv"></span><i class="cbar"><i></i></i><span class="tip" id="tip-ctx" role="tooltip"><b>context</b>How much of the model's memory this chat fills, from its last reply. When it is full the model cannot read the start of the chat. Auto compact sums up older messages at the mark set in settings, chat. Click for details.</span></button>
         <span class="hint">Enter sends, Shift+Enter adds a line, / for commands</span>
@@ -635,19 +641,40 @@ body:not(.showagent) #agent-panel, body:not(.showagent) #agent-close { display: 
     <select id="agent-history-job" aria-label="Development execution"></select>
   </label>
   <h3>Plan</h3><ol id="agent-panel-plan"></ol>
+  <p id="agent-panel-ready" class="note"></p>
+  <details id="agent-pinned"><summary>Pinned evidence</summary>
+    <div id="agent-pinned-list" class="note"></div>
+  </details>
   <h3>Activity</h3>
-  <label>Filter by activity
-    <select id="agent-panel-filter">
-      <option value="">All activity</option>
-      <option value="plan_revision">Plan revisions</option>
-      <option value="verification">Tests and checks</option>
-      <option value="workspace_change">Workspace changes</option>
-      <option value="review_result">Reviews</option>
-      <option value="compaction">Compaction</option>
-      <option value="interrupted">Interruptions</option>
-    </select>
-  </label>
+  <div class="filters">
+    <label>Filter by activity
+      <select id="agent-panel-filter">
+        <option value="">All activity</option>
+        <option value="plan_revision">Plan revisions</option>
+        <option value="verification">Tests and checks</option>
+        <option value="workspace_change">Workspace changes</option>
+        <option value="review_result">Reviews</option>
+        <option value="compaction">Compaction</option>
+        <option value="interrupted">Interruptions</option>
+      </select>
+    </label>
+    <label>File
+      <select id="agent-panel-file" aria-label="Filter activity by file">
+        <option value="">All files</option>
+      </select>
+    </label>
+    <label>Tool
+      <select id="agent-panel-tool" aria-label="Filter activity by tool">
+        <option value="">All tools</option>
+      </select>
+    </label>
+    <label class="check"><input id="agent-panel-failures" type="checkbox"> Failures only</label>
+  </div>
   <p id="agent-panel-history-status" class="note"></p>
+  <div class="fchips">
+    <button id="agent-older" class="act" type="button" hidden>Load older activity</button>
+    <button id="agent-latest" class="act" type="button" hidden>Return to latest</button>
+  </div>
   <ol id="agent-panel-history" reversed></ol>
 </section>
 <div id="fpanel" role="tabpanel" aria-label="Files">
@@ -1014,7 +1041,9 @@ function syncToolsControl() {
   const project = cur ? projOf(cur) : projNow();
   const chatTools = sbx.ready || mcp.servers.some(s => (s.tools || []).length);
   $('toolsl').hidden = !project && !chatTools;
-  $('toolsn').textContent = n ? `tools ${n}` : project ? 'development tools' : 'tools';
+  $('tools').hidden = !!project;
+  $('tools').disabled = !!project;
+  $('toolsn').textContent = project ? 'development tools · automatic' : n ? `tools ${n}` : 'tools';
 }
 function mcpShow() {
   syncToolsControl();
@@ -1086,13 +1115,19 @@ for (const id of ['mcprounds', 'mcpmax']) { $(id).value = store.get(id, $(id).va
 // Panels and dialog.
 // Save the requested width across sessions. CSS limits it to the active layout,
 // so a temporary narrow viewport does not overwrite a desktop preference.
+// The development dock width is kept per project; the chat list stays global.
+let reloadDockWidth = () => {};
+function projectLayoutKey() {
+  const value = $('cproj')?.value;
+  return value && value !== 'none' ? value : 'default';
+}
 function resizePanel(id, direction) {
-  const panel = $(id), grip = $(id + '-grip'), key = id + '-width';
+  const panel = $(id), grip = $(id + '-grip');
+  const key = () => id === 'dock' ? 'dock-width-' + projectLayoutKey() : id + '-width';
+  const legacy = () => id === 'dock' && projectLayoutKey() === 'default' ? store.get('dock-width', '') : '';
   const root = document.documentElement.style, variable = '--' + id + '-preferred';
   const width = () => Math.round(panel.getBoundingClientRect().width);
   const preferred = value => root.setProperty(variable, Math.max(0, Math.round(value)) + 'px');
-  const saved = Number(store.get(key, ''));
-  if (Number.isFinite(saved) && saved > 0) preferred(saved);
   const announce = () => {
     const value = width();
     if (!value) return;
@@ -1100,13 +1135,25 @@ function resizePanel(id, direction) {
     grip.setAttribute('aria-valuenow', Math.round(100 * value / viewport));
     grip.setAttribute('aria-valuetext', value + ' pixels');
   };
+  const load = () => {
+    const saved = Number(store.get(key(), legacy()));
+    if (Number.isFinite(saved) && saved > 0) preferred(saved);
+    else root.removeProperty(variable);
+    announce();
+  };
   const persist = () => {
     const value = width();
     if (!value) return;
     preferred(value);
-    store.set(key, value);
+    store.set(key(), value);
   };
-  const reset = () => { root.removeProperty(variable); store.set(key, ''); };
+  const reset = () => {
+    root.removeProperty(variable);
+    store.set(key(), '');
+    if (id === 'dock' && projectLayoutKey() === 'default') store.set('dock-width', '');
+  };
+  if (id === 'dock') reloadDockWidth = load;
+  load();
   new ResizeObserver(announce).observe(panel);
   window.addEventListener('resize', announce);
   let drag;
@@ -1157,7 +1204,7 @@ function dock(name) {
   document.body.classList.remove(...Object.values(DOCK));
   if (name === 'files') return filesOpen();
   if (name) document.body.classList.add(DOCK[name]);
-  if (name === 'agent') restoreAgentSplit();
+  if (name === 'agent') { restoreAgentSplit(); applyAgentScroll(); }
 }
 for (const b of document.querySelectorAll('[data-dock]')) b.onclick = () => dock(b.dataset.dock);
 new MutationObserver(() => {
@@ -1532,10 +1579,12 @@ drop($('cproj'));
 function projTag() {
   const s = $('cproj'), box = s.nextElementSibling;
   box.hidden = !(disk && cur && projects.length);
-  if (box.hidden) return;
-  s.replaceChildren(opt('none', 'none'), ...projects.map(p => opt(p.id, p.name)));
-  s.value = projOf(cur) ? cur.project : 'none'; s.sync();
-  box.classList.add('ptag'); box.classList.toggle('set', s.value !== 'none');
+  if (!box.hidden) {
+    s.replaceChildren(opt('none', 'none'), ...projects.map(p => opt(p.id, p.name)));
+    s.value = projOf(cur) ? cur.project : 'none'; s.sync();
+    box.classList.add('ptag'); box.classList.toggle('set', s.value !== 'none');
+  }
+  restoreAgentProjectState();
 }
 $('cproj').onchange = () => {
   if (!cur) return;
@@ -2515,12 +2564,6 @@ async function send(text, auto) {
   const project = cur ? projOf(cur) : projNow();
   if (!auto && !images.length && project && !cur?.goal && !loop
       && !$('cmpon').checked && developmentRequest(text)) {
-    if (!$('tools').checked) {
-      $('input').value = text;
-      cmdShow();
-      status('Enable development tools to let the agent inspect and edit this project.', true);
-      return false;
-    }
     if (!cur) fresh(text.slice(0, 60));
     const started = await startProjectJob(cur, project, text);
     if (!started) { $('input').value = text; cmdShow(); }
@@ -3141,7 +3184,27 @@ function sbar(s = lastStats) {
   ].join('');
 }
 const agentSplitMedia = matchMedia('(min-width: 1100px) and (min-height: 640px)');
-function agentSplitKey() { return 'agent-split-' + ($('cproj').value || 'default'); }
+function agentSplitKey() { return 'agent-split-' + projectLayoutKey(); }
+function agentStepKey() { return 'agent-step-' + projectLayoutKey(); }
+function agentScrollKey() { return 'agent-scroll-' + projectLayoutKey(); }
+let agentSelectedStep = '';
+let agentProjectKey = '';
+let agentScrollRestore = null;
+let agentScrollTimer = 0;
+function loadAgentSelection() { agentSelectedStep = store.get(agentStepKey(), ''); }
+function persistAgentStep() { store.set(agentStepKey(), agentSelectedStep); }
+function saveAgentScroll(key = agentProjectKey) {
+  if (!key || !$('agent-panel')) return;
+  const value = Math.max(0, Math.round($('agent-panel').scrollTop || 0));
+  store.set('agent-scroll-' + key, value || '');
+}
+function applyAgentScroll() {
+  if (agentScrollRestore === null) return;
+  const panel = $('agent-panel');
+  if (!panel || (panel.clientHeight === 0 && panel.scrollHeight === 0)) return;
+  panel.scrollTop = agentScrollRestore;
+  agentScrollRestore = null;
+}
 function restoreAgentSplit() {
   const enabled = agentSplitMedia.matches && store.get(agentSplitKey(), 'false') === 'true';
   const changed = enabled && !document.body.classList.contains('agent-split');
@@ -3150,6 +3213,32 @@ function restoreAgentSplit() {
   $('agent-split').textContent = enabled ? 'Return to tabs' : 'Split with files';
   if (changed && document.body.classList.contains('showagent')) files();
 }
+function restoreAgentProjectState() {
+  const key = projectLayoutKey();
+  if (key === agentProjectKey) return;
+  if (agentProjectKey) saveAgentScroll(agentProjectKey);
+  agentProjectKey = key;
+  reloadDockWidth();
+  restoreAgentSplit();
+  loadAgentSelection();
+  const saved = Number(store.get(agentScrollKey(), ''));
+  agentScrollRestore = Number.isFinite(saved) && saved > 0 ? saved : 0;
+  const snapshot = (cur?.agentJob || '') === observedAgentJob ? observedAgentSnapshot : null;
+  renderAgentPanel(snapshot, $('agent-panel-state').textContent);
+  if (snapshot) applyAgentScroll();
+  if ((cur?.agentJob || '') !== observedAgentJob) {
+    clearTimeout(agentPollTimer);
+    pollAgentProgress();
+  }
+}
+$('agent-panel').addEventListener('scroll', () => {
+  if (!agentProjectKey) return;
+  const key = agentProjectKey;
+  clearTimeout(agentScrollTimer);
+  agentScrollTimer = setTimeout(() => {
+    if (agentProjectKey === key) saveAgentScroll(key);
+  }, 150);
+});
 agentSplitMedia.addEventListener('change', restoreAgentSplit);
 $('agent-split').onclick = () => {
   store.set(agentSplitKey(), !document.body.classList.contains('agent-split'));
@@ -3187,8 +3276,9 @@ for (const button of agentActionButtons) button.onclick = async () => {
 };
 let agentActivityCursor = 0;
 let agentActivity = [];
+let agentArchivedActivity = [];
+let agentArchiveExhausted = false;
 let agentHistoryGap = false;
-let agentSelectedStep = '';
 $('agent-history-job').onchange = () => {
   const selected = $('agent-history-job').value;
   if (!cur || !Array.isArray(cur.agentJobs) || !cur.agentJobs.includes(selected)) return;
@@ -3197,8 +3287,177 @@ $('agent-history-job').onchange = () => {
   clearTimeout(agentPollTimer);
   pollAgentProgress();
 };
-$('agent-panel-filter').onchange = () =>
+for (const id of ['agent-panel-filter', 'agent-panel-file', 'agent-panel-tool', 'agent-panel-failures']) {
+  $(id).onchange = () => renderAgentPanel(observedAgentSnapshot, $('agent-panel-state').textContent);
+}
+$('agent-pinned').ontoggle = () => refreshAgentPins(cur?.agentJob);
+function resetAgentPins(jobId) {
+  $('agent-pinned-list').replaceChildren();
+  refreshAgentPins(jobId);
+  agentArchivedActivity = [];
+  agentArchiveExhausted = false;
+}
+$('agent-older').onclick = async () => {
+  const jobId = cur?.agentJob;
+  const before = agentArchivedActivity[0]?.seq || agentActivity[0]?.seq;
+  if (!jobId || !before) return;
+  const button = $('agent-older');
+  button.disabled = true;
+  try {
+    const page = await api('/api/agent/jobs/' + encodeURIComponent(jobId)
+      + '/archive?before=' + before, undefined, AbortSignal.timeout(8000));
+    if (cur?.agentJob !== jobId) return;
+    agentArchivedActivity = page.events.concat(agentArchivedActivity).slice(0, 4096);
+    agentArchiveExhausted = !page.has_more;
+    renderAgentPanel(observedAgentSnapshot, $('agent-panel-state').textContent);
+  } catch {
+    if (cur?.agentJob === jobId) $('agent-panel-history-status').textContent = 'Older activity unavailable.';
+  } finally {
+    button.disabled = false;
+  }
+};
+$('agent-latest').onclick = () => {
+  agentArchivedActivity = [];
+  agentArchiveExhausted = false;
   renderAgentPanel(observedAgentSnapshot, $('agent-panel-state').textContent);
+};
+function agentEventFile(event, toolFiles) {
+  const detail = event.activity.detail;
+  if (detail?.type === 'file_change') return detail.path;
+  const id = event.activity.tool_id;
+  return id == null ? '' : toolFiles[id] || '';
+}
+function agentToolName(event, toolNames) {
+  const id = event.activity.tool_id;
+  return id != null && toolNames[id] ? toolNames[id] : event.activity.operation;
+}
+function agentEventFailed(event) {
+  const {stage, detail} = event.activity;
+  if (stage === 'interrupted') return true;
+  if (!detail) return false;
+  if (detail.type === 'verification') return detail.status !== 'passed';
+  if (detail.type === 'review') return detail.passed === false;
+  if (detail.type === 'command') return detail.timed_out === true || (detail.exit_code != null && detail.exit_code !== 0);
+  return false;
+}
+function agentEventIndex(events) {
+  const toolNames = {}, toolFiles = {};
+  for (const event of events) {
+    const {activity} = event;
+    const detail = activity.detail;
+    if (activity.tool_id == null) continue;
+    if (!detail) toolNames[activity.tool_id] = activity.operation;
+    if (detail?.type === 'file_change') toolFiles[activity.tool_id] = detail.path;
+  }
+  const files = [...new Set(events
+    .map(event => event.activity.detail?.type === 'file_change' ? event.activity.detail.path : '')
+    .filter(Boolean))].sort();
+  const tools = [...new Set(Object.values(toolNames))].sort();
+  return {toolNames, toolFiles, files, tools};
+}
+function filterAgentEvents(events, index, options) {
+  return events.filter(event => {
+    const {activity} = event;
+    if (options.stepEvidence && (activity.tool_id == null || !options.stepEvidence.includes(activity.tool_id))) return false;
+    if (options.activity && activity.operation !== options.activity && activity.stage !== options.activity) return false;
+    if (options.tool && agentToolName(event, index.toolNames) !== options.tool) return false;
+    if (options.file && agentEventFile(event, index.toolFiles) !== options.file) return false;
+    if (options.failures && !agentEventFailed(event)) return false;
+    return true;
+  });
+}
+function syncAgentSelect(select, values, label) {
+  const signature = values.join('\n');
+  if (select.dataset.options !== signature) {
+    select.dataset.options = signature;
+    const options = [document.createElement('option')];
+    options[0].value = '';
+    options[0].textContent = label;
+    for (const value of values) {
+      const option = document.createElement('option');
+      option.value = value;
+      option.textContent = value;
+      options.push(option);
+    }
+    select.replaceChildren(...options);
+  }
+  if (!values.includes(select.value)) select.value = '';
+}
+function agentStepDetailLines(step) {
+  const parts = [];
+  if (step.acceptance) parts.push('Acceptance: ' + step.acceptance);
+  if (step.attempts > 0) parts.push('Attempts: ' + step.attempts);
+  if (step.reflection) parts.push('Reflection: ' + step.reflection);
+  else if (step.status === 'blocked' || step.status === 'failed') parts.push('Cause not recorded');
+  return parts;
+}
+function agentReadySummary(steps) {
+  const stalled = steps.filter(step => step.status === 'blocked' || step.status === 'failed');
+  if (!stalled.length) return '';
+  const done = new Set(steps.filter(step => step.status === 'done').map(step => step.id));
+  const ready = steps.filter(step => !['blocked', 'failed', 'done'].includes(step.status)
+    && (typeof step.ready === 'boolean' ? step.ready
+      : (step.depends_on || []).every(id => done.has(id))));
+  return 'Blocked or failed: ' + stalled.map(step => step.title).join(', ') + '. '
+    + (ready.length ? 'Independent work ready: ' + ready.map(step => step.title).join(', ') + '.'
+      : 'No independent work is ready right now.');
+}
+function agentEvidenceDetails(jobId, seq, refreshPins = true) {
+  const details = document.createElement('details');
+  const label = document.createElement('summary');
+  label.textContent = 'Stored evidence · ' + seq;
+  const content = document.createElement('pre');
+  const pin = document.createElement('button');
+  pin.type = 'button';
+  pin.className = 'act';
+  pin.hidden = true;
+  let pinned = false;
+  details.append(label, pin, content);
+  details.ontoggle = async () => {
+    if (!details.open || content.dataset.loaded) return;
+    content.textContent = 'Loading…';
+    try {
+      const result = await api('/api/agent/jobs/' + encodeURIComponent(jobId)
+        + '/artifacts/' + seq, undefined, AbortSignal.timeout(8000));
+      pinned = result.pinned === true;
+      content.textContent = JSON.stringify(result.data, null, 2);
+      content.dataset.loaded = '1';
+      pin.textContent = pinned ? 'Unpin evidence' : 'Pin evidence';
+      pin.hidden = false;
+    } catch {
+      content.textContent = 'Evidence unavailable or expired.';
+    }
+  };
+  pin.onclick = async () => {
+    pin.disabled = true;
+    try {
+      await api('/api/agent/jobs', {action: 'pin_artifact', id: jobId, seq, pinned: !pinned});
+      pinned = !pinned;
+      pin.textContent = pinned ? 'Unpin evidence' : 'Pin evidence';
+      if (refreshPins) refreshAgentPins(jobId);
+    } catch {
+      pin.textContent = 'Could not update pin. Retry';
+    } finally {
+      pin.disabled = false;
+    }
+  };
+  return details;
+}
+async function refreshAgentPins(jobId) {
+  const list = $('agent-pinned-list');
+  if (!$('agent-pinned').open || !jobId) return;
+  list.textContent = 'Loading…';
+  try {
+    const result = await api('/api/agent/jobs/' + encodeURIComponent(jobId)
+      + '/pinned', undefined, AbortSignal.timeout(8000));
+    if (cur?.agentJob !== jobId) return;
+    list.replaceChildren(...(result.sequences.length
+      ? result.sequences.slice().reverse().map(seq => agentEvidenceDetails(jobId, seq))
+      : [document.createTextNode('No pinned evidence.')]));
+  } catch {
+    if (cur?.agentJob === jobId) list.textContent = 'Pinned evidence unavailable.';
+  }
+}
 function renderAgentPanel(snapshot, summary) {
   const picker = $('agent-history-job');
   const jobs = Array.isArray(cur?.agentJobs) ? cur.agentJobs : [];
@@ -3225,12 +3484,19 @@ function renderAgentPanel(snapshot, summary) {
   const heading = $('agent-panel-state');
   if (heading.textContent !== summary) heading.textContent = summary;
   const steps = snapshot?.plan?.steps || [];
+  const allActivity = agentArchivedActivity.concat(agentActivity);
+  const historyIndex = agentEventIndex(allActivity);
+  const oldest = allActivity[0]?.seq || 0;
+  $('agent-older').hidden = oldest <= 1 || agentArchiveExhausted;
+  $('agent-latest').hidden = !agentArchivedActivity.length;
+  syncAgentSelect($('agent-panel-file'), historyIndex.files, 'All files');
+  syncAgentSelect($('agent-panel-tool'), historyIndex.tools, 'All tools');
+  if (snapshot && !steps.some(step => step.id === agentSelectedStep)) agentSelectedStep = '';
   const plan = $('agent-panel-plan');
-  const signature = JSON.stringify(steps);
+  const signature = JSON.stringify([steps, agentSelectedStep]);
   if (plan.dataset.steps !== signature) {
     plan.dataset.steps = signature;
     const states = {pending: 'Pending', in_progress: 'In progress', done: 'Done', blocked: 'Blocked', failed: 'Failed'};
-    if (!steps.some(step => step.id === agentSelectedStep)) agentSelectedStep = '';
     plan.replaceChildren(...steps.map(step => {
       const row = document.createElement('li');
       const button = document.createElement('button');
@@ -3239,8 +3505,12 @@ function renderAgentPanel(snapshot, summary) {
       button.dataset.step = step.id;
       button.textContent = (states[step.status] || step.status) + ' · ' + step.title;
       button.onclick = () => {
+        const panel = $('agent-panel');
+        const top = panel?.scrollTop ?? 0;
         agentSelectedStep = agentSelectedStep === step.id ? '' : step.id;
+        persistAgentStep();
         renderAgentPanel(snapshot, $('agent-panel-state').textContent);
+        if (panel) panel.scrollTop = top;
       };
       row.append(button);
       const dependencies = (step.depends_on || []).map(id => steps.find(candidate => candidate.id === id));
@@ -3251,27 +3521,42 @@ function renderAgentPanel(snapshot, summary) {
           .map(parent => parent.title + ' (' + (states[parent.status] || parent.status) + ')').join(', ');
         row.append(dependency);
       }
+      if (step.id === agentSelectedStep || step.status === 'blocked' || step.status === 'failed') {
+        const detailLines = agentStepDetailLines(step);
+        if (detailLines.length) {
+          const details = document.createElement('small');
+          details.className = 'note';
+          details.textContent = detailLines.join(' · ');
+          row.append(details);
+        }
+      }
       return row;
     }));
   }
+  const readyNote = $('agent-panel-ready');
+  const readyText = agentReadySummary(steps);
+  if (readyNote.textContent !== readyText) readyNote.textContent = readyText;
   for (const button of plan.querySelectorAll('button')) {
     button.setAttribute('aria-pressed', String(button.dataset.step === agentSelectedStep));
   }
   const selected = steps.find(step => step.id === agentSelectedStep);
   const filter = $('agent-panel-filter').value;
-  const visibleEvents = agentActivity.filter(event => {
-    if (selected && !selected.evidence?.includes(event.activity.tool_id)) return false;
-    return !filter || event.activity.operation === filter || event.activity.stage === filter;
+  const fileFilter = $('agent-panel-file').value;
+  const toolFilter = $('agent-panel-tool').value;
+  const failuresOnly = $('agent-panel-failures').checked;
+  const visibleEvents = filterAgentEvents(allActivity, historyIndex, {
+    stepEvidence: selected ? (selected.evidence || []) : null,
+    activity: filter, file: fileFilter, tool: toolFilter, failures: failuresOnly,
   });
   $('agent-panel-history-status').textContent = [
     selected ? 'Evidence for ' + selected.title : '',
     snapshot?.activity_enabled === false ? 'Activity recording is disabled.' : '',
     snapshot?.activity_available === false ? 'Activity history is unavailable.' : '',
-    agentHistoryGap ? 'Some earlier events are unavailable.' : '',
-    (selected || filter) && !visibleEvents.length ? 'No matching events.' : '',
+    agentHistoryGap && !agentArchivedActivity.length ? 'Earlier activity may be available in the archive.' : '',
+    (selected || filter || fileFilter || toolFilter || failuresOnly) && !visibleEvents.length ? 'No matching events.' : '',
   ].filter(Boolean).join(' · ');
   const timeline = $('agent-panel-history');
-  const fingerprint = visibleEvents.map(event => event.seq).join(',');
+  const fingerprint = (snapshot?.id || '') + ':' + visibleEvents.map(event => event.seq).join(',');
   if (timeline.dataset.events !== fingerprint) {
     timeline.dataset.events = fingerprint;
     timeline.replaceChildren(...visibleEvents.slice().reverse().map(event => {
@@ -3299,12 +3584,17 @@ function renderAgentPanel(snapshot, summary) {
         };
         row.append(' ', file);
       }
+      if (event.artifact && snapshot?.id) {
+        row.append(agentEvidenceDetails(snapshot.id, event.seq));
+      }
       return row;
     }));
   }
+  if (snapshot) applyAgentScroll();
 }
 let observedAgentJob = '';
 let observedAgentSnapshot = null;
+let observedAgentSyncedAt = 0;
 let agentPollInFlight = false;
 let agentPollFailures = 0;
 function renderAgentProgress(snapshot, stale = false) {
@@ -3330,8 +3620,18 @@ function renderAgentProgress(snapshot, stale = false) {
     ? elapsed + ' s' : Math.floor(elapsed / 60) + ' min ' + elapsed % 60 + ' s';
   const timingText = stale ? 'Showing the last known state' : seconds;
   if (timing.textContent !== timingText) timing.textContent = timingText;
-  const visible = steps.filter(step => step.status === 'in_progress').concat(
-    steps.filter(step => step.status === 'pending').slice(0, 1));
+  const sync = $('agent-progress-sync');
+  const revision = snapshot?.plan?.revision;
+  const syncedAt = snapshot?.synced_at || observedAgentSyncedAt;
+  const syncText = [
+    syncedAt ? 'Last sync ' + new Date(syncedAt).toLocaleTimeString() : 'Not synced yet',
+    Number.isFinite(revision) ? 'Plan revision ' + revision : '',
+  ].filter(Boolean).join(' · ');
+  if (sync.textContent !== syncText) sync.textContent = syncText;
+  const states = {pending: 'Pending', in_progress: 'In progress', blocked: 'Blocked', failed: 'Failed'};
+  const visible = steps.filter(step => step.status === 'in_progress')
+    .concat(steps.filter(step => step.status === 'blocked' || step.status === 'failed'))
+    .concat(steps.filter(step => step.status === 'pending').slice(0, 1));
   renderAgentPanel(snapshot, summary);
   const list = $('agent-progress-plan');
   const signature = JSON.stringify(visible);
@@ -3339,7 +3639,7 @@ function renderAgentProgress(snapshot, stale = false) {
     list.dataset.steps = signature;
     list.replaceChildren(...visible.map(step => {
       const item = document.createElement('li');
-      item.textContent = (step.status === 'pending' ? 'Pending · ' : 'In progress · ') + step.title;
+      item.textContent = (states[step.status] || step.status) + ' · ' + step.title;
       return item;
     }));
   }
@@ -3350,12 +3650,13 @@ async function pollAgentProgress() {
   if (observedAgentJob !== id) {
     observedAgentJob = id;
     observedAgentSnapshot = null;
+    observedAgentSyncedAt = 0;
     agentPollFailures = 0;
     agentActivityCursor = 0;
     agentActivity = [];
     agentHistoryGap = false;
-    agentSelectedStep = '';
     $('agent-panel-action-status').textContent = '';
+    resetAgentPins(id);
     restoreAgentSplit();
     renderAgentProgress(null);
   }
@@ -3384,6 +3685,7 @@ async function pollAgentProgress() {
       agentActivity = agentActivity.concat(batch.events).slice(-512);
       agentActivityCursor = batch.next;
     }
+    observedAgentSyncedAt = Number.isFinite(snapshot.synced_at) ? snapshot.synced_at : Date.now();
     agentPollFailures = 0;
     renderAgentProgress(snapshot);
   } catch {
