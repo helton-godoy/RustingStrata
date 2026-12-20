@@ -190,6 +190,30 @@ def main():
                     compacted.append({'turn': number, 'before': pressure, 'after': used})
                 pressure = None
         assert len(compacted) >= 2, f'Observed compacting turns: {compacted}'
+        snapshot = api(f'/api/agent/jobs/{job_id}/snapshot')
+        assert snapshot['status'] == 'completed'
+        assert snapshot['generation'] == j['generation']
+        assert snapshot['activity_enabled'] and snapshot['activity_available']
+        cursor = 0
+        events = []
+        while True:
+            batch = api(f'/api/agent/jobs/{job_id}/events?after={cursor}&limit=100')
+            assert not batch['gap'], 'pilot exceeded the replay window'
+            events.extend(batch['events'])
+            if not batch['has_more']:
+                break
+            assert batch['next'] > cursor
+            cursor = batch['next']
+        assert [event['seq'] for event in events] == list(range(1, snapshot['latest'] + 1))
+        assert {event['generation'] for event in events} == {before['job_generation'], j['generation']}
+        reductions = {
+            event['activity']['turn']
+            for event in events
+            if event['activity']['operation'] == 'compaction'
+            and event['activity']['detail']['after'] < event['activity']['detail']['before']
+        }
+        assert len(reductions) >= 2, f'Reductions in the activity API: {sorted(reductions)}'
+        assert any(event['activity']['operation'] == 'inference_metrics' for event in events)
         summary = {
             'before': before,
             'after': {
@@ -201,6 +225,8 @@ def main():
             },
             'checks': 10,
             'compaction_events': compacted,
+            'activity_events': len(events),
+            'activity_compaction_turns': sorted(reductions),
         }
         (base/'result.json').write_text(json.dumps(summary,indent=2))
         print(json.dumps(summary),flush=True)
