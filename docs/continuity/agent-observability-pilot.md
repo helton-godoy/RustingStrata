@@ -36,3 +36,16 @@ Ainda é necessário confirmar o resultado final da tarefa, a revisão e a
 corrida no navegador. O ensaio de duas compactações na mesma execução,
 a comparação de decode por carga e a validação dos limites de latência
 também continuam pendentes.
+
+## Comparação de desempenho
+
+O commit `e21755a4` permite iniciar o controlador com
+`STRATA_AGENT_ACTIVITY=0` para desligar eventos e projeção do plano.
+Os checkpoints, a fila e as verificações de qualidade continuam ativos.
+Use armazenamentos independentes e cópias derivadas da mesma referência.
+
+Alterne as execuções com e sem gravação. Compare cargas equivalentes
+no mesmo processo de inferência e sem outra tarefa concorrente. Registre
+tokens gerados, tempo de decode, tempo até o primeiro token e duração
+total. Se o modelo escolher ferramentas ou tamanhos de saída diferentes,
+registre a diferença e não atribua o tempo total à instrumentação.
