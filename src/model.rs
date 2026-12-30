@@ -103,7 +103,16 @@ impl Model<'_> {
 /// Tokens per `ple_page_batches` batch.
 pub(crate) const PLE_AHEAD_BATCH: usize = 256;
 
-struct Ple { mult: Vec<u64>, off: Vec<u64>, vocab: Vec<u64>, eos: i64, heads_per_ngram: usize, direct: Option<crate::weights::DirectRows> }
+struct Ple {
+    mult: Vec<u64>,
+    off: Vec<u64>,
+    vocab: Vec<u64>,
+    eos: i64,
+    heads_per_ngram: usize,
+    direct: Option<crate::weights::DirectRows>,
+    batch_reader: Option<std::sync::Arc<crate::io_uring_direct::DirectBatchReader>>,
+    row_cache: Option<std::sync::Arc<crate::io_uring_direct::PleRowCache>>,
+}
 
 // PLE geometry, checked against the GGUF at load: n-grams up to 3 tokens, `heads_per_ngram` hash heads per n-gram order,
 // a 4-tap causal conv dilated by the n-gram size, so it reads rows t-9, t-6, t-3, t.
@@ -800,11 +809,40 @@ impl<'a> Model<'a> {
             } else {
                 crate::weights::random_access(t.data);
             }
-            let direct = g.tensors.get("per_layer_token_embd.weight").and_then(|i| {
-                let (f, at) = g.file_of(i);
-                crate::weights::DirectRows::open(f, at, t.row_bytes(), g.moe.ple_rows)
-            });
-            let ple = Ple { mult: arr("layer_multipliers")?, off: arr("head_offsets")?, vocab: arr("head_vocab_sizes")?, eos: int("eos_token_id")? as i64, heads_per_ngram, direct };
+            let env_direct = std::env::var("STRATA_DIRECT_ROWS").ok();
+            let force_ram = g.moe.ple_rows == Some(crate::gguf::PleRows::Ram)
+                || (g.moe.ple_rows.is_none() && env_direct.as_deref() == Some("0"));
+            let cache_mib = if g.moe.ple_cache_mib > 0 {
+                g.moe.ple_cache_mib
+            } else {
+                std::env::var("STRATA_PLE_CACHE_MB").ok().and_then(|v| v.trim().parse::<usize>().ok()).unwrap_or(0)
+            };
+            let want_batch = !force_ram && (g.moe.ple_rows == Some(crate::gguf::PleRows::Disk)
+                || (g.moe.ple_rows.is_none() && env_direct.as_deref().is_some_and(|v| v != "0"))
+                || (cache_mib > 0 && !g.preloads_ple()));
+            let (direct, batch_reader, row_cache) = match g.tensors.get("per_layer_token_embd.weight") {
+                Some(i) if want_batch => {
+                    let (f, at) = g.file_of(i);
+                    let batch_reader = crate::io_uring_direct::DirectBatchReader::open_with_mode(
+                        f, at, t.row_bytes(), g.moe.ple_rows == Some(crate::gguf::PleRows::Disk), true,
+                    ).map(std::sync::Arc::new);
+                    let row_cache = if batch_reader.is_some() {
+                        crate::io_uring_direct::PleRowCache::new((cache_mib << 20).min(t.data.len()), t.row_bytes())
+                            .map(std::sync::Arc::new)
+                    } else { None };
+                    // Keep a single RAM row cache: only fall back to `DirectRows` (`DirectRowCache`) if batch reader could not open.
+                    let direct = if batch_reader.is_none() {
+                        crate::weights::DirectRows::open(f, at, t.row_bytes(), g.moe.ple_rows)
+                    } else { None };
+                    (direct, batch_reader, row_cache)
+                }
+                Some(i) => {
+                    let (f, at) = g.file_of(i);
+                    (crate::weights::DirectRows::open(f, at, t.row_bytes(), g.moe.ple_rows), None, None)
+                }
+                None => (None, None, None),
+            };
+            let ple = Ple { mult: arr("layer_multipliers")?, off: arr("head_offsets")?, vocab: arr("head_vocab_sizes")?, eos: int("eos_token_id")? as i64, heads_per_ngram, direct, batch_reader, row_cache };
             let heads = (PLE_NGRAM - 1) * heads_per_ngram;
             anyhow::ensure!(ple.mult.len() == PLE_NGRAM && ple.off.len() == heads && ple.vocab.len() == heads
                 && ple.vocab.iter().all(|&v| v > 0) && heads * cfg.n_embd_ple == cfg.n_embd, "bad PLE metadata");
@@ -1278,10 +1316,10 @@ impl<'a> Model<'a> {
     }
 
     /// The mapped pages (address, 4096) of the PLE rows `tokens` read after `prev` (`ple_rows`; `prev` is a copy,
-    /// the caller's is not advanced), for `weights::Prefetch`. Empty without a mapped table: `DirectRows` reads
-    /// past the page cache.
+    /// the caller's is not advanced), for `weights::Prefetch`. Empty without a mapped table: `DirectRows` /
+    /// `DirectBatchReader` read past the page cache.
     pub fn ple_pages(&self, mut prev: [i64; 2], tokens: &[u32]) -> Vec<(usize, usize)> {
-        if !self.ple.as_ref().is_some_and(|p| p.direct.is_none()) { return Vec::new() }
+        if !self.ple.as_ref().is_some_and(|p| p.direct.is_none() && p.batch_reader.is_none()) { return Vec::new() }
         let Ok(table) = self.w.get("per_layer_token_embd.weight") else { return Vec::new() };
         let (base, rb) = (table.data.as_ptr() as usize, table.row_bytes());
         let mut pages: Vec<usize> = tokens.iter().flat_map(|&tk| self.ple_rows(&mut prev, tk))
@@ -1289,6 +1327,16 @@ impl<'a> Model<'a> {
         pages.sort_unstable();
         pages.dedup();
         pages.into_iter().map(|a| (a, 4096)).collect()
+    }
+
+    pub(crate) fn ple_preview_rows(&self, prev: &mut [i64; 2], tokens: &[u32]) -> Vec<u64> {
+        tokens.iter().flat_map(|&t| self.ple_rows(prev, t)).collect()
+    }
+
+    pub(crate) fn ple_prefetcher(&self) -> Option<crate::io_uring_direct::PlePrefetcher> {
+        let p = self.ple.as_ref()?;
+        let (r, c) = (p.batch_reader.as_ref()?, p.row_cache.as_ref()?);
+        Some(crate::io_uring_direct::PlePrefetcher::start(std::sync::Arc::clone(r), std::sync::Arc::clone(c)))
     }
 
     /// `ple_pages` for each `PLE_AHEAD_BATCH` tokens of a prompt that starts after `prev`, in order, each batch
@@ -1305,8 +1353,25 @@ impl<'a> Model<'a> {
     pub fn ple_read(&self, rows: &[u64], out: &mut [f32]) {
         let (table, d) = (self.w.get("per_layer_token_embd.weight").unwrap(), self.cfg.n_embd_ple);
         debug_assert_eq!(out.len(), rows.len() * d, "ple_read: {} rows into {} values", rows.len(), out.len());
-        let direct = self.ple.as_ref().and_then(|p| p.direct.as_ref());
-        // ponytail: no row cache; each token reads its 16 rows from the drive. Cache hot rows if a drive is too slow.
+        let ple = self.ple.as_ref();
+        if let Some(reader) = ple.and_then(|p| p.batch_reader.as_deref()) {
+            let rb = reader.row_bytes();
+            let mut raw = vec![0u8; rows.len() * rb];
+            let cache = ple.and_then(|p| p.row_cache.as_deref());
+            match reader.read_rows_cached(cache, rows, &mut raw) {
+                Ok(()) => {
+                    for (b, e) in raw.chunks_exact(rb).zip(out.chunks_exact_mut(d)) {
+                        table.row_of(b, e);
+                    }
+                    return;
+                }
+                Err(err) => {
+                    crate::say!("PLE batch read ({} rows): {err}; read through the map", rows.len());
+                }
+            }
+        }
+        let direct = ple.and_then(|p| p.direct.as_ref());
+        // ponytail: fallback row-at-a-time direct pread / mmap when batch reader is unavailable or fails.
         let mut buf = Vec::new();
         for (r, e) in rows.iter().zip(out.chunks_exact_mut(d)) {
             match direct.map(|f| f.read(*r as usize, &mut buf)) {
@@ -2065,7 +2130,7 @@ mod tests {
     fn with_ple(g: &Gguf) -> Model<'_> {
         let mut m = Model::load(g).unwrap();
         m.cfg.n_embd_ple = 32;
-        m.ple = Some(Ple { mult: vec![7919, 104_729, 1_299_709], off: vec![0, 100_000], vocab: vec![99_991, 99_989], eos: 3, heads_per_ngram: 1, direct: None });
+        m.ple = Some(Ple { mult: vec![7919, 104_729, 1_299_709], off: vec![0, 100_000], vocab: vec![99_991, 99_989], eos: 3, heads_per_ngram: 1, direct: None, batch_reader: None, row_cache: None });
         m
     }
 
@@ -2137,6 +2202,74 @@ mod tests {
         let mut p = [-1i64; 2];
         let whole: Vec<u64> = tokens.iter().flat_map(|&t| m.ple_rows(&mut p, t)).collect();
         assert_eq!(all, pages_of(&m, &whole));
+        std::fs::remove_file(path).ok();
+    }
+
+    #[test]
+    fn ple_direct_batch_and_cache_avoid_dual_cache_and_match_mmap() {
+        use std::os::unix::fs::FileExt;
+        use crate::gguf::{MoeOptions, PleRows, Value};
+
+        let path = std::env::temp_dir().join(format!("strata-ple-batch-{}.gguf", std::process::id()));
+        crate::testutil::make_qwen3_ple_table(&path, 512);
+        {
+            let g0 = Gguf::open(&path).unwrap();
+            let (_, at) = g0.file_of(&g0.tensors["per_layer_token_embd.weight"]);
+            drop(g0);
+            let f = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+            let mut row = [0u8; 34];
+            for r in 0..512usize {
+                row[0..2].copy_from_slice(&0x3800u16.to_le_bytes()); // 0.5 in f16
+                for j in 0..32 {
+                    row[2 + j] = (((r * 17 + j * 5) % 120) as i8 - 60) as u8;
+                }
+                f.write_all_at(&row, at + (r * 34) as u64).unwrap();
+            }
+        }
+
+        let insert_ple_meta = |g: &mut Gguf| {
+            let arr = |xs: &[u64]| Value::Arr(xs.iter().copied().map(Value::U64).collect());
+            g.meta.insert("qwen3.embedding_length_per_layer_input".into(), Value::U32(32));
+            g.meta.insert("qwen3.ple.heads_per_ngram".into(), Value::U32(1));
+            g.meta.insert("qwen3.ple.ngram_size".into(), Value::U32(3));
+            g.meta.insert("qwen3.ple.conv_kernel".into(), Value::U32(4));
+            g.meta.insert("qwen3.ple.eos_token_id".into(), Value::U64(3));
+            g.meta.insert("qwen3.ple.layer_multipliers".into(), arr(&[7919, 104_729, 1_299_709]));
+            g.meta.insert("qwen3.ple.head_offsets".into(), arr(&[0, 256]));
+            g.meta.insert("qwen3.ple.head_vocab_sizes".into(), arr(&[251, 251]));
+        };
+
+        let mut g_ram = Gguf::open_with_moe_options(&path, MoeOptions {
+            ple_rows: Some(PleRows::Ram), ple_cache_mib: 1, defer_preload: true, ..Default::default()
+        }).unwrap();
+        insert_ple_meta(&mut g_ram);
+        let m_ram = Model::load(&g_ram).unwrap();
+        let ple_ram = m_ram.ple.as_ref().unwrap();
+        assert!(ple_ram.direct.is_none() && ple_ram.batch_reader.is_none() && ple_ram.row_cache.is_none());
+        assert!(!m_ram.ple_pages([-1; 2], &[1, 2, 4]).is_empty());
+
+        let mut g_disk = Gguf::open_with_moe_options(&path, MoeOptions {
+            ple_rows: Some(PleRows::Disk), ple_cache_mib: 1, defer_preload: true, ..Default::default()
+        }).unwrap();
+        insert_ple_meta(&mut g_disk);
+        let m_disk = Model::load(&g_disk).unwrap();
+        let ple_disk = m_disk.ple.as_ref().unwrap();
+        assert!(ple_disk.batch_reader.is_some(), "Disk mode opens DirectBatchReader");
+        assert!(ple_disk.row_cache.is_some(), "ple_cache_mib > 0 opens PleRowCache");
+        assert!(ple_disk.direct.is_none(), "DirectRows/DirectRowCache stays disabled when DirectBatchReader is active");
+        assert!(m_disk.ple_pages([-1; 2], &[1, 2, 4]).is_empty());
+        assert!(m_disk.ple_prefetcher().is_some());
+
+        let tokens = [1u32, 2, 4, 2, 1, 7, 4, 2, 1];
+        let mut p_ram = [-1i64; 2];
+        let mut p_disk = [-1i64; 2];
+        let e_ram = m_ram.ple_batch(&mut p_ram, &tokens);
+        let e_disk = m_disk.ple_batch(&mut p_disk, &tokens);
+        assert_eq!(p_ram, p_disk);
+        assert_eq!(e_ram, e_disk);
+        let mut p_disk2 = [-1i64; 2];
+        assert_eq!(m_disk.ple_batch(&mut p_disk2, &tokens), e_ram);
+
         std::fs::remove_file(path).ok();
     }
 

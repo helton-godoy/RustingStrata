@@ -258,6 +258,9 @@ struct Engine {
     /// `STRATA_DIRECT_ROWS` and `STRATA_PRELOAD_PLE` decide.
     #[arg(long, value_name = "auto|ram|disk", value_parser = ["auto", "ram", "disk"])]
     ple_rows: Option<String>,
+    /// Compressed-row CLOCK cache budget in MiB for `per_layer_token_embd.weight` (`0` checks `STRATA_PLE_CACHE_MB` or disables).
+    #[arg(long, default_value_t = 0, value_name = "N")]
+    ple_cache_mib: usize,
     /// Host RAM left free for the OS, in MB. The cap is `total RAM - margin` and bounds memory the process owns
     /// (baked tensors, LoRA factors, `--cache-ram`); the mmapped model is evictable page cache and is not counted.
     #[arg(long, default_value_t = 512)]
@@ -562,6 +565,9 @@ struct CalibSetup {
     /// Where the n-gram table's rows are read from, as `--ple-rows` of the other commands.
     #[arg(long, value_name = "auto|ram|disk", value_parser = ["auto", "ram", "disk"])]
     ple_rows: Option<String>,
+    /// Compressed-row CLOCK cache budget in MiB for `per_layer_token_embd.weight` (`0` disables).
+    #[arg(long, value_name = "N")]
+    ple_cache_mib: Option<usize>,
     /// CPU threads for expert work, as `--threads` of the other commands.
     #[arg(long)]
     threads: Option<usize>,
@@ -609,6 +615,7 @@ impl CalibSetup {
         val("--v", self.v.clone());
         val("--kv-host", self.kv_host.clone());
         val("--ple-rows", self.ple_rows.clone());
+        val("--ple-cache-mib", self.ple_cache_mib.map(|n| n.to_string()));
         val("--threads", self.threads.map(|n| n.to_string()));
         val("--cache-ram", self.cache_ram.map(|n| n.to_string()));
         val("--ram-margin", self.ram_margin.map(|n| n.to_string()));
@@ -939,7 +946,7 @@ impl Engine {
         let g = Gguf::open_with_moe_options(path, rusting_strata::gguf::MoeOptions {
             arena: self.arena, arena_moves: self.arena_moves(path), pin: self.pin, pin_mode: self.pin_mode, prefill_cpu: self.prefill_cpu,
             cpu_frac: self.cpu_frac, host_share: self.host_share, no_fused: self.no_fused,
-            defer_preload, ple_rows: self.ple_rows(),
+            defer_preload, ple_rows: self.ple_rows(), ple_cache_mib: self.ple_cache_mib,
         })?;
         self.validate_streaming_model(&g)?;
         self.spark_think_prefix = if spark::arch(&g) == spark::ARCH11 {
@@ -1675,6 +1682,7 @@ impl Engine {
             kv_host: self.kv_host.clone(),
             ple: None, // `serve` sets `STRATA_PLE` before calibrating; `CalibSetup::args` does not emit `--ple`
             ple_rows: self.ple_rows.clone(),
+            ple_cache_mib: (self.ple_cache_mib != 0).then_some(self.ple_cache_mib),
             threads: self.threads,
             cache_ram: (self.cache_ram != 4096).then_some(self.cache_ram),
             ram_margin: (self.ram_margin != 512).then_some(self.ram_margin),

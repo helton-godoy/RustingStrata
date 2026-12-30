@@ -121,6 +121,8 @@ pub struct MoeOptions {
     pub defer_preload: bool,
     /// `--ple-rows`, kept with the open model. `None`: `STRATA_DIRECT_ROWS` and `STRATA_PRELOAD_PLE` decide.
     pub ple_rows: Option<PleRows>,
+    /// Compressed-row CLOCK cache budget in MiB for `per_layer_token_embd.weight` (`0` checks `STRATA_PLE_CACHE_MB` or disables).
+    pub ple_cache_mib: usize,
 }
 
 impl MoeOptions {

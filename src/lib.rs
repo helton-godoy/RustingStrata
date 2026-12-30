@@ -16,6 +16,7 @@ pub mod spark;
 pub mod gguf;
 pub mod quant;
 pub mod weights;
+pub mod io_uring_direct;
 pub mod ops;
 pub mod sampling;
 pub mod grammar;
