@@ -427,7 +427,8 @@ struct Inner {
     /// Subgroup vote in compute shaders (`attn_sel_cm`).
     vote: bool,
     /// Without cooperative matrices: run the tiled `attn_prefill_tile` (one KV-head tile shared by 32 query/head tasks)
-    /// when the device allows it. STRATA_VK_DP_OLD=1 keeps the older per-query `attn_prefill_dp`.
+    /// when the device allows it. STRATA_VK_DP_OLD=1 and `--kv-stream` keep the per-query `attn_prefill_dp` (since
+    /// `attn_prefill_tile` has no `PAGED` shader variant yet).
     dp_tile: bool,
     /// STRATA_VK_ATTN_DOTK=1 and this device can run it: prefill attention's QK^T goes through the hardware 4x8
     /// int8 dot products over the K cache's own codes, reused losslessly, so only Q adds noise. One kernel,
@@ -1055,7 +1056,8 @@ impl Vk {
         if drv.driver_id == vk::DriverId::AMD_PROPRIETARY && smem_limit == 32768 { smem_limit = 49152; }
         if let Ok(v) = std::env::var("STRATA_VK_SMEM_LIMIT") { smem_limit = v.parse().context("STRATA_VK_SMEM_LIMIT")?; }
         let dp_tile = !coop && limits.max_compute_work_group_invocations >= 1024 && smem_limit >= 33 << 10
-            && std::env::var_os("STRATA_VK_DP_OLD").is_none();
+            && std::env::var_os("STRATA_VK_DP_OLD").is_none()
+            && !crate::kv_stream::enabled();
         // Int8-dot QK prefill attention (STRATA_VK_ATTN_DOTK): one family gate, one kernel
         // (`attn_prefill_tile_dot`) whose K-mode algebra (q8/q4/q2/q5) is an early-return path off the KV_MODE
         // spec constant. Q is quantized per query row to int8 and the K cache's own codes feed the hardware 4x8

@@ -452,3 +452,73 @@ fn qsa_indexer_kernels_are_deterministic() {
     }
     assert_eq!(bad, 0, "qsa_pool diverged between identical dispatches in {bad} of 100 stress passes");
 }
+
+#[test]
+fn attn_prefill_m_paged_runs_when_dp_tile_enabled() {
+    let _gpu = common::gpu_lock();
+    if let Ok(bk) = std::env::var("STRATA_TEST_BACKEND") {
+        if bk != "vulkan" {
+            eprintln!("SKIP: STRATA_TEST_BACKEND={bk} (Vulkan dp_tile regression)");
+            return;
+        }
+    }
+    let prev_dp_old = std::env::var_os("STRATA_VK_DP_OLD");
+    let prev_kv_stream = std::env::var_os("STRATA_KV_STREAM");
+    let prev_kv_k = std::env::var_os("STRATA_KV_K");
+    let prev_kv_v = std::env::var_os("STRATA_KV_V");
+    // SAFETY: `_gpu` (`common::gpu_lock()`) serializes env mutation around Vulkan backend creation.
+    unsafe {
+        std::env::remove_var("STRATA_VK_DP_OLD");
+        std::env::remove_var("STRATA_KV_STREAM");
+        std::env::set_var("STRATA_KV_K", "q8");
+        std::env::set_var("STRATA_KV_V", "q8");
+    }
+    let vk_res = common::vk_new();
+    // SAFETY: `_gpu` is still held; restore all four env vars unconditionally before returning or asserting.
+    unsafe {
+        match prev_dp_old { Some(v) => std::env::set_var("STRATA_VK_DP_OLD", v), None => std::env::remove_var("STRATA_VK_DP_OLD") }
+        match prev_kv_stream { Some(v) => std::env::set_var("STRATA_KV_STREAM", v), None => std::env::remove_var("STRATA_KV_STREAM") }
+        match prev_kv_k { Some(v) => std::env::set_var("STRATA_KV_K", v), None => std::env::remove_var("STRATA_KV_K") }
+        match prev_kv_v { Some(v) => std::env::set_var("STRATA_KV_V", v), None => std::env::remove_var("STRATA_KV_V") }
+    }
+    let vk = match vk_res {
+        Ok(v) => v,
+        Err(e) => { eprintln!("SKIP: no Vulkan device: {e:#}"); return; }
+    };
+    let g: &dyn Backend = &vk;
+
+    let (hd, nkv, nh, page_size, n_pages, nt) = (64usize, 1usize, 2usize, 4usize, 2usize, 8usize);
+    let n_kv = n_pages * page_size;
+    let k_row = hd + hd / 16;
+    let scale = 1.0f32 / (hd as f32).sqrt();
+    let row_1 = q8_row(1, hd);
+    let row_2 = q8_row(2, hd);
+    assert_eq!(row_1.len(), k_row);
+    let cache_host: Vec<u8> = (0..n_kv).flat_map(|p| if p < page_size { row_1.iter() } else { row_2.iter() }.copied()).collect();
+    let pool_host: Vec<u8> = (0..page_size).flat_map(|_| row_1.iter().copied()).collect();
+    let ring_host: Vec<u8> = (0..page_size).flat_map(|_| row_2.iter().copied()).collect();
+    let table_host = [0i32, -1i32];
+    let q_host = vec![1.0f32; nt * nh * hd];
+    let step_host = [0i32];
+
+    let (kc, vc) = (up(g, &cache_host), up(g, &cache_host));
+    let (pool_k, pool_v, ring_k, ring_v, tableb) =
+        (up(g, &pool_host), up(g, &pool_host), up(g, &ring_host), up(g, &ring_host), up(g, &table_host));
+    let (qb, stepb) = (up(g, &q_host), up(g, &step_host));
+    let (out_c, out_p) = (g.zeros::<f32>(nt * nh * hd).unwrap(), g.zeros::<f32>(nt * nh * hd).unwrap());
+
+    g.attn_prefill_m(qb.addr(), kc.addr(), vc.addr(), 0, out_c.addr(), stepb.addr(), nt, nh, nkv, hd, scale, 0, 0, 0, 0)
+        .expect("contiguous attn_prefill_m should succeed when dp_tile is enabled");
+    g.attn_prefill_m_paged(qb.addr(), pool_k.addr(), pool_v.addr(), ring_k.addr(), ring_v.addr(), tableb.addr(),
+        0, out_p.addr(), stepb.addr(), nt, nh, nkv, hd, scale, page_size, 0, 0, 0, 0)
+        .expect("paged attn_prefill_m_paged should fall back to attn_prefill_dp without error when dp_tile is enabled");
+    g.sync().unwrap();
+
+    let got = down::<f32>(g, &out_p);
+    let want = down::<f32>(g, &out_c);
+    assert_eq!(got.len(), want.len());
+    for (i, (&a, &b)) in got.iter().zip(want.iter()).enumerate() {
+        assert!(a.is_finite() && b.is_finite(), "non-finite output at {i}: got={a}, want={b}");
+        assert!((a - b).abs() <= 5e-3, "idx {i}: dp_tile contiguous ({b}) vs paged dp ({a}) differed by {}", (a - b).abs());
+    }
+}

@@ -169,7 +169,21 @@ pub fn paged_backend_new() -> anyhow::Result<Box<dyn Backend>> {
         Ok("vulkan") | Err(_) => {}
         Ok(other) => anyhow::bail!("unknown STRATA_TEST_BACKEND={other}"),
     }
-    vk_new().map(|v| Box::new(v) as Box<dyn Backend>)
+    // `tests/kv_paged*` and `tests/gpu_model_paged.rs` compare `attn_prefill_m` against `attn_prefill_m_paged`
+    // asserting bit-exact / <1e-4 parity of the same arithmetic kernel (`attn_prefill_dp`), whereas
+    // `attn_prefill_tile` uses f16 shared tiles and has no `PAGED` variant yet; coop GPUs are unaffected (`coop == true`).
+    let prev_dp_old = std::env::var_os("STRATA_VK_DP_OLD");
+    if prev_dp_old.is_none() {
+        // SAFETY: `LOCK` serializes backend creation across test threads, matching `EnvVar` above.
+        unsafe { std::env::set_var("STRATA_VK_DP_OLD", "1"); }
+    }
+    let res = vk_new().map(|v| Box::new(v) as Box<dyn Backend>);
+    // SAFETY: `LOCK` is still held; restore the prior `STRATA_VK_DP_OLD` value unconditionally on Ok or Err.
+    match prev_dp_old {
+        Some(v) => unsafe { std::env::set_var("STRATA_VK_DP_OLD", v); }
+        None => unsafe { std::env::remove_var("STRATA_VK_DP_OLD"); }
+    }
+    res
 }
 
 /// `backends()` less the named ones, for tests of ops a backend does not have yet.
