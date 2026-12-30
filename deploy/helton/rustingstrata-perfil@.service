@@ -1,0 +1,14 @@
+[Unit]
+Description=RustingStrata 1.9.1 Helton com perfil %i
+ConditionPathIsMountPoint=/media/helton/arquivos
+
+[Service]
+Type=exec
+WorkingDirectory=/media/helton/arquivos/inference_engine/RustingStrata-1.9.1-Helton
+ExecCondition=/usr/bin/bash -c '! /usr/bin/systemctl --user --quiet is-active rustingstrata-swift.service llama-minicpm.service'
+ExecStartPre=/usr/bin/test -r /media/helton/arquivos/inference_engine/RustingStrata-1.9.1-Helton/deploy/helton/profiles/%i.preset
+ExecStart=/usr/bin/flock --nonblock %t/rustingstrata-perfil.lock %h/.local/lib/rustingstrata/1.9.1-helton.1/rustingstrata serve --addr 127.0.0.1:8080 --preset /media/helton/arquivos/inference_engine/RustingStrata-1.9.1-Helton/deploy/helton/profiles/%i.preset --models-dir %h/.local/share/rusting_strata/swift-fixo
+Environment=CUDA_DEVICE_ORDER=PCI_BUS_ID STRATA_NO_UPDATE_CHECK=1 STRATA_CUDA_PARALLEL_UPLOAD=0 STRATA_DIRECT_ROWS=0 STRATA_SNAP_MAX=4 STRATA_CUBIN_CACHE_DIR=%h/.cache/rusting_strata
+Environment=STRATA_MCP=%h/.local/share/rusting_strata/mcp.json
+TimeoutStopSec=300
+SendSIGKILL=no

@@ -1,0 +1,34 @@
+# OPCIONAL — TROCA DE QUALIDADE POR DESEMPENHO (LOSSY):
+# Igual ao swift-atual.preset, mas ativa `dense-requant = q5_0+head` para liberar
+# VRAM para mais especialistas residentes (~358 vs ~230) e elevar decode em ~15-23%
+# (~37 tok/s), ao custo mensurado de KLD médio ~0.042 nats e divergência top-1/top-5 vs lossless.
+# Use apenas quando velocidade de geração tiver prioridade sobre fidelidade exata dos pesos.
+model = /media/helton/arquivos/inference_engine/modelos/swift-iq4/Swift-Qwen4-35B-A3B-IQ4_XS-00001-of-00002.gguf
+alias = qwen4-swift-35b-a3b
+ctx = 49152
+kv = q8
+kv-stream = true
+kv-resident-mib = 128
+threads = 4
+parallel = 1
+chunk = 1024
+mtp = 1
+spec-type = suffix
+gpu = true
+backend = cuda
+device = 0
+vram-margin = 384
+pin-mode = physical-all
+ple-cache-mib = 256
+ram-margin = 512
+short = 32
+cache-ram = 1024
+max-tokens = 12288
+min-output-tokens = 3072
+thinking-budget = 2048
+preserve-thinking = true
+reasoning-effort = high
+prefill-cpu = true
+spec-ngram-size-m = 4
+spec-draft-n-max = 4
+dense-requant = q5_0+head

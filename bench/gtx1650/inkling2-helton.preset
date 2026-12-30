@@ -1,0 +1,9 @@
+# Adaptado do preset Inkling 2 da edição local 1.6.1.
+# Margem conservadora para a GTX 1650. O modelo alvo deve ser informado pelo usuário.
+gpu = true
+backend = cuda
+device = 0
+kv = q4
+ctx = 8192
+vram-margin = 384
+threads = 4
