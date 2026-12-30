@@ -1156,6 +1156,25 @@ pub fn device_uuids() -> Vec<Option<[u8; 16]>> {
     }).collect()
 }
 
+fn trim_context_limits(ctx: &CudaContext) {
+    let enabled = std::env::var_os("STRATA_CUDA_TRIM_STACK")
+        .map_or_else(|| ctx.total_mem().is_ok_and(|n| n <= 6 << 30), |v| v != "0");
+    let stack = std::env::var("STRATA_CUDA_STACK_BYTES").ok().and_then(|v| v.parse().ok()).unwrap_or(512);
+    if !enabled || stack == 0 { return; }
+    use sys::CUlimit::*;
+    let limits = [
+        ("stack", CU_LIMIT_STACK_SIZE, stack),
+        ("printf", CU_LIMIT_PRINTF_FIFO_SIZE, 64 << 10),
+        ("heap", CU_LIMIT_MALLOC_HEAP_SIZE, 1 << 20),
+    ];
+    for (name, limit, bytes) in limits {
+        match ctx.set_limit(limit, bytes).and_then(|_| ctx.get_limit(limit)) {
+            Ok(actual) => crate::detail!("CUDA context {name} limit: {actual} bytes"),
+            Err(e) => crate::detail!("CUDA context {name} limit unchanged: {e}"),
+        }
+    }
+}
+
 impl Gpu {
     pub fn new(device: usize) -> anyhow::Result<Gpu> {
         Self::with_kv_modes(device, kv_k_mode(), kv_v_mode())
@@ -1172,6 +1191,7 @@ impl Gpu {
             return Err(anyhow::anyhow!(if cfg!(windows) { "no NVIDIA driver (nvcuda.dll)" } else { "no NVIDIA driver (libcuda.so)" })).context("CUDA init");
         }
         let ctx = CudaContext::new(device).context("CUDA init")?;
+        trim_context_limits(&ctx);
         unsafe { ctx.disable_event_tracking() };
         let (maj, min) = ctx.compute_capability()?;
         // "CUDA init" so that `backend::open` falls back to Vulkan (naming this error) and the tests skip the backend.
@@ -2950,11 +2970,16 @@ impl Backend for Gpu {
     }
 
     fn deltanet(&self, y: u64, s: u64, beta: u64, g: u64, dt_bias: u64, a: u64, o: u64, nk: usize, nv: usize, interleave: bool, dk: usize, dv: usize, scale: f32, t: usize, ych: usize, snap: u64, nsnap: usize) -> anyhow::Result<()> {
+        self.deltanet_strided(y, s, beta, g, dt_bias, a, o, nk, nv, interleave, dk, dv, scale, t, ych, snap, nsnap, 1)
+    }
+    fn delta_snap_stride(&self) -> usize { crate::gpu_model::SNAP_STRIDE }
+    fn deltanet_strided(&self, y: u64, s: u64, beta: u64, g: u64, dt_bias: u64, a: u64, o: u64, nk: usize, nv: usize, interleave: bool, dk: usize, dv: usize, scale: f32, t: usize, ych: usize, snap: u64, nsnap: usize, snap_stride: usize) -> anyhow::Result<()> {
         let rows = 512 / dk.max(1);  // state rows per warp
         anyhow::ensure!(matches!(dk, 32 | 64 | 128 | 256) && dv % rows == 0, "deltanet: head dims {dk}/{dv} unsupported");
+        let stride = snap_stride.max(1) as i32;
         launch!(self, "deltanet_seq", cfg((nv as u32, dv.div_ceil(8 * rows) as u32), 256, 0),
             y, s, beta, g, o, nk as i32, nv as i32, interleave as i32, dk as i32, dv as i32, scale, t as i32, ych as i32, snap, nsnap as i32,
-            dt_bias, a, 0u64);
+            dt_bias, a, 0u64, stride);
         Ok(())
     }
 
@@ -2968,7 +2993,7 @@ impl Backend for Gpu {
         anyhow::ensure!(matches!(dk, 32 | 64 | 128 | 256) && dv % rows == 0, "deltanet: head dims {dk}/{dv} unsupported");
         let lc = LaunchConfig { grid_dim: (nv as u32, dv.div_ceil(8 * rows) as u32, states.len() as u32), block_dim: (256, 1, 1), shared_mem_bytes: 0 };
         launch!(self, "deltanet_seq", lc, y, 0u64, beta, g, o, nk as i32, nv as i32, interleave as i32, dk as i32, dv as i32, scale, 1i32, ych as i32, 0u64, 0i32,
-            0u64, 0u64, tab);
+            0u64, 0u64, tab, 1i32);
         Ok(())
     }
 

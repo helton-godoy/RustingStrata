@@ -195,6 +195,18 @@ impl HostExperts for ModelExperts {
     }
 }
 
+fn cpu_prefetch_for(fits_ram: bool, env: Option<&str>) -> bool {
+    match env {
+        Some("0") => false,
+        Some(_) => true,
+        None => !fits_ram,
+    }
+}
+
+fn cpu_prefetch_enabled() -> bool {
+    cpu_prefetch_for(crate::weights::fits_ram(), std::env::var("STRATA_CPU_PREFETCH").ok().as_deref())
+}
+
 pub struct CpuWorker {
     _mem: Buf,
     host: usize,
@@ -256,7 +268,7 @@ impl CpuWorker {
             .ok_or_else(|| anyhow::anyhow!("CpuWorker: n_layer overflow ({})", m.cfg.n_layer))?;
         let mp = m as *const Model as usize;
         let top = moe_layers.iter().copied().max().unwrap_or(0);
-        Self::spawn(gpu, m.cfg.n_expert_used, m.cfg.n_embd, moe_layers, max_layers, m.w.g.moe.pin, Box::new(move || -> Box<dyn HostExperts> {
+        Self::spawn(gpu, m.cfg.n_expert_used, m.cfg.n_embd, moe_layers, max_layers, m.w.g.moe.resolved_pin_mode(), Box::new(move || -> Box<dyn HostExperts> {
             let m = unsafe { &*(mp as *const Model<'static>) };
             let fused_enabled = !m.w.g.moe.no_fused;
             let fused = (0..=top).map(|il| fused_enabled && crate::cpu_moe::fused_experts_supported(m, il)).collect();
@@ -269,13 +281,13 @@ impl CpuWorker {
         -> anyhow::Result<CpuWorker> {
         let max_layers = moe_layers.iter().copied().max().and_then(|il| il.checked_add(1))
             .unwrap_or(0);
-        Self::spawn(gpu, k, n, moe_layers, max_layers, false, Box::new(move || Box::new(make()) as Box<dyn HostExperts>))
+        Self::spawn(gpu, k, n, moe_layers, max_layers, crate::gguf::PinMode::Off, Box::new(move || Box::new(make()) as Box<dyn HostExperts>))
     }
 
     // `dyn`, not generic: generic over the experts, this loop decoded Qwen4-35B-A3B on Vulkan (--mtp 0) at 54 instead
     // of 88 tok/s, and through `dyn` it matches the old Qwen-only loop. The cause is not known; A/B that case again
     // after changing the loop.
-    fn spawn(gpu: &dyn Backend, k: usize, n: usize, moe_layers: Vec<usize>, max_layers: usize, pin: bool, make: Box<dyn FnOnce() -> Box<dyn HostExperts> + Send>)
+    fn spawn(gpu: &dyn Backend, k: usize, n: usize, moe_layers: Vec<usize>, max_layers: usize, pin_mode: crate::gguf::PinMode, make: Box<dyn FnOnce() -> Box<dyn HostExperts> + Send>)
         -> anyhow::Result<CpuWorker> {
         validate_configured_layers(&moe_layers, max_layers)?;
         let layout = Mailbox::try_new(k, n)?;
@@ -332,14 +344,14 @@ impl CpuWorker {
         let delay = std::env::var("STRATA_TEST_WORKER_DELAY").ok().and_then(|v| v.parse::<u64>().ok()).map(Duration::from_millis);
         // The loop runs on a thread of its own pool, so the expert passes start on it at once and it takes part
         // in them instead of sleeping until a woken pool finishes (~12 us less per layer).
-        let pool = worker_pool("strata-experts", pin)?;
-        let thread = std::thread::Builder::new().name("strata-cpu-experts".into()).spawn(move || pool.install(move || {
+        let pool = worker_pool_mode("strata-experts", pin_mode)?;
+        let pre_on = cpu_prefetch_enabled();
+        let thread = std::thread::Builder::new().name("strata-cpu-experts".into()).spawn(move || {
+            // Spawn the madvise prefetch thread OUTSIDE `pool.install` so it inherits the host thread's full CPU
+            // mask instead of a pinned Rayon worker's single physical core.
+            let pre = pre_on.then(crate::weights::Prefetch::start);
+            pool.install(move || {
             let mut ex = make();
-            // Missed experts not in the page cache are read from the drive: reading all of a layer's ahead keeps
-            // the reads in flight together instead of one page fault at a time per compute thread.
-            // Not when the model fits in RAM (the preload keeps it in the page cache): the thread's madvise calls then
-            // only take CPU time from the expert threads, a core of the pinned pool (it inherits a pool thread's pin).
-            let pre = (!crate::weights::fits_ram()).then(crate::weights::Prefetch::start);
             let mut route_words = Vec::new();
             let mut selected = Vec::new();
             let mut hidden_words = vec![0; n.next_multiple_of(4)];
@@ -353,6 +365,7 @@ impl CpuWorker {
             };
             // Every forward raises the first MoE layer first: a newer seq there means the GPU started the next token.
             while let Ok((seq, ev_gen, active_layers)) = rx.recv() {
+                let _ = &pre;
                 let first_il = active_layers.first().copied().unwrap_or(0);
                 let first = active_layers.first().map_or(0, |&il| lay.layer_word_offset(il).expect("mailbox layer offset overflow"));
                 for (ord, &il) in active_layers.iter().enumerate() {
@@ -479,7 +492,8 @@ impl CpuWorker {
 
                 }
             }
-        }))?;
+            });
+        })?;
         let timeout = if gpu.moe_explicit_handoff() { wait_timeout() } else { Duration::MAX };
         let moe_sync = moe_sync_guard.0.take();
         Ok(CpuWorker {
@@ -675,14 +689,21 @@ fn wait_timeout() -> Duration {
 /// Wait for the GPU to raise `seq` in a layer's request word: returns the word then, or as soon as it or the skip
 /// word holds a newer seq (the GPU moved on without asking); None on `stop`. Spins for 2 ms, then naps 50 us a
 /// check, so a request the GPU never sends costs no core (#141).
-fn n_cores() -> usize { pin_cores(1).map_or(0, |_| (0..1024).take_while(|c| std::path::Path::new(&format!("/sys/devices/system/cpu/cpu{c}")).exists()).filter(|&c| first_sibling(c) == Some(c)).count()) }
-
-/// The pool of a CPU expert worker: as many threads as the calling thread's (`--threads`). `pin` (`--pin`): one a physical core
-/// but the first, which the calling thread, the one that drives the GPU, takes.
 pub(crate) fn worker_pool(name: &'static str, pin: bool) -> anyhow::Result<rayon::ThreadPool> {
+    let mode = if pin { crate::gguf::PinMode::DedicatedHost } else { crate::gguf::PinMode::Off };
+    worker_pool_mode(name, mode)
+}
+
+/// The pool of a CPU expert worker, pinned according to `pin_mode`.
+pub(crate) fn worker_pool_mode(name: &'static str, pin_mode: crate::gguf::PinMode) -> anyhow::Result<rayon::ThreadPool> {
     let mut threads = rayon::current_num_threads();
-    let cores = if pin { pin_cores(threads.min(n_cores().saturating_sub(1)).max(1)) } else { None };
-    if let Some(c) = &cores { threads = c.len(); pin_host(); }
+    let pin_plan = pin_cores_for_mode(pin_mode, threads);
+    let cores = pin_plan.as_ref().map(|(c, _)| c.clone());
+    if let Some((c, host_core0)) = &pin_plan {
+        threads = c.len();
+        if *host_core0 { pin_host(); }
+        crate::say!("cpu pin: {:?} -> workers {:?}{}", pin_mode, c, if *host_core0 { ", host pinned to core 0" } else { "" });
+    }
     Ok(rayon::ThreadPoolBuilder::new().num_threads(threads)
         .thread_name(move |i| format!("{name}-{i}"))
         .start_handler(move |i| if let Some(c) = cores.as_ref().and_then(|c| c.get(i)) { pin_to(*c) })
@@ -694,12 +715,67 @@ fn first_sibling(cpu: usize) -> Option<usize> {
         .trim().split([',', '-']).next()?.parse().ok()
 }
 
-/// One logical CPU on each physical core (the first of its SMT siblings) but the first core: `n` of them, from sysfs.
-fn pin_cores(n: usize) -> Option<Vec<usize>> {
-    if !cfg!(target_os = "linux") { return None; }
-    let cores: Vec<usize> = (0..1024).take_while(|c| std::path::Path::new(&format!("/sys/devices/system/cpu/cpu{c}")).exists())
-        .filter(|&c| first_sibling(c) == Some(c)).collect();
-    (cores.len() > n).then(|| cores[1..=n].to_vec())
+/// Per-logical-CPU `(cpu_id, primary_sibling, capacity_score)` ordered by `cpu_id`.
+fn linux_topology() -> Vec<(usize, usize, u64)> {
+    (0..1024).take_while(|c| std::path::Path::new(&format!("/sys/devices/system/cpu/cpu{c}")).exists())
+        .map(|c| {
+            let primary = first_sibling(c).unwrap_or(c);
+            let cap = std::fs::read_to_string(format!("/sys/devices/system/cpu/cpu{c}/cpu_capacity")).ok()
+                .and_then(|s| s.trim().parse::<u64>().ok())
+                .or_else(|| std::fs::read_to_string(format!("/sys/devices/system/cpu/cpu{c}/cpufreq/cpuinfo_max_freq")).ok()
+                    .and_then(|s| s.trim().parse::<u64>().ok()))
+                .unwrap_or(1024);
+            (c, primary, cap)
+        })
+        .collect()
+}
+
+pub fn select_pin_cores(topo: &[(usize, usize, u64)], mode: crate::gguf::PinMode, req_threads: usize) -> Option<(Vec<usize>, bool)> {
+    use crate::gguf::PinMode;
+    if mode == PinMode::Off || topo.is_empty() {
+        return None;
+    }
+    let primaries: Vec<(usize, u64)> = topo.iter().filter(|&&(c, prim, _)| c == prim).map(|&(c, _, cap)| (c, cap)).collect();
+    if primaries.is_empty() {
+        return None;
+    }
+    let req = req_threads.max(1);
+    match mode {
+        PinMode::Off => None,
+        PinMode::DedicatedHost => {
+            if primaries.len() <= 1 {
+                return None;
+            }
+            let take = req.min(primaries.len() - 1);
+            Some((primaries[1..=take].iter().map(|&(c, _)| c).collect(), true))
+        }
+        PinMode::PhysicalAll => {
+            let take = req.min(primaries.len());
+            Some((primaries[..take].iter().map(|&(c, _)| c).collect(), false))
+        }
+        PinMode::Pcores | PinMode::PcoresSmt => {
+            let max_cap = primaries.iter().map(|&(_, cap)| cap).max().unwrap_or(0);
+            let thresh = (max_cap * 9) / 10;
+            let p_primaries: Vec<usize> = primaries.iter().filter(|&&(_, cap)| cap >= thresh).map(|&(c, _)| c).collect();
+            let mut list = p_primaries.clone();
+            if mode == PinMode::PcoresSmt {
+                for &(c, prim, _) in topo {
+                    if c != prim && p_primaries.contains(&prim) {
+                        list.push(c);
+                    }
+                }
+            }
+            let take = req.min(list.len());
+            (take > 0).then(|| (list[..take].to_vec(), false))
+        }
+    }
+}
+
+fn pin_cores_for_mode(mode: crate::gguf::PinMode, req_threads: usize) -> Option<(Vec<usize>, bool)> {
+    if !cfg!(target_os = "linux") {
+        return None;
+    }
+    select_pin_cores(&linux_topology(), mode, req_threads)
 }
 
 fn set_affinity(cpus: &[usize]) {
@@ -1053,5 +1129,30 @@ mod tests {
         let too_many: Vec<usize> = (0..MAX_CONFIGURED_LAYERS).collect();
         assert!(validate_configured_layers(&too_many, MAX_CONFIGURED_LAYERS + 1).is_err(), "65535 layers rejected");
         assert!(validate_configured_layers(&too_many[..MAX_CONFIGURED_LAYERS - 1], MAX_CONFIGURED_LAYERS + 1).is_ok());
+    }
+
+    #[test]
+    fn pin_mode_selects_tiger_lake_and_hybrid_cores_cleanly() {
+        use crate::gguf::PinMode;
+        // Uniform 4-core SMT CPU (i5-11300H style: primaries 0..3, SMT 4..7)
+        let tgl = vec![(0, 0, 1024), (1, 1, 1024), (2, 2, 1024), (3, 3, 1024), (4, 0, 1024), (5, 1, 1024), (6, 2, 1024), (7, 3, 1024)];
+        assert_eq!(select_pin_cores(&tgl, PinMode::Off, 4), None);
+        assert_eq!(select_pin_cores(&tgl, PinMode::DedicatedHost, 4), Some((vec![1, 2, 3], true)));
+        assert_eq!(select_pin_cores(&tgl, PinMode::PhysicalAll, 4), Some((vec![0, 1, 2, 3], false)));
+        assert_eq!(select_pin_cores(&tgl, PinMode::Pcores, 4), Some((vec![0, 1, 2, 3], false)));
+        assert_eq!(select_pin_cores(&tgl, PinMode::PcoresSmt, 6), Some((vec![0, 1, 2, 3, 4, 5], false)));
+
+        // Hybrid 2P+2E topology (E-cores at capacity 512)
+        let hyb = vec![(0, 0, 1024), (1, 0, 1024), (2, 2, 1024), (3, 2, 1024), (4, 4, 512), (5, 5, 512)];
+        assert_eq!(select_pin_cores(&hyb, PinMode::Pcores, 4), Some((vec![0, 2], false)));
+        assert_eq!(select_pin_cores(&hyb, PinMode::PcoresSmt, 4), Some((vec![0, 2, 1, 3], false)));
+    }
+
+    #[test]
+    fn cpu_prefetch_policy_respects_fits_ram_and_override() {
+        assert!(cpu_prefetch_for(false, None));
+        assert!(!cpu_prefetch_for(true, None));
+        assert!(!cpu_prefetch_for(false, Some("0")));
+        assert!(cpu_prefetch_for(true, Some("1")));
     }
 }

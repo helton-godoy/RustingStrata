@@ -62,6 +62,47 @@ pub enum PleRows {
     Disk,
 }
 
+/// CPU pinning strategy for expert workers and GPU driver thread on Linux.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum PinMode {
+    #[default]
+    Off,
+    /// Pin workers across all physical cores (0..N) without dedicating core 0 to the GPU host thread.
+    PhysicalAll,
+    /// Reserve physical core 0 (+ SMT siblings) for the GPU host thread and pin workers to cores 1..N (`--pin`).
+    DedicatedHost,
+    /// Pin workers across P-core primaries only (auto-detects highest capacity cores on hybrid CPUs).
+    Pcores,
+    /// Pin workers across P-core primaries first, then their SMT siblings.
+    PcoresSmt,
+}
+
+impl std::str::FromStr for PinMode {
+    type Err = anyhow::Error;
+    fn from_str(s: &str) -> anyhow::Result<Self> {
+        match s.trim() {
+            "off" => Ok(Self::Off),
+            "physical-all" => Ok(Self::PhysicalAll),
+            "dedicated-host" => Ok(Self::DedicatedHost),
+            "pcores" => Ok(Self::Pcores),
+            "pcores-smt" => Ok(Self::PcoresSmt),
+            other => anyhow::bail!("--pin-mode must be off, physical-all, dedicated-host, pcores, or pcores-smt (got {other:?})"),
+        }
+    }
+}
+
+impl PinMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::PhysicalAll => "physical-all",
+            Self::DedicatedHost => "dedicated-host",
+            Self::Pcores => "pcores",
+            Self::PcoresSmt => "pcores-smt",
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default)]
 pub struct MoeOptions {
     pub arena: bool,
@@ -70,6 +111,7 @@ pub struct MoeOptions {
     /// the file stays mapped.
     pub arena_moves: bool,
     pub pin: bool,
+    pub pin_mode: Option<PinMode>,
     pub prefill_cpu: bool,
     pub cpu_frac: Option<f64>,
     pub host_share: i32,
@@ -79,6 +121,12 @@ pub struct MoeOptions {
     pub defer_preload: bool,
     /// `--ple-rows`, kept with the open model. `None`: `STRATA_DIRECT_ROWS` and `STRATA_PRELOAD_PLE` decide.
     pub ple_rows: Option<PleRows>,
+}
+
+impl MoeOptions {
+    pub fn resolved_pin_mode(self) -> PinMode {
+        self.pin_mode.unwrap_or(if self.pin { PinMode::DedicatedHost } else { PinMode::Off })
+    }
 }
 
 pub struct Gguf {
@@ -269,12 +317,28 @@ impl Gguf {
             }
         }
         g.add_ple(path, ple)?;
+        if let Some(t) = g.tensors.get(PLE_TENSOR) {
+            let (m, data_off) = &g.files[t.file];
+            if let Ok(ty) = GgmlType::from_u32(t.ty) {
+                let n = ty.row_bytes(t.dims.first().copied().unwrap_or(0)) * t.dims.iter().skip(1).product::<u64>() as usize;
+                let base = m.0.as_ptr() as usize + *data_off + t.offset as usize;
+                crate::weights::no_hugepage(base, n);
+            }
+        }
         let defer = cfg!(target_os = "linux") && moe.defer_preload;
         if let Some(m) = g.ple_file() {
             if defer {
                 g.preloads.lock().unwrap_or_else(|e| e.into_inner()).deferred_ple = Some((m.1.clone(), m.0.len()));
             } else {
                 g.ple_preload = preload_ple_page_cache(&m.1, m.0.len(), moe.ple_rows);
+            }
+        }
+        #[cfg(target_os = "linux")]
+        if crate::weights::fits_ram() || std::env::var_os("STRATA_HUGEPAGE").is_some() {
+            for &(_, start, len) in &g.expert_ranges() {
+                if len >= (2 << 20) {
+                    crate::weights::hugepage(start, len);
+                }
             }
         }
         // What a prompt streams, pinned so memory pressure cannot reclaim it. After `add_ple`, but the n-gram table,

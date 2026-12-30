@@ -106,6 +106,9 @@ struct Engine {
     /// Pin CPU expert workers to physical cores and reserve the first core for the GPU driver thread (Linux).
     #[arg(long)]
     pin: bool,
+    /// CPU pinning topology mode: off, physical-all, dedicated-host, pcores, or pcores-smt (`--pin` aliases dedicated-host).
+    #[arg(long, value_name = "MODE")]
+    pin_mode: Option<rusting_strata::gguf::PinMode>,
     /// Compute some experts missing from VRAM on the CPU during prompt prefill. Can change prompt numerics.
     #[arg(long)]
     prefill_cpu: bool,
@@ -231,6 +234,9 @@ struct Engine {
     /// repeat exactly.
     #[arg(long)]
     fixed_experts: bool,
+    /// Initialize GPU expert placement from a read-only STRP v1 ranking.
+    #[arg(long, value_name = "PATH", conflicts_with = "fixed_experts")]
+    strp_profile: Option<PathBuf>,
     /// Decode faster on a card that holds few experts by not running some of them: an expert outside VRAM that a token
     /// ranks at R or lower among its picks (0-based, by routed weight; in a verify window, every token that picked
     /// it) is neither read nor computed, and its weight is dropped. Experts in VRAM and prompts are unchanged, but the
@@ -574,6 +580,9 @@ struct CalibSetup {
     /// As `--pin` of the other commands.
     #[arg(long)]
     pin: bool,
+    /// CPU pinning topology mode: off, physical-all, dedicated-host, pcores, or pcores-smt (`--pin` aliases dedicated-host).
+    #[arg(long, value_name = "MODE")]
+    pin_mode: Option<rusting_strata::gguf::PinMode>,
     /// As `--prefill-cpu` of the other commands.
     #[arg(long)]
     prefill_cpu: bool,
@@ -606,6 +615,7 @@ impl CalibSetup {
         val("--max-ram", self.max_ram.map(|n| n.to_string()));
         val("--cpu-frac", self.cpu_frac.map(|n| n.to_string()));
         val("--host-share", self.host_share.map(|n| n.to_string()));
+        val("--pin-mode", self.pin_mode.map(|m| m.as_str().to_string()));
         for (flag, on) in [("--arena", self.arena), ("--pin", self.pin), ("--prefill-cpu", self.prefill_cpu)] {
             if on { a.push(flag.to_string()); }
         }
@@ -927,7 +937,7 @@ impl Engine {
     fn open_model_with_defer(&mut self, path: &Path, defer_preload: bool) -> anyhow::Result<Gguf> {
         self.validate_streaming_cli()?;
         let g = Gguf::open_with_moe_options(path, rusting_strata::gguf::MoeOptions {
-            arena: self.arena, arena_moves: self.arena_moves(path), pin: self.pin, prefill_cpu: self.prefill_cpu,
+            arena: self.arena, arena_moves: self.arena_moves(path), pin: self.pin, pin_mode: self.pin_mode, prefill_cpu: self.prefill_cpu,
             cpu_frac: self.cpu_frac, host_share: self.host_share, no_fused: self.no_fused,
             defer_preload, ple_rows: self.ple_rows(),
         })?;
@@ -1303,7 +1313,6 @@ impl Engine {
         }
         if self.llama_numerics { unsafe { std::env::set_var("STRATA_LLAMA_NUMERICS", "1") } }  // read by Gpu::new
         rusting_strata::host_attn::set_kv_host(self.kv_host.as_deref());
-        set_kv_env_for(&self.kv, self.k.as_deref(), self.v.as_deref())?;  // read by Gpu::new and Vk::new
         if self.kv_stream || self.kv_resident_mib > 0 || self.kv_resident_mib_decode > 0 || self.kv_stream_mtp {
             set_kv_stream_env(true, self.kv_resident_mib, self.kv_resident_mib_decode, self.kv_stream_mtp);  // omitted flags leave STRATA_KV_STREAM* from the environment intact
         }
@@ -1457,12 +1466,23 @@ impl Engine {
         } else {
             None
         };
+        let strp_path = self.strp_profile.clone()
+            .or_else(|| std::env::var_os("STRATA_STRP_PROFILE").filter(|p| !p.is_empty()).map(PathBuf::from));
+        anyhow::ensure!(strp_path.is_none() || std::env::var_os("STRATA_FIXED_EXPERTS").is_none(), "--strp-profile conflicts with fixed expert placement");
+        anyhow::ensure!(self.rpc.is_empty() || strp_path.is_none(), "STRP placement requires local layers");
+        let strp = strp_path.as_deref().map(|path| {
+            anyhow::ensure!(m.cfg.is_moe(), "--strp-profile requires a model with routed experts");
+            let scores = rusting_strata::expert_cache::load_strp_profile(path, m.cfg.n_layer, m.cfg.n_expert)?;
+            say!("STRP expert profile: {}", path.display());
+            Ok::<_, anyhow::Error>(scores)
+        }).transpose()?;
+        let load_opts = rusting_strata::gpu_model::GpuLoadOptions { strp: strp.as_deref() };
         let mut bk = Some(bk);
         let mut g = if let Some(res) = self.resident_layers {
             self.load_streaming(m, bk.take().unwrap(), margins[0], k, res, stream_cfg.unwrap_or_default())?
         } else {
             loop {
-                match GpuModel::load_split_from(m, bk.take().unwrap(), self.ctx, self.chunk(), &margins, split.as_deref(), k, ns, auto, start) {
+                match GpuModel::load_split_with(m, bk.take().unwrap(), self.ctx, self.chunk(), &margins, split.as_deref(), k, ns, auto, start, load_opts) {
                     // The prefill scratch grows with the chunk: when the default or calibrated chunk runs VRAM out or
                     // leaves it under the margin, halve it (down to 512) and load again on freshly opened devices.
                     Err(e) if auto_chunk && vram_short(&e) => {
@@ -1661,6 +1681,7 @@ impl Engine {
             max_ram: (self.max_ram != 0).then_some(self.max_ram),
             arena: self.arena,
             pin: self.pin,
+            pin_mode: self.pin_mode,
             prefill_cpu: self.prefill_cpu,
             cpu_frac: self.cpu_frac,
             host_share: (self.host_share != 0).then_some(self.host_share),

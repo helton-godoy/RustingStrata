@@ -138,6 +138,12 @@ pub use dense_stream::{
     OptimizedPlacement, PlacementEvaluation, WeightStreamConfig, WeightStreamMode,
 };
 use dense_stream::DenseStream;
+
+/// Optional overrides passed into `GpuModel::load_split_with`.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct GpuLoadOptions<'a> {
+    pub strp: Option<&'a [f32]>,
+}
 #[cfg(test)]
 use dense_stream::StreamFault;
 
@@ -1565,6 +1571,10 @@ impl<'a> GpuModel<'a> {
 
     /// `load_split_auto` of the layers `start..` only (the ones before run on `--rpc` workers).
     pub fn load_split_from(m: &'a Model<'a>, gpus: Vec<Box<dyn Backend>>, ctx: usize, chunk: usize, vram_margin: &[usize], split: Option<&[f64]>, k: usize, ns: usize, auto: Option<(usize, usize)>, start: usize) -> anyhow::Result<GpuModel<'a>> {
+        Self::load_split_with(m, gpus, ctx, chunk, vram_margin, split, k, ns, auto, start, GpuLoadOptions::default())
+    }
+
+    pub fn load_split_with(m: &'a Model<'a>, gpus: Vec<Box<dyn Backend>>, ctx: usize, chunk: usize, vram_margin: &[usize], split: Option<&[f64]>, k: usize, ns: usize, auto: Option<(usize, usize)>, start: usize, opts: GpuLoadOptions<'_>) -> anyhow::Result<GpuModel<'a>> {
         ensure!(vram_margin.len() == gpus.len(), "{} VRAM margin(s) for {} device(s)", vram_margin.len(), gpus.len());
         ensure!(split.is_none_or(|s| s.len() == gpus.len()), "{} layer share(s) for {} device(s)", split.map_or(0, |s| s.len()), gpus.len());
         let n = m.cfg.n_layer;
@@ -1572,7 +1582,7 @@ impl<'a> GpuModel<'a> {
             let g = gpus.into_iter().next().unwrap();
             let margin = vram_margin[0];
             let (kk, nn) = if ns > 1 { (0, ns) } else { (k, 1) };
-            return Self::load_part(m, g, ctx, chunk, margin, kk, start..n, nn, auto);
+            return Self::load_part_with(m, g, ctx, chunk, margin, kk, start..n, nn, auto, std::env::var_os("STRATA_SPEC_SNAP").is_some(), opts);
         }
         let rates = gpus.iter().map(|g| copy_rate(g.as_ref())).collect::<anyhow::Result<Vec<_>>>()?;
         let free = gpus.iter().map(|g| Ok(g.mem_info()?.0 as f64)).collect::<anyhow::Result<Vec<_>>>()?;
@@ -1591,7 +1601,7 @@ impl<'a> GpuModel<'a> {
             ensure!(!r.is_empty(), "device {i} gets no layers ({:.0}% of {n}, free VRAM {:.0} MB; see --split)", 100.0 * share[i] / total, free[i] / 1048576.0);
             ensure!(ple.iter().all(|il| r.contains(il)) || !ple.iter().any(|il| r.contains(il)), "the PLE layers would be split across devices");
             crate::say!("{} ({}): layers {}..{}, host-to-VRAM copy {:.0} MB/s", gpu.device(), gpu.name(), r.start, r.end, rates[i]);
-            parts.push(Self::load_part(m, gpu, ctx, chunk, vram_margin[i], k, r, ns, auto)?);
+            parts.push(Self::load_part_with(m, gpu, ctx, chunk, vram_margin[i], k, r, ns, auto, std::env::var_os("STRATA_SPEC_SNAP").is_some(), opts)?);
         }
         if auto.is_some() {
             // A part without its arena sized its prefill buffers for its fixed chunk, so it cannot grow with the
@@ -1625,11 +1635,16 @@ impl<'a> GpuModel<'a> {
     /// `load_part` with the verify snapshots of n-gram drafts on or off (`snap`) instead of `STRATA_SPEC_SNAP`.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn load_part_snap(m: &'a Model<'a>, gpu: Box<dyn Backend>, ctx: usize, chunk: usize, vram_margin: usize, k: usize, range: std::ops::Range<usize>, ns: usize, auto: Option<(usize, usize)>, snap: bool) -> anyhow::Result<GpuModel<'a>> {
-        Self::load_part_with_placement(m, gpu, ctx, chunk, vram_margin, k, range, ns, auto, snap, None, None)
+        Self::load_part_with(m, gpu, ctx, chunk, vram_margin, k, range, ns, auto, snap, GpuLoadOptions::default())
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn load_part_with_placement(m: &'a Model<'a>, gpu: Box<dyn Backend>, ctx: usize, chunk: usize, vram_margin: usize, k: usize, range: std::ops::Range<usize>, ns: usize, auto: Option<(usize, usize)>, snap: bool, stream_spec: Option<(DensePlacementPlan, WeightStreamConfig)>, host_cap: Option<u64>) -> anyhow::Result<GpuModel<'a>> {
+    fn load_part_with(m: &'a Model<'a>, gpu: Box<dyn Backend>, ctx: usize, chunk: usize, vram_margin: usize, k: usize, range: std::ops::Range<usize>, ns: usize, auto: Option<(usize, usize)>, snap: bool, opts: GpuLoadOptions<'_>) -> anyhow::Result<GpuModel<'a>> {
+        Self::load_part_with_placement(m, gpu, ctx, chunk, vram_margin, k, range, ns, auto, snap, None, None, opts)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn load_part_with_placement(m: &'a Model<'a>, gpu: Box<dyn Backend>, ctx: usize, chunk: usize, vram_margin: usize, k: usize, range: std::ops::Range<usize>, ns: usize, auto: Option<(usize, usize)>, snap: bool, stream_spec: Option<(DensePlacementPlan, WeightStreamConfig)>, host_cap: Option<u64>, opts: GpuLoadOptions<'_>) -> anyhow::Result<GpuModel<'a>> {
         let stream_resident = stream_spec.as_ref().map(|(plan, _)| plan.fully_resident_layer_count(m));
         let placement_guard = stream_spec.as_ref().map(|(plan, _)| plan.clone());
         ensure!((1..=255).contains(&ns), "--parallel {ns}: 1 to 255 slots");
@@ -1866,10 +1881,14 @@ impl<'a> GpuModel<'a> {
         if paged_kv && head_paged { kv_pl.push(Some(n_pl)); }
         // The draft head goes with the last layers (a split model's last part): it reads their hidden rows.
         let mtp = k > 0 && c.n_nextn > 0 && range.end == c.n_layer;
+        let snap_cap = std::env::var("STRATA_SNAP_MAX")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .map_or(SNAP_MAX, |v| v.clamp(1, SNAP_MAX));
         let nsnap = if k > 0 {
             k.min(SNAP_MAX)
         } else if snap {
-            SNAP_MAX.min(gpu.verify_rows() - 1)
+            snap_cap.min(gpu.verify_rows() - 1)
         } else {
             0
         };
@@ -2409,7 +2428,7 @@ impl<'a> GpuModel<'a> {
         }
         if arena_fits && !no_ram {
             match { let _strict = crate::backend::strict_margin(); gpu.zeros::<u8>(arena_bytes) } {
-                Ok(a) => match ExpertCache::new_in(m, &*gpu, 0, vram_margin, cache_range.clone(), Some((&a, ((a.addr() + a.len() as u64 - pf_slab_rest as u64) & !15).saturating_sub(a.addr()) as usize))) {
+                Ok(a) => match ExpertCache::new_with_addressing_and_profile(m, &*gpu, 0, vram_margin, cache_range.clone(), Some((&a, ((a.addr() + a.len() as u64 - pf_slab_rest as u64) & !15).saturating_sub(a.addr()) as usize)), crate::expert_cache::ExpertAddressing::Contiguous, opts.strp) {
                     Ok(mut c) => {
                         c.uncap();
                         if !in_place && evict > 0 && evict < want {
@@ -2671,7 +2690,7 @@ impl<'a> GpuModel<'a> {
                 }
             }
             let _strict = crate::backend::strict_margin();
-            pin_guard.cache = Some(ExpertCache::new_with_addressing(m, &*gpu, budget, vram_margin, range.start..range.end + (mtp && c.eagle3.is_none()) as usize, None, addressing)?);
+            pin_guard.cache = Some(ExpertCache::new_with_addressing_and_profile(m, &*gpu, budget, vram_margin, range.start..range.end + (mtp && c.eagle3.is_none()) as usize, None, addressing, opts.strp)?);
         }
         if let Some(ca) = &pin_guard.cache {
             let res = ca.budget_reservation(0)?;

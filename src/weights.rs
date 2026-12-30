@@ -1357,8 +1357,22 @@ pub fn random_access(b: &[u8]) {
 
 /// `random_access` whether or not the model fits in RAM (a table `fits_ram` does not count).
 pub fn random_access_always(b: &[u8]) {
-    let (a, e) = ((b.as_ptr() as usize + 4095) & !4095, (b.as_ptr() as usize + b.len()) & !4095);
-    if e > a { madvise(a, e - a, 1); }
+    advise_page_range(b.as_ptr() as usize, b.len(), 1);
+}
+
+fn advise_page_range(p: usize, n: usize, advice: i32) {
+    let (a, e) = ((p + 4095) & !4095, (p + n) & !4095);
+    if e > a { madvise(a, e - a, advice); }
+}
+
+/// Hint transparent huge pages (`MADV_HUGEPAGE = 14`) on contiguous sequentially streamed weights (`>= 2 MiB`).
+pub fn hugepage(p: usize, n: usize) {
+    advise_page_range(p, n, 14);
+}
+
+/// Prevent THP 2 MiB fault amplification (`MADV_NOHUGEPAGE = 15`) on sparse random-access tables (e.g. `per_layer_token_embd`).
+pub fn no_hugepage(p: usize, n: usize) {
+    advise_page_range(p, n, 15);
 }
 
 /// `cold` for weights a VRAM copy now serves: MADV_PAGEOUT drops the pages from the page cache too, so a model
