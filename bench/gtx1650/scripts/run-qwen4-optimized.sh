@@ -27,6 +27,8 @@
 #       --no-auto-long-ctx ou --kv explícito for informado.
 #   * Perfis de trabalho, calibração, agente e validação:
 #       --coding, --coding-quality (--opencode), --ctx-24k, --ctx-32k,
+#       --coding-q5-32k (velocidade de código no IQ2_S),
+#       --max-context (--ctx-256k, Swift IQ2_S + KV q2),
 #       --low-ram, --calibrate-coding, --calibrate-quick, --swift, --ud,
 #       além dos modos: serve, agent, calibrate, calibrate spec, bench,
 #       sweep, probe, tune, check, build, chat, generate, score, info.
@@ -40,7 +42,7 @@
 set -Eeuo pipefail
 IFS=$'\n\t'
 
-VERSION="2.0 (2026-12-18)"
+VERSION="2.1 (2026-12-29)"
 
 # =============================================================================
 # 1. Caminhos, detecção de overrides explícitos e configuração principal
@@ -75,6 +77,7 @@ ENV_KV_BCACHE_SET=0;   [[ "${KV_BLOCK_CACHE_MIB+set}" == "set" && -n "${KV_BLOCK
 ENV_CHUNK_SET=0;       [[ "${CHUNK+set}" == "set" && -n "${CHUNK:-}" ]] && ENV_CHUNK_SET=1
 ENV_MTP_SET=0;         [[ "${MTP+set}" == "set" && -n "${MTP:-}" ]] && ENV_MTP_SET=1
 ENV_SPEC_TYPE_SET=0;   [[ "${SPEC_TYPE+set}" == "set" && -n "${SPEC_TYPE:-}" ]] && ENV_SPEC_TYPE_SET=1
+ENV_PREFILL_CPU_SET=0; [[ "${PREFILL_CPU+set}" == "set" ]] && ENV_PREFILL_CPU_SET=1
 
 # Binários e utilitários do repositório.
 BIN="${BIN:-$ROOT/target/release/rustingstrata}"
@@ -437,12 +440,15 @@ Perfis de trabalho e contexto (combináveis; flags explícitas sempre vencem):
   (ou --opencode)         --cache-ram 2048, --max-tokens 12288, --min-output-tokens 3072,
                           --thinking-budget 2048, --reasoning-effort high,
                           --preserve-thinking=true)
+  --coding-q5-32k         Swift IQ2_S: perfil calibrado de código, ctx=32768, KV q5, chunk 1024, MTP 0
   --agent-serve           Perfil contínuo no serve (--max-tokens 12288 --min-output-tokens 3072
                           --thinking-budget 2048 --parallel 1 --alias qwen4-devops-ptbr
                           --cache-ram 2048 --reasoning-effort high --preserve-thinking=true)
   --long-ctx              KV em RAM (STRATA_KV_HOST=all), --kv f16, --kv-block-cache-mib 64
   --ctx-24k               Define --ctx 24576 + --long-ctx
   --ctx-32k               Define --ctx 32768 + --long-ctx (teto prático em 32 GiB RAM)
+  --max-context           Swift IQ2_S: perfil medido em 262144 tokens com KV q2, chunk 1024 e MTP 0
+  --ctx-256k              Alias de --max-context
   --no-auto-long-ctx      Desativa a promoção automática para --long-ctx quando CTX > 16384
   --calibrated            CHUNK/MTP/SHORT/THREADS=auto (aplica valores calibrados)
   --quality               REQUANT=off e KV=q8 (ou f16 se combinado com --long-ctx)
@@ -562,9 +568,12 @@ KV_BCACHE_EXPLICIT="$ENV_KV_BCACHE_SET"
 CHUNK_EXPLICIT="$ENV_CHUNK_SET"
 MTP_EXPLICIT="$ENV_MTP_SET"
 SPEC_TYPE_EXPLICIT="$ENV_SPEC_TYPE_SET"
+PREFILL_CPU_EXPLICIT="$ENV_PREFILL_CPU_SET"
 
 PROFILE_CODING=0
 PROFILE_CODING_QUALITY=0
+PROFILE_CODING_Q5=0
+PROFILE_MAX_CONTEXT=0
 PROFILE_QUALITY=0
 PROFILE_FAST=0
 PROFILE_LOW_RAM=0
@@ -618,6 +627,11 @@ while [[ $# -gt 0 ]]; do
       PROFILE_CODING=1
       shift
       ;;
+    --coding-q5-32k|--coding-fast)
+      PROFILE_CODING=1
+      PROFILE_CODING_Q5=1
+      shift
+      ;;
     --coding-quality|--opencode)
       PROFILE_CODING_QUALITY=1
       shift
@@ -630,6 +644,10 @@ while [[ $# -gt 0 ]]; do
     --ctx-32k)
       CTX="32768"; CTX_EXPLICIT=1
       LONG_CTX=1; LONG_CTX_EXPLICIT=1
+      shift
+      ;;
+    --max-context|--ctx-256k)
+      PROFILE_MAX_CONTEXT=1
       shift
       ;;
     --calibrated)
@@ -1009,10 +1027,10 @@ while [[ $# -gt 0 ]]; do
       OPEN=1; shift
       ;;
     --prefill-cpu)
-      PREFILL_CPU=1; shift
+      PREFILL_CPU=1; PREFILL_CPU_EXPLICIT=1; shift
       ;;
     --no-prefill-cpu)
-      PREFILL_CPU=0; shift
+      PREFILL_CPU=0; PREFILL_CPU_EXPLICIT=1; shift
       ;;
     --host)
       [[ $# -ge 2 ]] || die "--host exige um valor"
@@ -1088,7 +1106,36 @@ case "$MODE" in
   *) die "modo inválido: $MODE" ;;
 esac
 
+if [[ "$PROFILE_CODING_Q5" -eq 1 && "$PROFILE_MAX_CONTEXT" -eq 1 ]]; then
+  die "escolha um perfil: --coding-q5-32k prioriza latência; --max-context prioriza janela de 256k"
+fi
+
 # Perfis de trabalho e código.
+if [[ "$PROFILE_CODING_Q5" -eq 1 ]]; then
+  # Perfil calibrado em Swift Qwen4 IQ2_S para código com menor latência.
+  if [[ "$CTX_EXPLICIT" -eq 0 ]]; then CTX="32768"; fi
+  if [[ "$KV_EXPLICIT" -eq 0 ]]; then KV="q5"; KV_EXPLICIT=1; fi
+  if [[ "$CHUNK_EXPLICIT" -eq 0 ]]; then CHUNK="1024"; CHUNK_EXPLICIT=1; fi
+  if [[ "$MTP_EXPLICIT" -eq 0 ]]; then MTP="0"; MTP_EXPLICIT=1; fi
+  if [[ "$SPEC_TYPE_EXPLICIT" -eq 0 ]]; then SPEC_TYPE="none"; SPEC_TYPE_EXPLICIT=1; fi
+  if [[ "$LONG_CTX_EXPLICIT" -eq 0 ]]; then LONG_CTX=0; LONG_CTX_EXPLICIT=1; fi
+  if [[ "$REQUANT_EXPLICIT" -eq 0 ]]; then REQUANT=""; fi
+  if [[ "$PREFILL_CPU_EXPLICIT" -eq 0 ]]; then PREFILL_CPU=0; fi
+fi
+
+if [[ "$PROFILE_MAX_CONTEXT" -eq 1 ]]; then
+  # Perfil já calibrado em Swift Qwen4 IQ2_S, GTX 1650 sm_75, com 384 MiB de margem.
+  # Os valores explícitos do usuário continuam vencendo o perfil.
+  if [[ "$CTX_EXPLICIT" -eq 0 ]]; then CTX="262144"; fi
+  if [[ "$KV_EXPLICIT" -eq 0 ]]; then KV="q2"; KV_EXPLICIT=1; fi
+  if [[ "$CHUNK_EXPLICIT" -eq 0 ]]; then CHUNK="1024"; CHUNK_EXPLICIT=1; fi
+  if [[ "$MTP_EXPLICIT" -eq 0 ]]; then MTP="0"; MTP_EXPLICIT=1; fi
+  if [[ "$SPEC_TYPE_EXPLICIT" -eq 0 ]]; then SPEC_TYPE="none"; SPEC_TYPE_EXPLICIT=1; fi
+  if [[ "$LONG_CTX_EXPLICIT" -eq 0 ]]; then LONG_CTX=0; LONG_CTX_EXPLICIT=1; fi
+  if [[ "$REQUANT_EXPLICIT" -eq 0 ]]; then REQUANT=""; fi
+  if [[ "$PREFILL_CPU_EXPLICIT" -eq 0 ]]; then PREFILL_CPU=0; fi
+fi
+
 if [[ "$PROFILE_CODING" -eq 1 ]]; then
   if [[ "$MODE" == "calibrate" ]]; then
     PROFILE_CAL_CODING=1
@@ -1253,6 +1300,8 @@ ACTIVE_PROFILES=()
 [[ "$AGENT_SERVE" -eq 1 ]] && ACTIVE_PROFILES+=("agent-serve")
 [[ "$PROFILE_CODING" -eq 1 ]] && ACTIVE_PROFILES+=("coding")
 [[ "$PROFILE_CODING_QUALITY" -eq 1 ]] && ACTIVE_PROFILES+=("coding-quality")
+[[ "$PROFILE_CODING_Q5" -eq 1 ]] && ACTIVE_PROFILES+=("coding-q5-32k")
+[[ "$PROFILE_MAX_CONTEXT" -eq 1 ]] && ACTIVE_PROFILES+=("max-context-q2")
 [[ "$PROFILE_QUALITY" -eq 1 ]] && ACTIVE_PROFILES+=("quality")
 [[ "$PROFILE_FAST" -eq 1 ]] && ACTIVE_PROFILES+=("fast")
 [[ "$PROFILE_LOW_RAM" -eq 1 ]] && ACTIVE_PROFILES+=("low-ram")
@@ -1461,7 +1510,12 @@ if [[ "$USES_GGUF" -eq 1 ]]; then
       warn "a calibração foi medida em '$CAL_GPU' e a GPU atual é '$GPU_NAME'; o engine pode ignorá-la"
     fi
     if [[ "$MODE" != "calibrate" && "$MODE" != "calibrate-spec" && -n "$CAL_CTX" && "$CAL_CTX" != "$CTX" ]]; then
-      info "Dica    : calibração medida em ctx=$CAL_CTX (atual ctx=$CTX); re-calibre se desejar com: run-qwen4-optimized.sh calibrate --calibrate-coding --ctx $CTX"
+      if [[ "$PROFILE_CODING_Q5" -eq 1 && "$CTX" == "32768" && "$KV" == "q5" \
+          && "$CHUNK" == "1024" && "$MTP" == "0" && "$SPEC_TYPE" == "none" ]]; then
+        info "Dica    : cache global mede ctx=$CAL_CTX; coding-q5-32k usa a calibração q5/32k preservada, com seus valores fixos"
+      else
+        info "Dica    : calibração medida em ctx=$CAL_CTX (atual ctx=$CTX); re-calibre se desejar com: run-qwen4-optimized.sh calibrate --calibrate-coding --ctx $CTX"
+      fi
     fi
 
     if [[ "$CHUNK" != "auto" && -n "$CAL_CHUNK" && "$CHUNK" != "$CAL_CHUNK" ]]; then
@@ -1514,10 +1568,38 @@ if [[ "$USES_GGUF" -eq 1 ]]; then
     info "Auto    : --long-ctx ativado automaticamente para CTX=$CTX (>16384): STRATA_KV_HOST=all, KV=$KV, blocos=$KV_BLOCK_CACHE_MIB MiB (desative com --no-auto-long-ctx)"
   elif [[ "$LONG_CTX" -eq 1 ]]; then
     info "Long-ctx: STRATA_KV_HOST=${STRATA_KV_HOST:-?}, KV=$KV, blocos=$KV_BLOCK_CACHE_MIB MiB (f16 ~80 KiB/tok: 24k ~1,9 GiB, 32k ~2,6 GiB RAM)"
-  elif [[ "$LONG_CTX_RISK_WARN" -eq 1 ]]; then
+  elif [[ "$LONG_CTX_RISK_WARN" -eq 1 ]] \
+      && ! { [[ "$PROFILE_MAX_CONTEXT" -eq 1 && "$CTX" == "262144" && "$KV" == "q2" ]] \
+          || [[ "$PROFILE_CODING_Q5" -eq 1 && "$CTX" == "32768" && "$KV" == "q5" ]]; }; then
     warn "CTX=$CTX > 16384 com LONG_CTX=0 e KV=$KV: alto risco de esgotar 4 GiB VRAM ou expulsar especialistas!"
   fi
-  if is_uint "${CTX:-}" && (( CTX > 32768 )) && [[ "$MODE" != "info" ]]; then
+  if [[ "$PROFILE_MAX_CONTEXT" -eq 1 ]]; then
+    info "Max-context: validado em Swift IQ2_S, KV q2, ctx=262144, chunk=1024, MTP=0; perfil não validado com outras quants"
+    if [[ "$MODEL" != *IQ2_S* && "$MODEL" != *IQ2-S* ]]; then
+      warn "--max-context foi medido com Swift IQ2_S; confirme que --model aponta para esse quant antes de iniciar"
+    fi
+    if [[ "$LONG_CTX" -eq 1 ]]; then
+      warn "--max-context usa KV q2 na GPU; --long-ctx/STRATA_KV_HOST=all muda o perfil medido"
+    fi
+    if [[ "$CTX" != "262144" || "$KV" != "q2" || "$CHUNK" != "1024" \
+        || "$MTP" != "0" || "$SPEC_TYPE" != "none" || "$LONG_CTX" -eq 1 \
+        || -n "$REQUANT" || "$PREFILL_CPU" -eq 1 ]]; then
+      warn "perfil max-context alterado: a validação cobre ctx=262144, KV q2, chunk 1024, MTP 0, sem especulação, requantização densa ou prefill-cpu"
+    fi
+  fi
+  if [[ "$PROFILE_CODING_Q5" -eq 1 ]]; then
+    info "Coding-q5: calibrado em Swift IQ2_S com KV q5, ctx=32768, chunk=1024 e MTP=0"
+    if [[ "$MODEL" != *IQ2_S* && "$MODEL" != *IQ2-S* ]]; then
+      warn "--coding-q5-32k foi calibrado com Swift IQ2_S; confirme que --model aponta para esse quant"
+    fi
+    if [[ "$CTX" != "32768" || "$KV" != "q5" || "$CHUNK" != "1024" \
+        || "$MTP" != "0" || "$SPEC_TYPE" != "none" || "$LONG_CTX" -eq 1 \
+        || -n "$REQUANT" || "$PREFILL_CPU" -eq 1 ]]; then
+      warn "perfil coding-q5-32k alterado: a calibração cobre ctx=32768, KV q5, chunk 1024, MTP 0, sem especulação, requantização densa ou prefill-cpu"
+    fi
+  fi
+  if is_uint "${CTX:-}" && (( CTX > 32768 )) && [[ "$MODE" != "info" ]] \
+      && ! { [[ "$PROFILE_MAX_CONTEXT" -eq 1 && "$CTX" == "262144" && "$KV" == "q2" ]]; }; then
     warn "CTX=$CTX ultrapassa o teto prático validado (32768) para 32 GiB RAM com modelo de ~31,7 GB; risco severo de paginação NVMe"
   fi
   if [[ -n "$PRESET" ]]; then

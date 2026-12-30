@@ -57,6 +57,11 @@ impl Drop for MockServer {
 
 impl MockServer {
     fn start(ctx_len: usize, chars_per_token: usize, handler: Handler) -> Self {
+        Self::start_with_status(ctx_len, chars_per_token, Arc::new(move |idx, req| (200, handler(idx, req))))
+    }
+
+    fn start_with_status(ctx_len: usize, chars_per_token: usize,
+        handler: Arc<dyn Fn(usize, &Value) -> (u16, Value) + Send + Sync>) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         listener.set_nonblocking(false).unwrap();
         let port = listener.local_addr().unwrap().port();
@@ -94,8 +99,8 @@ impl MockServer {
                     }
                     let idx = turn_idx;
                     turn_idx += 1;
-                    let resp = handler(idx, &v);
-                    write_http_json(&mut s, 200, &resp);
+                    let (status, resp) = handler(idx, &v);
+                    write_http_json(&mut s, status, &resp);
                 } else {
                     write_http_json(&mut s, 404, &json!({"error": "not found"}));
                 }
@@ -191,6 +196,48 @@ fn cli_info_does_not_panic_on_missing_device_flag() {
     let err = String::from_utf8_lossy(&out.stderr);
     assert!(!err.contains("panicked"), "unexpected panic: {err}");
     assert!(!err.contains("contains_id"), "clap id error: {err}");
+}
+
+#[test]
+fn inference_outage_saves_checkpoint_and_resume_recovers() {
+    let ws = temp_dir("inference-outage");
+    let state_home = temp_dir("inference-state");
+    let repo = ws.join("repo");
+    fs::create_dir_all(&repo).unwrap();
+    fs::write(repo.join("calc.py"), "value = 42\n").unwrap();
+    let available = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let ready = available.clone();
+    let srv = MockServer::start_with_status(16384, 4, Arc::new(move |idx, req| {
+        if !ready.load(Ordering::Relaxed) {
+            return (503, json!({"error": "engine restarting"}));
+        }
+        assert!(req["messages"].to_string().contains("Inspect calc.py"));
+        let reply = match idx {
+            3 => tool_reply("r1", "read_file", json!({"path": "calc.py"})),
+            4 => tool_reply("r2", "plan_update", json!({"steps": [
+                {"id": "S1", "title": "Inspect", "phase": "explore", "acceptance": "Read file", "status": "done", "evidence": [1]}
+            ]})),
+            _ => tool_reply("r3", "finish", json!({"summary": "Inspection completed after reconnecting."})),
+        };
+        (200, reply)
+    }));
+    let invoke = |resume: bool| {
+        let mut cmd = Command::new(bin());
+        cmd.args(["agent", "--root", repo.to_str().unwrap(), "--session", "outagetest", "--port", &srv.port.to_string()]);
+        if resume { cmd.arg("--resume"); } else { cmd.args(["--task", "Inspect calc.py"]); }
+        cmd.env("XDG_STATE_HOME", &state_home).output().unwrap()
+    };
+    let failed = invoke(false);
+    assert!(!failed.status.success());
+    assert!(String::from_utf8_lossy(&failed.stderr).contains("inference unavailable: HTTP 503"));
+    available.store(true, Ordering::Relaxed);
+    let resumed = invoke(true);
+    assert!(resumed.status.success(), "{}", String::from_utf8_lossy(&resumed.stderr));
+    assert!(String::from_utf8_lossy(&resumed.stdout).contains("Inspection completed after reconnecting"));
+    assert_eq!(fs::read_to_string(repo.join("calc.py")).unwrap(), "value = 42\n");
+    drop(srv);
+    let _ = fs::remove_dir_all(ws);
+    let _ = fs::remove_dir_all(state_home);
 }
 
 #[test]

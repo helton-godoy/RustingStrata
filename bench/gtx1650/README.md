@@ -49,7 +49,7 @@ Substitui o launcher legado. Aplica por padrão:
 --ctx 16384 --kv q5 --chunk 512 --mtp 0 --short 32 --threads 4
 ```
 
-Na revisão `2.0`, também exporta automaticamente as variáveis de runtime
+Na revisão `2.1`, também exporta automaticamente as variáveis de runtime
 (`CUDA_DEVICE_ORDER=PCI_BUS_ID`, `STRATA_PREFILL_PROTECT=1`,
 `STRATA_DIRECT_ROWS=0`, `STRATA_SSD_KEEPALIVE=100`, `STRATA_CUDA_TRIM_STACK=1`,
 `STRATA_CUBIN_CACHE_DIR`) e promove janelas `--ctx > 16384` para `--long-ctx`
@@ -63,7 +63,8 @@ Modos suportados: `serve` (padrão), `agent`, `calibrate`, `calibrate spec`
 (`calibrate-spec`), `bench`, `sweep`, `probe`, `tune`, `check`, `build`, `chat`,
 `generate`, `score` e `info`. Perfis de trabalho: `--coding`,
 `--coding-quality` (`--opencode`), `--agent-serve`, `--long-ctx` (`--ctx-24k`,
-`--ctx-32k`), `--quality`, `--low-ram`, `--calibrated`, `--fast`,
+`--ctx-32k`), `--coding-q5-32k`, `--max-context` (`--ctx-256k`), `--quality`,
+`--low-ram`, `--calibrated`, `--fast`,
 `--calibrate-coding`, `--calibrate-quick`, `--no-requant`, `--requant[=SPEC]`,
 `--dry-run`, `--version` e `--log`. A calibração do modelo é lida, não
 sobrescrita; o script avisa quando uma flag explícita substitui um valor
@@ -80,6 +81,37 @@ MODEL=/caminho/Qwen4-...gguf bench/gtx1650/scripts/run-qwen4-optimized.sh --long
 MODEL=/caminho/Qwen4-...gguf bench/gtx1650/scripts/run-qwen4-optimized.sh --quality
 bench/gtx1650/scripts/run-qwen4-optimized.sh serve --swift --coding-quality
 bench/gtx1650/scripts/run-qwen4-optimized.sh calibrate --swift --calibrate-coding
+```
+
+Para a janela máxima medida nesta máquina, informe o checkpoint Swift `IQ2_S`
+e use `--max-context` (alias `--ctx-256k`). O perfil fixa `ctx=262144`, KV
+`q2/q2`, chunk `1024`, MTP `0`, especulação desligada, 4 threads, afinidade
+`physical-all`, cache PLE de 256 MiB, margem VRAM de 384 MiB, sem requantização
+densa e sem `prefill-cpu` por padrão. Esse ponto passou
+na calibração e em uma geração curta; ainda não passou por um teste de retrieval
+e soak de 256k. Comando:
+
+```sh
+MODEL=/caminho/Swift-Qwen4-35B-A3B-IQ2_S-00001-of-00002.gguf
+bench/gtx1650/scripts/run-qwen4-optimized.sh serve --model "$MODEL" --coding --max-context
+```
+
+O perfil é específico ao IQ2_S medido. Com outra quantização, ou com `--kv`,
+`--ctx`, `--chunk`, `--mtp` ou `--long-ctx` explícitos, os parâmetros explícitos
+prevalecem e o launcher avisa que a combinação não corresponde ao ponto
+validado. O perfil de 256k prioriza contexto e cai para cerca de 5,3 tok/s de
+decode no agregado da calibração; para menor latência use a janela q5 de 32k.
+
+Para o perfil de programação diário, `--coding-q5-32k` seleciona o ponto de
+menor latência da calibração IQ2_S: `ctx=32768`, KV q5, chunk 1024, MTP 0,
+especulação desligada, sem requantização densa e sem `prefill-cpu`. A matriz de calibração mediu
+73,6 tok/s de prefill e 20,7 tok/s de decode no agregado, com 14 amostras até
+o limite de 30 minutos. Ele ativa as opções de serviço para código e não deve
+ser combinado com `--max-context`.
+
+```sh
+MODEL=/caminho/Swift-Qwen4-35B-A3B-IQ2_S-00001-of-00002.gguf
+bench/gtx1650/scripts/run-qwen4-optimized.sh serve --model "$MODEL" --coding-q5-32k
 ```
 
 `--dense-requant q4_0+head` é *lossy* (PPL +1,88% em 1020 tokens reais); use

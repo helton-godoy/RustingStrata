@@ -1,0 +1,245 @@
+{
+  "date": "2026-12-20",
+  "hardware": "GTX 1650 4 GiB, 32 GB RAM, i5-11300H",
+  "model": "qwen4-swift-35b-a3b",
+  "profiles": {
+    "baseline": {
+      "median_decode_tok_s": 19.16549988671415,
+      "median_prefill_tok_s": 172.16834300315662,
+      "samples": [
+        {
+          "profile": "baseline",
+          "sample": 1,
+          "prompt": 664,
+          "cached": 13,
+          "tokens": 96,
+          "decode": 16.036755998852442,
+          "prefill": 166.52845887484014,
+          "elapsed": 9.9,
+          "valid": true
+        },
+        {
+          "profile": "baseline",
+          "sample": 2,
+          "prompt": 664,
+          "cached": 13,
+          "tokens": 96,
+          "decode": 19.2679935778244,
+          "prefill": 177.30468088165082,
+          "elapsed": 8.66,
+          "valid": true
+        },
+        {
+          "profile": "baseline",
+          "sample": 3,
+          "prompt": 664,
+          "cached": 13,
+          "tokens": 96,
+          "decode": 19.0630061956039,
+          "prefill": 176.50135966127894,
+          "elapsed": 8.73,
+          "valid": true
+        },
+        {
+          "profile": "baseline",
+          "sample": 4,
+          "prompt": 664,
+          "cached": 13,
+          "tokens": 96,
+          "decode": 20.57527659786913,
+          "prefill": 171.2652477019235,
+          "elapsed": 8.47,
+          "valid": true
+        },
+        {
+          "profile": "baseline",
+          "sample": 5,
+          "prompt": 664,
+          "cached": 13,
+          "tokens": 96,
+          "decode": 17.306056809401813,
+          "prefill": 173.07143830438974,
+          "elapsed": 9.31,
+          "valid": true
+        },
+        {
+          "profile": "baseline",
+          "sample": 6,
+          "prompt": 664,
+          "cached": 13,
+          "tokens": 96,
+          "decode": 19.876004444831953,
+          "prefill": 167.01962261593005,
+          "elapsed": 8.73,
+          "valid": true
+        }
+      ]
+    },
+    "proposed": {
+      "median_decode_tok_s": 26.761109553610503,
+      "median_prefill_tok_s": 183.8183965001967,
+      "samples": [
+        {
+          "profile": "proposed",
+          "sample": 1,
+          "prompt": 664,
+          "cached": 13,
+          "tokens": 96,
+          "decode": 24.4163759692578,
+          "prefill": 182.56455021246597,
+          "elapsed": 7.5,
+          "valid": true
+        },
+        {
+          "profile": "proposed",
+          "sample": 2,
+          "prompt": 664,
+          "cached": 13,
+          "tokens": 96,
+          "decode": 25.000189910296793,
+          "prefill": 190.34151049838192,
+          "elapsed": 7.26,
+          "valid": true
+        },
+        {
+          "profile": "proposed",
+          "sample": 3,
+          "prompt": 664,
+          "cached": 13,
+          "tokens": 96,
+          "decode": 26.542410429278807,
+          "prefill": 179.09663209790241,
+          "elapsed": 7.25,
+          "valid": true
+        },
+        {
+          "profile": "proposed",
+          "sample": 4,
+          "prompt": 664,
+          "cached": 13,
+          "tokens": 96,
+          "decode": 28.780276372946783,
+          "prefill": 185.07224278792745,
+          "elapsed": 6.85,
+          "valid": true
+        },
+        {
+          "profile": "proposed",
+          "sample": 5,
+          "prompt": 664,
+          "cached": 13,
+          "tokens": 96,
+          "decode": 27.530237346524135,
+          "prefill": 185.25854422757405,
+          "elapsed": 7.0,
+          "valid": true
+        },
+        {
+          "profile": "proposed",
+          "sample": 6,
+          "prompt": 664,
+          "cached": 13,
+          "tokens": 96,
+          "decode": 26.979808677942202,
+          "prefill": 181.4234546453804,
+          "elapsed": 7.15,
+          "valid": true
+        }
+      ]
+    },
+    "tuned": {
+      "median_decode_tok_s": 27.465963095460268,
+      "median_prefill_tok_s": 189.15620742417536,
+      "samples": [
+        {
+          "profile": "tuned",
+          "sample": 1,
+          "prompt": 664,
+          "cached": 13,
+          "tokens": 96,
+          "decode": 23.475544337625408,
+          "prefill": 184.47193656949858,
+          "elapsed": 7.62,
+          "valid": true
+        },
+        {
+          "profile": "tuned",
+          "sample": 2,
+          "prompt": 664,
+          "cached": 13,
+          "tokens": 96,
+          "decode": 26.933943613625758,
+          "prefill": 187.2560343493656,
+          "elapsed": 7.04,
+          "valid": true
+        },
+        {
+          "profile": "tuned",
+          "sample": 3,
+          "prompt": 664,
+          "cached": 13,
+          "tokens": 96,
+          "decode": 27.23490285934709,
+          "prefill": 190.38627267316045,
+          "elapsed": 6.95,
+          "valid": true
+        },
+        {
+          "profile": "tuned",
+          "sample": 4,
+          "prompt": 664,
+          "cached": 13,
+          "tokens": 96,
+          "decode": 29.444353967635912,
+          "prefill": 187.9261421751903,
+          "elapsed": 6.73,
+          "valid": true
+        },
+        {
+          "profile": "tuned",
+          "sample": 5,
+          "prompt": 664,
+          "cached": 13,
+          "tokens": 96,
+          "decode": 29.337987298938028,
+          "prefill": 191.10938357491898,
+          "elapsed": 6.68,
+          "valid": true
+        },
+        {
+          "profile": "tuned",
+          "sample": 6,
+          "prompt": 664,
+          "cached": 13,
+          "tokens": 96,
+          "decode": 27.697023331573444,
+          "prefill": 192.75331631503352,
+          "elapsed": 6.85,
+          "valid": true
+        }
+      ]
+    }
+  },
+  "long_context": {
+    "prompt_tokens": 29998,
+    "expected_prompt_tokens": 29998,
+    "elapsed_s": 184.68,
+    "codes_found": [
+      true,
+      true,
+      true
+    ],
+    "finish_reason": "stop",
+    "timings": {
+      "cache_n": 13,
+      "predicted_ms": 948.767076,
+      "predicted_n": 24,
+      "predicted_per_second": 25.295987399967494,
+      "predicted_per_token_ms": 39.5319615,
+      "prompt_ms": 183702.174199,
+      "prompt_n": 29985,
+      "prompt_per_second": 163.22615739712472,
+      "prompt_per_token_ms": 6.126469041153911
+    }
+  }
+}

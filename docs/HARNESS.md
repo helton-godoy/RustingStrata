@@ -86,7 +86,7 @@ Por padrão, o servidor WebUI em [`src/web/index.html`](../src/web/index.html) a
 
 ### Desenvolvimento Web sem Docker
 
-1. Inicie o servidor com o comando habitual `run-qwen4-optimized.sh serve --agent-serve`. Abra ou crie um projeto, vincule a pasta do projeto e ative **development tools** abaixo da caixa de mensagem. Envie uma solicitação comum, por exemplo “O jogo não inicia, verifique o problema e corrija”. A interface deve informar que a tarefa entrou na fila do servidor.
+1. Inicie o servidor com o comando habitual `run-qwen4-optimized.sh serve --agent-serve`. Abra ou crie um projeto e vincule a pasta do projeto. Envie uma solicitação comum, por exemplo “O jogo não inicia, verifique o problema e corrija”. A fila ativa as ferramentas de desenvolvimento para pedidos reconhecidos e a interface informa que a tarefa entrou na fila do servidor.
 2. A fila fornece `repo_map`, `search_files`, `read_file`, `write_file`, `edit_file`, planejamento, memória e revisão sem Docker e sem MCP. A conta do servidor precisa ler e gravar na pasta vinculada. Para conferir o que foi executado, veja o progresso da tarefa e as evidências da revisão.
 3. Para conceder `run_cmd`, habilite **Allow isolated test commands for new tasks** na seção **Development tasks** antes do envio. No Linux, o mínimo é Bubblewrap recente em `/usr/bin/bwrap`, Bash em `/bin/bash` e namespaces de usuário, rede e processos permitidos para a conta do servidor. O diagnóstico nessa seção usa o mesmo isolamento do executor. Reinicie o servidor após instalar dependências ou mudar a política de namespaces para atualizar o diagnóstico. Se o executor estiver indisponível, desative a opção para continuar com inspeção, edição e revisão.
 4. Disponibilize os runtimes que o projeto usa em `/usr/bin` ou `/usr/local/bin` e as dependências do projeto na pasta vinculada. Por exemplo, para `node --check`, tenha Node.js instalado em um desses diretórios. O executor tem rede desativada, projeto em modo somente leitura e um `/tmp` temporário de 256 MiB. Direcione artefatos e caches ao `/tmp`. Testes que exigem gravar ao lado dos fontes podem copiar os arquivos necessários para lá no mesmo comando. Toolchains instalados apenas na pasta pessoal e dependências que exigem download ficam fora desse ambiente.
@@ -150,6 +150,14 @@ reconsulta a tarefa e busca os eventos posteriores ao último cursor
 conhecido. Uma perda de conexão indica que a interface está mostrando o
 último estado conhecido. Os botões de controle enviam pedidos à fila,
 e o cartão acompanha o estado que ela reporta.
+
+Se a inferência retornar 429, 502, 503, 504 ou falhar no transporte, a fila
+tenta retomar o checkpoint após esperas de 2, 4, 8, 16, 30 e 30 segundos.
+A espera pode ser interrompida por pausa ou cancelamento. Após esgotar as
+tentativas, a tarefa fica bloqueada e pode ser retomada pelo controle da fila.
+O checkpoint mantém a proteção contra repetição de operações externas incertas.
+Na CLI, use `--resume` para retomar após uma falha de inferência. O reinício do
+processo do servidor exige a recuperação da fila persistida na nova instância.
 
 ### Histórico e retenção
 

@@ -66,7 +66,7 @@ pub(super) enum EffortMode {
     Auto,
 }
 
-#[derive(ClapArgs, Debug)]
+#[derive(ClapArgs, Debug, Clone)]
 pub(super) struct Args {
     /// Repository or workspace root.
     #[arg(long)]
@@ -371,6 +371,18 @@ struct LlmClient {
     token_count_effort: String,
 }
 
+/// A temporary inference failure, safe to retry from the saved session.
+#[derive(Debug)]
+pub(super) struct InferenceUnavailable(pub(super) String);
+
+impl std::fmt::Display for InferenceUnavailable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "inference unavailable: {}", self.0)
+    }
+}
+
+impl std::error::Error for InferenceUnavailable {}
+
 /// Compute an adaptive `<think>` token ceiling so reasoning never consumes the whole turn budget
 /// and progressively tightens after `finish_reason == "length"` retries.
 fn agent_thinking_budget(max_tokens: usize, length_retries: usize) -> usize {
@@ -480,6 +492,16 @@ impl LlmClient {
         self.post_once(path, body)
     }
 
+    fn post_inference(&self, path: &str, body: &Value) -> Result<(u16, Value)> {
+        match self.post_retry(path, body) {
+            Ok((status, _)) if matches!(status, 429 | 502 | 503 | 504) => {
+                Err(InferenceUnavailable(format!("HTTP {status}")).into())
+            }
+            Err(error) => Err(InferenceUnavailable(format!("{error:#}")).into()),
+            response => response,
+        }
+    }
+
     fn chat_payload(
         &self,
         messages: &[Value],
@@ -556,7 +578,7 @@ impl TokenCounter for LlmClient {
         if matches!(self.protocol, Protocol::NativeTools) && !self.tools_json.is_empty() {
             req["tools"] = json!(self.tools_json);
         }
-        let (st, v) = self.post_retry("/v1/chat/count_tokens", &req)?;
+        let (st, v) = self.post_inference("/v1/chat/count_tokens", &req)?;
         ensure!((200..300).contains(&st), "count_tokens HTTP {st}: {}", shorten(&v.to_string(), 600));
         let input = v["input_tokens"].as_u64().context("missing input_tokens")? as usize;
         let ctx = v["context_length"].as_u64().unwrap_or(0) as usize;
@@ -1314,7 +1336,7 @@ fn run_task_loop(
         let json_mode = matches!(args.protocol, Protocol::Json);
         let payload = client.chat_payload(&msgs, effort, args.max_tokens, json_mode, length_retries);
         let inference = events::Operation::start(observe, "inference", state.decisions + 1, None);
-        let (mut status, mut resp_json) = client.post_retry("/v1/chat/completions", &payload)?;
+        let (mut status, mut resp_json) = client.post_inference("/v1/chat/completions", &payload)?;
         drop(inference);
 
         if !(200..300).contains(&status) {
@@ -1342,7 +1364,7 @@ fn run_task_loop(
                     continue;
                 }
                 let retry_payload = client.chat_payload(&retry_msgs, effort, args.max_tokens, json_mode, length_retries);
-                let (r_status, r_json) = client.post_retry("/v1/chat/completions", &retry_payload)?;
+                let (r_status, r_json) = client.post_inference("/v1/chat/completions", &retry_payload)?;
                 if !(200..300).contains(&r_status) {
                     perform_handoff(args, state, ctx, checkpoint_path, proj_mem_path, observe)?;
                     recovering = true;

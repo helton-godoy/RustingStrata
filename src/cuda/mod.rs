@@ -1520,13 +1520,19 @@ impl Gpu {
         let mut g = self.ring.lock().unwrap();
         let (pin, head, busy) = &mut *g;
         let base = pin.as_mut_ptr()?;
+        static PARALLEL_UPLOAD: std::sync::LazyLock<bool> = std::sync::LazyLock::new(||
+            std::env::var("STRATA_CUDA_PARALLEL_UPLOAD").as_deref() == Ok("1"));
         for (i, c) in src.chunks(RING).enumerate() {
             if *head + c.len() > RING { *head = 0; }
             let (a, b) = (*head, *head + c.len());
             while busy.iter().any(|&(s, e, _)| s < b && a < e) { busy.pop_front().unwrap().2.synchronize()?; }
             unsafe {
                 let p = base.add(a);
-                std::ptr::copy_nonoverlapping(c.as_ptr(), p, c.len());
+                if *PARALLEL_UPLOAD {
+                    crate::crew::copy(c, p);
+                } else {
+                    std::ptr::copy_nonoverlapping(c.as_ptr(), p, c.len());
+                }
                 result::memcpy_htod_async(dst.addr() + (off + i * RING) as u64, std::slice::from_raw_parts(p, c.len()), st.cu_stream())?;
             }
             busy.push_back((a, b, st.record_event(None)?));

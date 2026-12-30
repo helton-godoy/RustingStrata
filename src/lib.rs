@@ -22,6 +22,7 @@ pub mod tokenizer;
 pub mod model;
 pub mod backend;
 pub mod cuda;
+mod crew;
 pub mod vulkan;
 pub mod hip;
 pub mod gpu_model;

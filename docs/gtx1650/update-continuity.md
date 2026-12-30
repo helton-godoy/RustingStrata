@@ -26,9 +26,10 @@ XDG_CONFIG_HOME não estiver definido. Crie esse arquivo local com permissão 60
 }
 ```
 
-O ambiente explícito prevalece sobre o arquivo, e o arquivo prevalece sobre os
-padrões do launcher. As opções da linha de comando seguem a precedência do
-launcher. Use `STRATA_PREFERENCES` para selecionar outro arquivo. Um caminho
+O ambiente explícito prevalece sobre as preferências do usuário, seguidas pelas
+preferências do projeto e pelos padrões do launcher. Para carregar o arquivo
+do projeto, informe seu caminho em `STRATA_PROJECT_PREFERENCES`. As opções da
+linha de comando seguem a precedência do launcher. Use `STRATA_PREFERENCES` para selecionar outro arquivo. Um caminho
 explícito ausente, JSON inválido ou versão desconhecida interrompe a execução.
 O carregador nunca grava, migra ou redefine esse arquivo. A execução direta do
 launcher também carrega as preferências JSON antes de aplicar seus padrões.
@@ -62,9 +63,15 @@ resumo efetivo antes de iniciar a carga real.
    memória e estabilidade atenderem ao objetivo. Registre decisão, evidências,
    revisão e perfil anterior em um commit. Reverta em caso de regressão.
 
-Cada nova versão do schema deve ter migração explícita com backup, testes de
-leitura da versão anterior e comportamento definido para versões futuras. O
-schema atual aceita apenas versão 1. Não há migração automática implementada.
+O schema atual aceita a versão 1. Para converter explicitamente um arquivo
+legado no formato `{"env": {...}}`, execute
+`python3 tools/launcher_preferences.py migrate /caminho/preferences.json`.
+O comando preserva o original em `.pre-v1.bak` com permissão 600 e substitui
+o arquivo atomicamente. Ele recusa versões desconhecidas e não sobrescreve um
+backup existente. Se houver interrupção, confira os dois arquivos antes de
+repetir. Para reverter, restaure o backup com permissão 600. Campos desconhecidos
+exigem revisão manual. `python3 tools/launcher_preferences.py sources` mostra
+a origem das preferências aplicadas sem imprimir seus valores.
 
 ## Quando repetir testes
 

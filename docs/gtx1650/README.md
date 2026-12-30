@@ -1,5 +1,7 @@
 # Otimizações para GTX 1650 4 GiB e Core i5-11300H
 
+A [edição Helton](edicao-helton.md) reúne o inventário local, a decisão de base e o uso de `tools/helton.sh`.
+
 Esta pasta reúne a documentação das otimizações do RustingStrata para a bancada
 de desenvolvimento com **Intel Core i5-11300H** (4 núcleos/8 threads, Tiger Lake,
 AVX-512) + **NVIDIA GeForce GTX 1650 Mobile** (TU117, sm_75, 4 GiB) + **32 GiB de

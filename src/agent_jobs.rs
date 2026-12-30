@@ -57,6 +57,27 @@ fn activity_enabled() -> bool {
     std::env::var_os("STRATA_AGENT_ACTIVITY").as_deref() != Some(std::ffi::OsStr::new("0"))
 }
 
+fn retry_inference<T>(
+    mut attempt: impl FnMut(bool) -> Result<T>,
+    mut wait: impl FnMut(Duration) -> bool,
+) -> Result<T> {
+    // Bound the total wait and retry only failures identified by the inference client.
+    let delays = [2, 4, 8, 16, 30, 30];
+    for index in 0..=delays.len() {
+        match attempt(index != 0) {
+            Ok(value) => return Ok(value),
+            Err(error) if error.downcast_ref::<agent::InferenceUnavailable>().is_some() => {
+                let Some(delay) = delays.get(index) else { return Err(error) };
+                if !wait(Duration::from_secs(*delay)) {
+                    return Err(error.context("inference recovery interrupted"));
+                }
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    unreachable!()
+}
+
 fn plan_projection(plan: &agent::plan::Plan) -> Value {
     let ready: std::collections::BTreeSet<&str> = plan
         .ready_steps()
@@ -231,6 +252,12 @@ impl Queue {
             .map_err(|(_, error)| anyhow::anyhow!(error))
     }
 
+    fn is_running(&self, job: &Job) -> bool {
+        self.jobs.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|current| {
+            current.id == job.id && current.generation == job.generation && current.status == Status::Running
+        }) && self.project_root(&job.project).is_ok_and(|root| root == job.root)
+    }
+
     fn execute(&self, job: &Job, url: &str, key: Option<String>) -> Result<String> {
         ensure!(
             self.project_root(&job.project)? == job.root,
@@ -272,16 +299,38 @@ impl Queue {
             self.require_checks()?;
             cmd.extend(["--allow-run", "--exec-mode", "project-checks"]);
         }
+        let task = format!("--task={}", job.task);
         if agent::has_checkpoint(&job.root, &job.id)? {
             cmd.push("--resume");
         } else {
             // Inline form permits prompts that start with a dash.
-            let task = format!("--task={}", job.task);
             cmd.push(&task);
-            let args = AgentInvocation::try_parse_from(cmd)?.args;
-            return self.run_job(job, args, key);
         }
-        self.run_job(job, AgentInvocation::try_parse_from(cmd)?.args, key)
+        let args = AgentInvocation::try_parse_from(cmd)?.args;
+        retry_inference(|retry| {
+            ensure!(self.is_running(job), "execution paused at checkpoint");
+            let mut invocation = args.clone();
+            if retry {
+                ensure!(agent::has_checkpoint(&job.root, &job.id)?, "inference recovery requires a checkpoint");
+                invocation.resume = true;
+                invocation.task = None;
+            }
+            self.run_job(job, invocation, key.clone())
+        }, |delay| {
+            let _ = self.update(|jobs| {
+                if let Some(current) = jobs.iter_mut().find(|current| current.id == job.id
+                    && current.generation == job.generation && current.status == Status::Running) {
+                    current.message = format!("Inference unavailable. Retrying from checkpoint in {}s.", delay.as_secs());
+                }
+                Ok(())
+            });
+            let deadline = std::time::Instant::now() + delay;
+            while std::time::Instant::now() < deadline {
+                if !self.is_running(job) { return false; }
+                std::thread::sleep(Duration::from_millis(250).min(deadline.saturating_duration_since(std::time::Instant::now())));
+            }
+            self.is_running(job)
+        })
     }
 
     fn run_job(&self, job: &Job, args: agent::Args, key: Option<String>) -> Result<String> {
@@ -361,20 +410,7 @@ impl Queue {
             args,
             key,
             true,
-            &|| {
-                self.jobs
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .iter()
-                    .any(|current| {
-                        current.id == job.id
-                            && current.generation == job.generation
-                            && current.status == Status::Running
-                    })
-                    && self
-                        .project_root(&job.project)
-                        .is_ok_and(|root| root == job.root)
-            },
+            &|| self.is_running(job),
             &|turn, next, plan| {
                 if observation_enabled && published_plan.get() != Some(plan.revision) {
                     let projection = plan_projection(plan);
@@ -610,6 +646,118 @@ mod tests {
         assert_eq!(projection["steps"][1]["reflection"], Value::Null);
         assert_eq!(projection["steps"][1]["ready"], false);
         assert_eq!(projection["steps"][2]["ready"], true);
+    }
+
+    #[test]
+    fn inference_recovery_resumes_only_transient_failures_and_is_bounded() {
+        let mut attempts = Vec::new();
+        let mut delays = Vec::new();
+        let result = retry_inference(|resume| {
+            attempts.push(resume);
+            if attempts.len() < 3 {
+                Err(agent::InferenceUnavailable("HTTP 503".into()).into())
+            } else {
+                Ok("done")
+            }
+        }, |delay| { delays.push(delay.as_secs()); true });
+        assert_eq!(result.unwrap(), "done");
+        assert_eq!(attempts, [false, true, true]);
+        assert_eq!(delays, [2, 4]);
+
+        let mut count = 0;
+        let result: Result<()> = retry_inference(|_| {
+            count += 1;
+            Err(agent::InferenceUnavailable("offline".into()).into())
+        }, |_| true);
+        assert!(result.is_err());
+        assert_eq!(count, 7);
+
+        let result: Result<()> = retry_inference(|_| bail!("invalid request"), |_| panic!("unexpected retry"));
+        assert!(result.unwrap_err().to_string().contains("invalid request"));
+        let result: Result<()> = retry_inference(|_| Err(agent::InferenceUnavailable("offline".into()).into()), |_| false);
+        assert!(result.unwrap_err().to_string().contains("interrupted"));
+    }
+
+    #[test]
+    fn queue_reconnects_to_restarted_inference() {
+        // Isolate checkpoint environment and global context from other tests.
+        let Some(base) = std::env::var_os("STRATA_RECONNECT_CHILD").map(PathBuf::from) else {
+            let base = std::env::temp_dir().join(format!("strata-reconnect-{}", std::process::id()));
+            fs::create_dir_all(&base).unwrap();
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "agent_jobs::tests::queue_reconnects_to_restarted_inference"])
+                .env("STRATA_RECONNECT_CHILD", &base)
+                .env("XDG_STATE_HOME", base.join("state"))
+                .output().unwrap();
+            let _ = fs::remove_dir_all(&base);
+            assert!(output.status.success(), "{}\n{}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
+            return;
+        };
+        use std::io::{BufRead, Read, Write};
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_server = stop.clone();
+        let server = std::thread::spawn(move || {
+            let mut completions = 0;
+            for stream in listener.incoming() {
+                if stop_server.load(Ordering::Relaxed) { break; }
+                let mut stream = stream.unwrap();
+                let mut reader = std::io::BufReader::new(stream.try_clone().unwrap());
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                let route = line.split_whitespace().nth(1).unwrap().to_owned();
+                let mut length = 0;
+                loop {
+                    line.clear();
+                    reader.read_line(&mut line).unwrap();
+                    if line.trim().is_empty() { break; }
+                    if let Some((key, value)) = line.split_once(':') && key.eq_ignore_ascii_case("content-length") {
+                        length = value.trim().parse::<usize>().unwrap();
+                    }
+                }
+                let mut body = vec![0; length];
+                reader.read_exact(&mut body).unwrap();
+                let (status, response) = if route == "/v1/models" {
+                    (200, json!({"data": [{"id": "mock"}]}))
+                } else if route == "/v1/chat/count_tokens" {
+                    (200, json!({"input_tokens": body.len().div_ceil(4), "context_length": 16384}))
+                } else {
+                    completions += 1;
+                    if completions <= 3 {
+                        (503, json!({"error": "restarting"}))
+                    } else {
+                        let (name, args) = match completions {
+                            4 => ("read_file", json!({"path": "calc.py"})),
+                            5 => ("plan_update", json!({"steps": [{"id": "S1", "title": "Inspect", "phase": "explore", "acceptance": "Read file", "status": "done", "evidence": [1]}]})),
+                            _ => ("finish", json!({"summary": "Recovered"})),
+                        };
+                        (200, json!({"choices": [{"finish_reason": "tool_calls", "message": {"role": "assistant", "tool_calls": [{"id": "call", "type": "function", "function": {"name": name, "arguments": args.to_string()}}]}}]}))
+                    }
+                };
+                let body = response.to_string();
+                write!(stream, "HTTP/1.1 {status} OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+            }
+        });
+        let store = base.join("store");
+        let root = base.join("work");
+        fs::create_dir_all(store.join("projects")).unwrap();
+        fs::create_dir_all(&root).unwrap();
+        let root = root.canonicalize().unwrap();
+        fs::write(root.join("calc.py"), "value = 42\n").unwrap();
+        fs::write(store.join("projects/pilotproject.json"), json!({"folder": root}).to_string()).unwrap();
+        let job = Job { id: "reconnectjob".into(), project: "pilotproject".into(), root: root.clone(),
+            task: "Inspect calc.py".into(), run_checks: false, status: Status::Running, message: String::new(), generation: 1 };
+        let queue = Queue { state: store.join("agent-jobs/queue.json"), store: store.clone(), jobs: Mutex::new(vec![job.clone()]),
+            checks: OnceLock::new(), _lock: fs::File::create(store.join("lock")).unwrap() };
+        rusting_strata::CTX.store(16384, Ordering::Relaxed);
+        let result = queue.execute(&job, &format!("http://{address}"), None);
+        stop.store(true, Ordering::Relaxed);
+        let _ = std::net::TcpStream::connect(address);
+        server.join().unwrap();
+        assert!(result.unwrap().contains("Recovered"));
+        assert_eq!(fs::read_to_string(root.join("calc.py")).unwrap(), "value = 42\n");
     }
 
     #[test]
