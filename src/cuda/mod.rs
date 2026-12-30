@@ -1825,6 +1825,8 @@ impl Gpu {
             anyhow::bail!("htod: upload ring backing unavailable");
         };
         let base = pin.as_mut_ptr()?;
+        static PARALLEL_UPLOAD: std::sync::LazyLock<bool> = std::sync::LazyLock::new(||
+            std::env::var("STRATA_CUDA_PARALLEL_UPLOAD").as_deref() != Ok("0"));
         for (i, c) in src.chunks(RING).enumerate() {
             state.step(
                 RING,
@@ -1833,7 +1835,11 @@ impl Gpu {
                 |a| unsafe {
                     let p = base.add(a);
                     // One thread writes this memory at a fraction of the bus's speed.
-                    crate::crew::copy(c, p);
+                    if *PARALLEL_UPLOAD {
+                        crate::crew::copy(c, p);
+                    } else {
+                        std::ptr::copy_nonoverlapping(c.as_ptr(), p, c.len());
+                    }
                     result::memcpy_htod_async(dst.addr() + (off + i * RING) as u64, std::slice::from_raw_parts(p, c.len()), st.cu_stream())
                 },
                 || st.record_event(None),

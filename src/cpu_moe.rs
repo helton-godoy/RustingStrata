@@ -70,6 +70,18 @@ static SIGNS: [[i8; 8]; 128] = {
     t
 };
 
+/// `KVALUES_IQ4NL` shifted by +128 into unsigned `u8` (`1..=241`) for AVX-512VNNI `vpdpbusd` tiles.
+#[cfg(target_feature = "avx2")]
+static KVALUES_IQ4NL_U8: [u8; 16] = {
+    let mut t = [0u8; 16];
+    let mut i = 0;
+    while i < 16 {
+        t[i] = (KVALUES_IQ4NL[i] as i16 + 128) as u8;
+        i += 1;
+    }
+    t
+};
+
 /// Quantizes `x` in blocks of 256; a short last block is zero-padded (Q2_0 rows can hold 64 * k values).
 pub fn quantize_q8k(x: &[f32]) -> Vec<Q8K> {
     x.chunks(256).map(quantize_q8k_block).collect()
@@ -1418,6 +1430,11 @@ mod avx2 {
     }
 
     #[inline(always)]
+    pub fn dot8_iq4xs(row: &[u8], xq: [&[Q8K]; 8]) -> [f32; 8] {
+        dot_iq4xs_n(row, xq)
+    }
+
+    #[inline(always)]
     pub(super) fn signed_codes_dot(w: &[i16], q: &[i8]) -> i32 {
         unsafe {
             let mut sum = _mm256_setzero_si256();
@@ -2605,6 +2622,89 @@ mod avx2 {
         }
     }
 
+    /// Interleaves 8 IQ4_XS rows of `rb` bytes from `w` into `tile` (`super::IQ4XS_X8_BLOCK` per 256-column block):
+    /// `d[8]` as `f32` (32), signed scales `ls - 32` as `[sub_block][row]` `i8` bytes (64), and the 8 sub-blocks
+    /// decoded via `KVALUES_IQ4NL_U8` (`w + 128` in `1..=241`) and transposed via `runs8` (2048 bytes).
+    pub fn repack_iq4xs_x8(w: &[u8], rb: usize, tile: &mut [u8]) {
+        unsafe {
+            let m4 = _mm_set1_epi8(0xF);
+            let lut = _mm_loadu_si128(super::KVALUES_IQ4NL_U8.as_ptr() as *const __m128i);
+            for (i, t) in tile.chunks_exact_mut(super::IQ4XS_X8_BLOCK).enumerate() {
+                let b: [&[u8]; 8] = std::array::from_fn(|r| &w[r * rb + 136 * i..][..136]);
+                for r in 0..8 {
+                    t[4 * r..4 * r + 4].copy_from_slice(&d16(b[r]).to_le_bytes());
+                    let sh = u16::from_le_bytes([b[r][2], b[r][3]]);
+                    let sl = u32::from_le_bytes(b[r][4..8].try_into().unwrap());
+                    for ib in 0..8 {
+                        let ls = (((sl >> (4 * ib)) & 0xF) | (((sh as u32 >> (2 * ib)) & 3) << 4)) as i32 - 32;
+                        t[32 + 8 * ib + r] = ls as i8 as u8;
+                    }
+                }
+                for ib in 0..8 {
+                    let v8: [__m256i; 8] = std::array::from_fn(|r| {
+                        let q16 = _mm_loadu_si128(b[r].as_ptr().add(8 + 16 * ib) as *const __m128i);
+                        let lo = _mm_shuffle_epi8(lut, _mm_and_si128(q16, m4));
+                        let hi = _mm_shuffle_epi8(lut, _mm_and_si128(_mm_srli_epi16(q16, 4), m4));
+                        _mm256_set_m128i(hi, lo)
+                    });
+                    runs8(v8, t.as_mut_ptr().add(96 + 256 * ib));
+                }
+            }
+        }
+    }
+
+    /// IQ4_XS times `T` activations for the 8 rows of a `repack_iq4xs_x8` tile.
+    /// With VNNI (`V = true`), multiplies unsigned `w + 128` via `vpdpbusd` and subtracts `128 * (bs[2*ib] + bs[2*ib+1])`.
+    /// Without VNNI (`V = false`), converts `w_u8 ^ 0x80` back to signed `i8` (`|w| <= 127`) so `maddubs` never saturates.
+    #[inline(always)]
+    pub fn iq4xs_x8<const T: usize, const V: bool>(tile: &[u8], xq: [&[Q8K]; T]) -> [[f32; 8]; T] {
+        unsafe {
+            let sgn = _mm256_set1_epi8(-128);
+            let ones = _mm256_set1_epi16(1);
+            let mut acc = [_mm256_setzero_ps(); T];
+            for (i, t) in tile.chunks_exact(super::IQ4XS_X8_BLOCK).enumerate() {
+                let p = t.as_ptr();
+                let mut isum = [_mm256_setzero_si256(); T];
+                for ib in 0..8 {
+                    let s = _mm256_cvtepi8_epi32(_mm_loadl_epi64(p.add(32 + 8 * ib) as *const __m128i));
+                    let mut acc_ib = [_mm256_setzero_si256(); T];
+                    for k in 0..8 {
+                        let w_u8 = _mm256_loadu_si256(p.add(96 + 256 * ib + 32 * k) as *const __m256i);
+                        if V {
+                            for u in 0..T {
+                                let q = _mm256_set1_epi32((xq[u][i].qs.as_ptr().add(32 * ib + 4 * k) as *const i32).read_unaligned());
+                                acc_ib[u] = _mm256_dpbusd_epi32(acc_ib[u], w_u8, q);
+                            }
+                        } else {
+                            let w = _mm256_xor_si256(w_u8, sgn);
+                            let aw = _mm256_sign_epi8(w, w);
+                            for u in 0..T {
+                                let q = _mm256_set1_epi32((xq[u][i].qs.as_ptr().add(32 * ib + 4 * k) as *const i32).read_unaligned());
+                                let pairs = _mm256_maddubs_epi16(aw, _mm256_sign_epi8(q, w));
+                                acc_ib[u] = _mm256_add_epi32(acc_ib[u], _mm256_madd_epi16(pairs, ones));
+                            }
+                        }
+                    }
+                    for u in 0..T {
+                        let dot_ib = if V {
+                            let bs_sum = xq[u][i].bs[2 * ib] as i32 + xq[u][i].bs[2 * ib + 1] as i32;
+                            _mm256_sub_epi32(acc_ib[u], _mm256_set1_epi32(128 * bs_sum))
+                        } else {
+                            acc_ib[u]
+                        };
+                        isum[u] = _mm256_add_epi32(isum[u], _mm256_mullo_epi32(dot_ib, s));
+                    }
+                }
+                let d = _mm256_loadu_ps(p as *const f32);
+                for u in 0..T {
+                    let dd = _mm256_mul_ps(d, _mm256_set1_ps(xq[u][i].d));
+                    acc[u] = _mm256_fmadd_ps(dd, _mm256_cvtepi32_ps(isum[u]), acc[u]);
+                }
+            }
+            std::array::from_fn(|u| std::mem::transmute::<__m256, [f32; 8]>(acc[u]))
+        }
+    }
+
     /// Scores 8-row prefill tiles for Q4_K, Q6_K, Q3_K, Q2_K, and Q8_0.
     ///
     /// Args:
@@ -2993,7 +3093,7 @@ mod avx2 {
                 unsafe { k(row, xq) }
             }
         )* } }
-        vl8!(dot8_iq2xxs dot8_iq2xs dot8_iq2s dot8_iq3xxs dot8_iq3s dot8_q2_0 dot8_iq4nl);
+        vl8!(dot8_iq2xxs dot8_iq2xs dot8_iq2s dot8_iq3xxs dot8_iq3s dot8_q2_0 dot8_iq4nl dot8_iq4xs);
         macro_rules! vl16 { ($($f:ident)*) => { $(
             pub fn $f(row: &[u8], xq: [&[Q8K]; 16]) -> [f32; 16] {
                 #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vnni")]
@@ -3003,6 +3103,20 @@ mod avx2 {
         )* } }
         vl16!(dot16_q2_0 dot16_iq4nl);
         vl4!(dot4_q8_0 dot4_iq4nl dot4_q5k dot4_q6k dot4_q4k dot4_q2k dot4_q3k dot4_iq2xxs dot4_iq2xs dot4_iq2s dot4_iq3xxs dot4_iq3s dot4_iq1s dot4_iq1m dot4_q2_0 dot4_iq4xs);
+
+        /// 8-row Q4_K prefill tile with VNNI `vpdpbusd`.
+        pub fn q4k_x8_rows<const T: usize>(tile: &[u8], xq: [&[Q8K]; T]) -> [[f32; 8]; T] {
+            #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vnni")]
+            unsafe fn k<const T: usize>(tile: &[u8], xq: [&[Q8K]; T]) -> [[f32; 8]; T] { super::q4k_x8::<T, 1>(tile, xq) }
+            unsafe { k::<T>(tile, xq) }
+        }
+
+        /// 8-row IQ4_XS prefill tile with VNNI `vpdpbusd`.
+        pub fn iq4xs_x8_rows<const T: usize>(tile: &[u8], xq: [&[Q8K]; T]) -> [[f32; 8]; T] {
+            #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vnni")]
+            unsafe fn k<const T: usize>(tile: &[u8], xq: [&[Q8K]; T]) -> [[f32; 8]; T] { super::iq4xs_x8::<T, true>(tile, xq) }
+            unsafe { k::<T>(tile, xq) }
+        }
 
         /// The 8-row prefill tiles with VNNI `vpdpbusd`.
         pub fn rows_x8(ty: GgmlType, w: &[u8], rb: usize, xq: &[impl AsRef<[Q8K]>], sc: f32, o: &mut [f32]) -> bool {
@@ -3022,6 +3136,16 @@ mod avx2 {
             }
             unsafe { k::<TAILS>(ty, w, rb, xq, sc, o, tile) }
         }
+    }
+
+    #[inline(always)]
+    pub(crate) fn eval_q4k_x8<const T: usize>(vl: bool, tile: &[u8], xq: [&[Q8K]; T]) -> [[f32; 8]; T] {
+        if vl { vl::q4k_x8_rows::<T>(tile, xq) } else { q4k_x8::<T, 0>(tile, xq) }
+    }
+
+    #[inline(always)]
+    pub(crate) fn eval_iq4xs_x8<const T: usize>(vl: bool, tile: &[u8], xq: [&[Q8K]; T]) -> [[f32; 8]; T] {
+        if vl { vl::iq4xs_x8_rows::<T>(tile, xq) } else { iq4xs_x8::<T, false>(tile, xq) }
     }
 
     /// 8-row prefill tiles compiled with base AVX-VNNI (VEX `vpdpbusd`).
@@ -4958,13 +5082,13 @@ pub fn int_dot8(ty: GgmlType) -> Option<fn(&[u8], [&[Q8K]; 8]) -> [f32; 8]> {
             return match ty {
                 GgmlType::IQ2XXS => Some(avx2::z::dot8_iq2xxs), GgmlType::IQ2XS => Some(avx2::z::dot8_iq2xs), GgmlType::IQ2S => Some(avx2::z::dot8_iq2s),
                 GgmlType::IQ3XXS => Some(avx2::z::dot8_iq3xxs), GgmlType::IQ3S => Some(avx2::z::dot8_iq3s),
-                GgmlType::Q2_0 => Some(avx2::vl::dot8_q2_0), GgmlType::IQ4NL => Some(avx2::vl::dot8_iq4nl), _ => None,
+                GgmlType::Q2_0 => Some(avx2::vl::dot8_q2_0), GgmlType::IQ4NL => Some(avx2::vl::dot8_iq4nl), GgmlType::IQ4XS => Some(avx2::vl::dot8_iq4xs), _ => None,
             };
         }
         return match ty {
             GgmlType::IQ2XXS => Some(avx2::vl::dot8_iq2xxs), GgmlType::IQ2XS => Some(avx2::vl::dot8_iq2xs), GgmlType::IQ2S => Some(avx2::vl::dot8_iq2s),
             GgmlType::IQ3XXS => Some(avx2::vl::dot8_iq3xxs), GgmlType::IQ3S => Some(avx2::vl::dot8_iq3s),
-            GgmlType::Q2_0 => Some(avx2::vl::dot8_q2_0), GgmlType::IQ4NL => Some(avx2::vl::dot8_iq4nl), _ => None,
+            GgmlType::Q2_0 => Some(avx2::vl::dot8_q2_0), GgmlType::IQ4NL => Some(avx2::vl::dot8_iq4nl), GgmlType::IQ4XS => Some(avx2::vl::dot8_iq4xs), _ => None,
         };
     }
     let _ = ty;
@@ -5025,6 +5149,10 @@ pub const Q2_X8_BLOCK: usize = 2368;
 
 /// Bytes of one Q8_0 block (32 columns) of 8 rows: d[8] as f32 (32), the values as 8 runs of 4 bytes of the 8 rows.
 pub const Q8_X8_BLOCK: usize = 288;
+
+/// Bytes of one IQ4_XS super-block (256 columns) of 8 rows: `d[8]` as f32 (32), signed scales `ls - 32` as
+/// `[sub_block][row]` `i8` bytes (64), and 8 sub-blocks of decoded `w + 128` bytes transposed as 8-row runs of 4 (2048).
+pub const IQ4XS_X8_BLOCK: usize = 2144;
 
 /// Scores 8-row prefill tiles of `w` against every activation in `xq`.
 ///
@@ -6041,6 +6169,38 @@ impl MultiExpertScratch {
         let vnni_gu_span = avx_vnni::select_span_dot(gate.ty, dg);
         #[cfg(target_feature = "avx2")]
         let vnni_dn_span = avx_vnni::select_span_dot(down.ty, dd);
+        #[cfg(target_feature = "avx2")]
+        let use_vl = avx2::has_avx512_vl() && std::env::var_os("STRATA_AVX512").is_none();
+        #[cfg(target_feature = "avx2")]
+        let x8_enabled = std::env::var("STRATA_Q4K_X8").as_deref() != Ok("0");
+        #[cfg(target_feature = "avx2")]
+        let x8_iq4xs = x8_enabled && use_iq4xs && !gate_partial && !gate_q8o && ff >= 8;
+        #[cfg(target_feature = "avx2")]
+        let x8_q4k_down = x8_enabled && !down_partial && !down_q8o && down.ty == GgmlType::Q4K && uses_avx2_dot(dd, avx2::dot_q4k) && ne >= 8;
+        #[cfg(target_feature = "avx2")]
+        macro_rules! scatter_x8 {
+            ($tile:expr, $gl:expr, $use_vl:expr, $allow8:expr, $eval:ident, $rows8:ident, $xq_at:expr, $put:expr) => {{
+                let mut j = 0;
+                if $allow8 && $use_vl {
+                    while j + 8 <= $gl {
+                        let v = avx2::vl::$rows8::<8>($tile, std::array::from_fn(|u| $xq_at(j + u)));
+                        for (u, vu) in v.into_iter().enumerate() { $put(j + u, vu); }
+                        j += 8;
+                    }
+                }
+                while j + 4 <= $gl {
+                    let v = avx2::$eval::<4>($use_vl, $tile, std::array::from_fn(|u| $xq_at(j + u)));
+                    for (u, vu) in v.into_iter().enumerate() { $put(j + u, vu); }
+                    j += 4;
+                }
+                match $gl - j {
+                    3 => for (u, vu) in avx2::$eval::<3>($use_vl, $tile, std::array::from_fn(|u| $xq_at(j + u))).into_iter().enumerate() { $put(j + u, vu); },
+                    2 => for (u, vu) in avx2::$eval::<2>($use_vl, $tile, std::array::from_fn(|u| $xq_at(j + u))).into_iter().enumerate() { $put(j + u, vu); },
+                    1 => $put(j, avx2::$eval::<1>($use_vl, $tile, [$xq_at(j)])[0]),
+                    _ => {}
+                }
+            }};
+        }
 
         let ch_gu: usize = if hs.len() <= 4 { 64 } else { 32 };
         let ch_dn: usize = if hs.len() <= 4 { 128 } else { 32 };
@@ -6078,6 +6238,14 @@ impl MultiExpertScratch {
 
         on_pool(|| {
             let (tp, dp, aq, aq8o) = (tp, dp, aq, aq8o);
+            #[cfg(target_feature = "avx2")]
+            let mut iq4_tile = if x8_iq4xs && self.g_len.iter().any(|&gl| gl >= 6) {
+                vec![0u8; ff.div_ceil(256) * IQ4XS_X8_BLOCK]
+            } else { Vec::new() };
+            #[cfg(target_feature = "avx2")]
+            let mut q4k_tile = if x8_q4k_down && self.g_len.iter().any(|&gl| gl >= 6) {
+                vec![0u8; act_blocks * X8_BLOCK]
+            } else { Vec::new() };
             loop {
                 let i = next_a.fetch_add(1, Relaxed);
                 if i >= ng * ga { break; }
@@ -6162,6 +6330,28 @@ impl MultiExpertScratch {
                         let (t, rr, lim) = if r < ff { (&ge, r, r_end.min(ff) - r) } else { (&ue, r - ff, r_end - r) };
                         let dst = unsafe { std::slice::from_raw_parts_mut(tp.0.add(2 * ff * at + r), lim) };
                         span(&t.data[rr * rbg..(rr + lim) * rbg], rbg, x0, t.scale, dst);
+                        r += lim;
+                    }
+                } else if x8_iq4xs && gl >= 6 {
+                    let mut r = r_start;
+                    while r < r_end {
+                        let (t, rr, lim) = if r < ff { (&ge, r, r_end.min(ff) - r) } else { (&ue, r - ff, r_end - r) };
+                        let mut k8 = 0;
+                        while k8 + 8 <= lim {
+                            avx2::repack_iq4xs_x8(&t.data[(rr + k8) * rbg..(rr + k8 + 8) * rbg], rbg, &mut iq4_tile);
+                            let put = |j0: usize, v: [f32; 8]| unsafe {
+                                for row_i in 0..8 {
+                                    *tp.0.add(2 * ff * at + (r + k8 + row_i) * gl + j0) = v[row_i] * t.scale;
+                                }
+                            };
+                            scatter_x8!(&iq4_tile, gl, use_vl, true, eval_iq4xs_x8, iq4xs_x8_rows, |idx: usize| -> &[Q8K] { &xq[gtoks[idx]] }, put);
+                            k8 += 8;
+                        }
+                        for off_r in k8..lim {
+                            let (rr_tail, r_out) = (rr + off_r, r + off_r);
+                            let o = unsafe { std::slice::from_raw_parts_mut(tp.0.add(2 * ff * at + r_out * gl), gl) };
+                            row_group(&t.data[rr_tail * rbg..(rr_tail + 1) * rbg], gtoks, xq, o, t.scale, dg, dg4, dg8, dgo.map(|(a, b)| (a, b, xqf_slice)), None);
+                        }
                         r += lim;
                     }
                 } else {
@@ -6289,6 +6479,22 @@ impl MultiExpertScratch {
                     let lim = r_end - r_start;
                     let dst = unsafe { std::slice::from_raw_parts_mut(dp.0.add(ne * at + r_start), lim) };
                     span(&de.data[r_start * rbd..r_end * rbd], rbd, x0, de.scale, dst);
+                } else if x8_q4k_down && gl >= 6 {
+                    let mut r = r_start;
+                    while r + 8 <= r_end {
+                        avx2::repack_q4k_x8(&de.data[r * rbd..(r + 8) * rbd], rbd, &mut q4k_tile);
+                        let put = |j0: usize, v: [f32; 8]| unsafe {
+                            for row_i in 0..8 {
+                                *dp.0.add(ne * at + (r + row_i) * gl + j0) = v[row_i] * de.scale;
+                            }
+                        };
+                        scatter_x8!(&q4k_tile, gl, use_vl, false, eval_q4k_x8, q4k_x8_rows, |idx: usize| -> &[Q8K] { &act[idx * act_blocks..(idx + 1) * act_blocks] }, put);
+                        r += 8;
+                    }
+                    for r in r..r_end {
+                        let o = unsafe { std::slice::from_raw_parts_mut(dp.0.add(ne * at + r * gl), gl) };
+                        row_group_with(&de.data[r * rbd..(r + 1) * rbd], gl, |j| &act[j * act_blocks..(j + 1) * act_blocks], o, de.scale, dd, dd4, dd8, None, dd16);
+                    }
                 } else {
                     for r in r_start..r_end {
                         let o = unsafe { std::slice::from_raw_parts_mut(dp.0.add(ne * at + r * gl), gl) };
@@ -7842,6 +8048,111 @@ mod tests {
                 assert_eq!(got4[k].to_bits(), want.to_bits(), "{name} dot4[{k}]: {} vs {want}", got4[k]);
             }
         }
+    }
+
+    #[cfg(target_feature = "avx2")]
+    #[test]
+    fn iq4xs_x8_and_dot8_match_scalar() {
+        let mut r = 0x9E37_79B9_7F4A_7C15u64;
+        let mut rnd = || { r ^= r << 13; r ^= r >> 7; r ^= r << 17; r as u8 };
+        for cols in [256usize, 512usize, 2048usize] {
+            let rb = GgmlType::IQ4XS.row_bytes(cols as u64);
+            let mut w: Vec<u8> = (0..8 * rb).map(|_| rnd()).collect();
+            for (bi, b) in w.chunks_exact_mut(136).enumerate() {
+                b[0..2].copy_from_slice(&f16::from_f32(0.02 + 0.005 * (bi % 7) as f32).to_le_bytes());
+            }
+            let xq: Vec<Vec<Q8K>> = (0..8)
+                .map(|t| quantize_q8k(&(0..cols).map(|i| ((i * 19 + t * 37) % 101) as f32 * 0.13 - 6.5).collect::<Vec<_>>()))
+                .collect();
+            let mut tile = vec![0u8; (cols / 256) * IQ4XS_X8_BLOCK];
+            avx2::repack_iq4xs_x8(&w, rb, &mut tile);
+
+            let v_f1: [[f32; 8]; 8] = std::array::from_fn(|t| avx2::iq4xs_x8::<1, false>(&tile, [&xq[t][..]])[0]);
+            let v_f4 = avx2::iq4xs_x8::<4, false>(&tile, [&xq[0], &xq[1], &xq[2], &xq[3]]);
+            for t in 0..4 {
+                for rr in 0..8 {
+                    assert_eq!(v_f4[t][rr].to_bits(), v_f1[t][rr].to_bits(), "f4 vs f1 cols={cols} t={t} rr={rr}");
+                }
+            }
+            for rr in 0..8 {
+                let row = &w[rr * rb..(rr + 1) * rb];
+                if avx2::has_avx512_vl() {
+                    let d8 = avx2::vl::dot8_iq4xs(row, std::array::from_fn(|t| &xq[t][..]));
+                    for t in 0..8 {
+                        assert_eq!(d8[t].to_bits(), avx2::dot_iq4xs(row, &xq[t]).to_bits(), "dot8 cols={cols} rr={rr} t={t}");
+                    }
+                }
+                for t in 0..8 {
+                    let mut exact_sb = 0.0f64;
+                    let mut abs_sum = 0.0f64;
+                    for (b, y) in row.chunks_exact(136).zip(&xq[t]) {
+                        let sh = u16::from_le_bytes([b[2], b[3]]);
+                        let (sl, qs) = (&b[4..8], &b[8..136]);
+                        let mut sb_i = 0i64;
+                        for ib in 0..8 {
+                            let ls = (((sl[ib / 2] >> (4 * (ib % 2))) & 0xF) as i32 | ((((sh >> (2 * ib)) & 3) as i32) << 4)) - 32;
+                            let q8 = &y.qs[32 * ib..32 * ib + 32];
+                            let s: i64 = (0..16).map(|j| {
+                                let q = qs[16 * ib + j];
+                                (q8[j] as i64 * KVALUES_IQ4NL[(q & 0xF) as usize] as i64)
+                                    + (q8[j + 16] as i64 * KVALUES_IQ4NL[(q >> 4) as usize] as i64)
+                            }).sum();
+                            sb_i += ls as i64 * s;
+                        }
+                        let dd = d16(b) as f64 * y.d as f64;
+                        exact_sb += dd * sb_i as f64;
+                        abs_sum += (dd * sb_i as f64).abs();
+                    }
+                    let got = v_f1[t][rr] as f64;
+                    let tol = 1e-6 * abs_sum.max(1.0);
+                    assert!((got - exact_sb).abs() <= tol, "iq4xs_x8 false vs exact cols={cols} rr={rr} t={t}: {got} vs {exact_sb}");
+                }
+            }
+            if avx2::has_avx512_vl() {
+                let v_t1: [[f32; 8]; 8] = std::array::from_fn(|t| avx2::vl::iq4xs_x8_rows::<1>(&tile, [&xq[t][..]])[0]);
+                let v_t4 = avx2::vl::iq4xs_x8_rows::<4>(&tile, [&xq[0], &xq[1], &xq[2], &xq[3]]);
+                let v_t8 = avx2::vl::iq4xs_x8_rows::<8>(&tile, std::array::from_fn(|t| &xq[t][..]));
+                for t in 0..8 {
+                    for rr in 0..8 {
+                        assert_eq!(v_t1[t][rr].to_bits(), v_f1[t][rr].to_bits(), "vnni t1 vs false cols={cols} t={t} rr={rr}");
+                        assert_eq!(v_t8[t][rr].to_bits(), v_f1[t][rr].to_bits(), "vnni t8 vs t1 cols={cols} t={t} rr={rr}");
+                        if t < 4 {
+                            assert_eq!(v_t4[t][rr].to_bits(), v_f1[t][rr].to_bits(), "vnni t4 vs t1 cols={cols} t={t} rr={rr}");
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[cfg(target_feature = "avx2")]
+    #[test]
+    fn multi_expert_scratch_gl_ge_6_x8_matches_reference() {
+        let dir = std::env::temp_dir().join(format!("strata-multi-x8-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("iq4xs_q4k_x8.gguf");
+        make_quant_moe_gguf(&path, GgmlType::IQ4XS, 23u32, GgmlType::Q4K, 12u32);
+        let g = crate::gguf::Gguf::open(&path).unwrap();
+        let m = Model::load(&g).unwrap();
+        let ne = m.cfg.n_embd;
+        let mut scratch = MultiExpertScratch::new();
+        for gl in [6usize, 7, 8, 9, 12, 16, 25] {
+            let hs: Vec<Vec<f32>> = (0..gl)
+                .map(|t| (0..ne).map(|i| ((i * 23 + t * 47 + 11) % 103) as f32 / 51.0 - 1.0).collect())
+                .collect();
+            let sels: Vec<Vec<(usize, f32)>> = (0..gl).map(|t| vec![(0, 0.7), (2 + (t % 2), 0.3)]).collect();
+            let want: Vec<Vec<f32>> = hs.iter().zip(&sels).map(|(h, s)| experts(&m, 0, h, s)).collect();
+            let got_flat = scratch.run(&m, 0, &hs, &sels).expect("fused path supported");
+            for (t, want_t) in want.iter().enumerate() {
+                let got_t = &got_flat[t * ne..(t + 1) * ne];
+                let num: f32 = got_t.iter().zip(want_t).map(|(a, b)| (a - b) * (a - b)).sum();
+                let den: f32 = want_t.iter().map(|b| b * b).sum();
+                let rel = (num / den.max(1e-12)).sqrt();
+                assert!(rel < 1e-5, "gl={gl} t={t}: rel={rel:.3e}");
+            }
+        }
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 
