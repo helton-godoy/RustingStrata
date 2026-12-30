@@ -1,5 +1,7 @@
 use clap::{Args, Parser, Subcommand};
 use anyhow::Context;
+mod agent;
+mod agent_jobs;
 mod score;
 use rusting_strata::{spark, memory};
 use rusting_strata::calibrate::{self, KnobSpec, Knobs, Measurement, Objective, SearchConfig, Workload};
@@ -688,6 +690,10 @@ struct Hosting {
     /// leaves].
     #[arg(long)]
     max_tokens: Option<usize>,
+    /// Reject requests if fewer than this many requested output tokens fit in the context.
+    /// Applies to the main inference engine. [default: disabled]
+    #[arg(long)]
+    min_output_tokens: Option<usize>,
     /// Largest HTTP request body in MiB. Saved chats (`/api/chat`, 256 MiB) and sandbox files
     /// (`/api/sandbox/file`, 48 MiB) keep at least their own limits.
     #[arg(long, value_name = "MIB", default_value_t = serve::MAX_BODY >> 20)]
@@ -3011,6 +3017,10 @@ enum Cmd {
         #[command(flatten)]
         engine: Engine,
     },
+    /// Run a resumable local coding agent session against a RustingStrata server.
+    Agent(agent::Args),
+    /// Control persistent development tasks owned by a RustingStrata server.
+    AgentJobs(agent_jobs::ClientArgs),
 }
 
 /// `rustingstrata calibrate spec …`: sweep speculative-decoding settings per task.
@@ -3438,6 +3448,8 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
         rusting_strata::memory::arm_ram_guards();
     }
     match cmd {
+        Cmd::Agent(args) => agent::run(args)?,
+        Cmd::AgentJobs(args) => agent_jobs::client(args)?,
         Cmd::Stats => {
             let f = usage_file();
             let u = serve::Usage::load(&f)?;
@@ -3742,7 +3754,8 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
             let (cpu0, split0) = (r.cpu_secs(), r.split_secs());
             let cap = room(&engine, n_prompt, n);
             let tpl = Template::detect(g.meta.get("tokenizer.chat_template").and_then(|v| v.as_str()));
-            let think_cap = Some((prompt.trim_end().ends_with("<think>"), engine.thinking_budget, tpl.think_close_newlines()));
+            let think_budget = effective_thinking_budget(None, engine.thinking_budget, cap);
+            let think_cap = Some((prompt.trim_end().ends_with("<think>"), think_budget, tpl.think_close_newlines()));
             let (out, _) = decode(&mut r, &tok, engine.mtp() > 0, &mut engine.sampler(), logits, cap, think_cap, &mut |t| { print!("{t}"); std::io::stdout().flush()?; Ok(false) })?;
             let (pp, tg) = ((t1 - t0).as_secs_f64(), t1.elapsed().as_secs_f64());
             if out.len() == cap && cap < n { eprint!("\n(stopped: the context is full at {} tokens; raise --ctx)", engine.ctx); }
@@ -4363,13 +4376,14 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
                         }
                     },
                 };
-                let think_cap = Some((prompt.trim_end().ends_with("<think>"), engine.thinking_budget, tpl.think_close_newlines()));
+                let cap = room(&engine, ids.len(), n);
+                let think_budget = effective_thinking_budget(None, engine.thinking_budget, cap);
+                let think_cap = Some((prompt.trim_end().ends_with("<think>"), think_budget, tpl.think_close_newlines()));
                 smp.hist.clear();  // the penalties count this reply only, not the earlier turns
                 // The reasoning is dim on a terminal; it starts in the prompt when the template opens the block itself.
                 let dim = term::out();
                 if dim && think_cap.is_some_and(|c| c.0) { print!("\x1b[2m"); }
                 let (h0, t0) = (r.expert_summary(), Instant::now());
-                let cap = room(&engine, ids.len(), n);
                 let (out, _) = decode(&mut r, &tok, engine.mtp() > 0, &mut smp, logits, cap, think_cap, &mut |t| {
                     if dim { print!("{}", t.replace("<think>", "\x1b[2m<think>").replace("</think>", "</think>\x1b[0m")); } else { print!("{t}"); }
                     std::io::stdout().flush()?;
@@ -4439,8 +4453,8 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
             // An empty key file would leave the server open to anyone.
             anyhow::ensure!(host.api_keys.is_none() || !users.is_empty() || api_key.is_some(), "the key file has no keys");
             let keys = std::sync::Arc::new(std::sync::RwLock::new(serve::Keys { admin: api_key, users }));
-            // Beside the default models folder (its parent), whatever --models-dir says.
-            let mcp = mcp.or_else(|| std::env::var_os("STRATA_MCP").map(PathBuf::from)).unwrap_or_else(|| models_dir_default().with_file_name("mcp.json"));
+            // Keep the MCP store separate from the configured model directory.
+            let mcp = mcp.or_else(|| std::env::var_os("STRATA_MCP").map(PathBuf::from)).unwrap_or_else(|| data_dir_default().join("mcp.json"));
             // The page's chats (`chats/`) and the sandbox's files (`workspaces/`) go beside the MCP file.
             let store = std::sync::Arc::new(mcp.parent().map_or_else(PathBuf::new, PathBuf::from));
             let hub = std::sync::Arc::new(rusting_strata::mcp::Hub::new(mcp));
@@ -4460,6 +4474,9 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
                 Err(e) if open && e.kind() == std::io::ErrorKind::AddrInUse => { open_browser(&url); return Ok(()); }
                 l => l?,
             };
+            let agent_queue = agent_jobs::Queue::open(&store, listener.local_addr()?, keys.clone())
+                .map_err(|error| { eprintln!("Persistent agent tasks unavailable: {error:#}"); error })
+                .ok();
             // Connections are read on their own threads, so a client that is slow to send its request does not hold
             // up the others; complete requests run one at a time, in arrival order.
             let (tx, rx) = std::sync::mpsc::channel();
@@ -4518,6 +4535,7 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
                     }
                 }
                 let (tx, oc, st, a, k, allowed, held, hub, offer, store) = (tx.clone(), open_conns.clone(), st.clone(), a.clone(), k.clone(), allowed.clone(), held.clone(), hub.clone(), offer.clone(), store.clone());
+                let agent_queue = agent_queue.clone();
                 std::thread::spawn(move || {
                     // The guard of the MCP, sandbox and chat routes (see below). `local`: without keys only this
                     // computer, not through a proxy; `tools_ok`: that, the Host (or a key), an admin key, and JSON for a
@@ -4586,11 +4604,30 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
                     // docs/USAGE.md says to set a key there.
                     if let Ok(r) = &q && let route = r.path.split('?').next().unwrap_or_default()
                         && (matches!((r.method.as_str(), route), ("GET", "/api/mcp") | ("POST", "/api/mcp/reload" | "/api/mcp/call"))
-                            || rusting_strata::sandbox::route(&r.method, route) || rusting_strata::chats::route(&r.method, route)) {
+                            || rusting_strata::sandbox::route(&r.method, route) || rusting_strata::chats::route(&r.method, route) || route == "/api/agent/jobs" || route.starts_with("/api/agent/jobs/")) {
                         if !local(r) {
                             return reply(json!({"error": {"message": "tools and saved chats need an API key (--api-key) for requests from another computer or through a proxy", "type": "forbidden"}}), "403 Forbidden");
                         }
                         if tools_ok(r) {
+                            if route == "/api/agent/jobs" || route.starts_with("/api/agent/jobs/") {
+                                let Some(queue) = &agent_queue else {
+                                    return reply(json!({"error": {"message": "Persistent agent queue unavailable"}}), "503 Service Unavailable");
+                                };
+                                if !matches!(r.method.as_str(), "GET" | "POST") {
+                                    return reply(json!({"error": {"message": "Unsupported method"}}), "405 Method Not Allowed");
+                                }
+                                let result = if route == "/api/agent/jobs" {
+                                    queue.answer(&r.method, &r.body)
+                                } else if r.method == "GET" {
+                                    queue.observe(&r.path)
+                                } else {
+                                    return reply(json!({"error": {"message": "Unsupported method"}}), "405 Method Not Allowed");
+                                };
+                                return match result {
+                                    Ok(value) => reply(value, "200 OK"),
+                                    Err(error) => reply(json!({"error": {"message": format!("{error:#}")}}), "400 Bad Request"),
+                                };
+                            }
                             if rusting_strata::chats::route(&r.method, route) {
                                 let (status, v) = rusting_strata::chats::answer(&store, &r.method, &r.path, &r.body);
                                 return reply(v, status);
@@ -4745,7 +4782,7 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
                     let _ = tx.send((c, q, i, hold));
                 });
             });
-            let s = Serving { rx: rx.into(), waiting, stop, addr, allowed_hosts, keys, usage, max_tokens: host.max_tokens.unwrap_or(usize::MAX), dir, model: model.clone(), extra,
+            let s = Serving { rx: rx.into(), waiting, stop, addr, allowed_hosts, keys, usage, max_tokens: host.max_tokens.unwrap_or(usize::MAX), min_output_tokens: host.min_output_tokens.unwrap_or(0), dir, model: model.clone(), extra,
                 dl: Default::default(), stats, opts: Default::default(), idle: host.auto_unload.map(Duration::from_secs).into(), asleep: Default::default(), parked: Default::default(), alias: host.alias,
                 slot_dir: host.slot_save_path, #[cfg(feature = "cvec")] cvec_on: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(!engine.cvec_off)), #[cfg(feature = "cvec")] cvec_meta: Default::default(), routed, base: engine.clone() };
             // The model to load next and the /api/load request waiting for the outcome (none for --model).
@@ -6307,6 +6344,18 @@ fn think_close_str(close_nl: bool, tail: &str) -> &'static str {
     if !close_nl { "</think>" } else if tail.ends_with('\n') { "</think>\n\n" } else { "\n</think>\n\n" }
 }
 
+/// Resolve the effective `<think>` token budget for a decode capped at `n` output tokens.
+/// An explicit request `thinking_budget` (including `Some(0)`) always wins; when falling back
+/// to the server default (`default_budget > 0`), cap it at half of `n` so reasoning cannot
+/// starve the visible answer on smaller `max_tokens` requests or tight remaining context.
+fn effective_thinking_budget(req_budget: Option<usize>, default_budget: usize, n: usize) -> usize {
+    match req_budget {
+        Some(b) => b,
+        None if default_budget == 0 => 0,
+        None => default_budget.min(n / 2).max(usize::from(n >= 2)),
+    }
+}
+
 /// Decoding of up to `n` tokens after `logits`; `emit` gets each new complete piece of text and returns true to stop.
 /// When `think_cap` is `Some((start_open, budget, close_nl))` with `budget > 0`, forces `</think>\n\n` (when `close_nl`)
 /// or bare `</think>` (Qwen4, where `render_qwen4` omits newlines around `</think>`) once `out.len() >= budget`
@@ -6651,6 +6700,7 @@ struct Serving {
     keys: std::sync::Arc<std::sync::RwLock<serve::Keys>>,
     usage: Option<std::sync::Mutex<std::fs::File>>,
     max_tokens: usize,
+    min_output_tokens: usize,
     dir: PathBuf,
     /// The --model, offered beside the models folder.
     /// `--alias`.
@@ -6761,7 +6811,7 @@ impl Serving {
     fn wants_model(&self, q: &anyhow::Result<serve::Request>) -> bool {
         let Ok(r) = q else { return false };
         let keys = self.keys.read().unwrap();
-        r.method == "POST" && r.json && matches!(r.path.split('?').next(), Some("/v1/chat/completions" | "/v1/messages" | "/v1/messages/count_tokens"))
+        r.method == "POST" && r.json && matches!(r.path.split('?').next(), Some("/v1/chat/completions" | "/v1/chat/count_tokens" | "/v1/messages" | "/v1/messages/count_tokens"))
             && (keys.any() || serve::host_ok(&r.host, &self.addr, &self.allowed_hosts)) && keys.who(&r.auth).is_some()
     }
     /// SIGTERM came and the requests accepted before it are answered: `serve` returns None, so the expert profile
@@ -7596,14 +7646,19 @@ fn publish_slots(g: &GpuModel, s: &mut serve::Stats) {
     s.slot_list = (0..g.slots()).map(|i| idle_slot(g, i)).collect();
 }
 
-/// Default models folder: `$XDG_DATA_HOME`, `%LOCALAPPDATA%` on Windows, else `~/.local/share`.
-/// The totals behind `rustingstrata stats`, next to the default models folder.
-fn usage_file() -> PathBuf { models_dir_default().with_file_name("usage.json") }
+/// The totals behind `rustingstrata stats`, stored beside saved chats and MCP settings.
+fn usage_file() -> PathBuf { data_dir_default().join("usage.json") }
 
-fn models_dir_default() -> PathBuf {
+fn data_dir_default() -> PathBuf {
     std::env::var_os("XDG_DATA_HOME").or_else(|| std::env::var_os("LOCALAPPDATA")).map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(".local/share"))
-        .join("rusting_strata").join("models")
+        .join("rusting_strata")
+}
+
+/// Default models folder: `$STRATA_MODELS_DIR`, else `$XDG_DATA_HOME/rusting_strata/models`.
+fn models_dir_default() -> PathBuf {
+    std::env::var_os("STRATA_MODELS_DIR").filter(|path| !path.is_empty()).map(PathBuf::from)
+        .unwrap_or_else(|| data_dir_default().join("models"))
 }
 
 fn open_browser(url: &str) {
@@ -7706,6 +7761,12 @@ fn llama_timings(l: &serve::Last, drafts: Option<(usize, usize)>) -> serde_json:
     serve::timings(l.prompt_tokens, l.cached_tokens, l.completion_tokens, l.prefill_ms, l.decode_ms, drafts)
 }
 
+/// Shared rendering path for token counting and generation, including assistant continuations.
+fn rendered_input(jinja: Option<&Jinja>, tpl: Template, req: &serve::ChatRequest, think: bool, preserve: bool) -> anyhow::Result<(String, usize)> {
+    let (open, prompt) = tpl.generation_prompt(jinja, &req.messages, &req.tools, think, preserve)?;
+    Ok((prompt, req.messages.len() - open as usize))
+}
+
 /// The chat page, served by the connection threads of `strata serve`.
 use rusting_strata::serve::PAGE;
 
@@ -7793,11 +7854,11 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, l: Option<&mut Lo
     if !keys.any() && !serve::host_ok(&host, &s.addr, &s.allowed_hosts) { return send(&mut w, "403 Forbidden", json!({"error": {"message": "bad Host header: name this host with --allowed-hosts, or set --api-key", "type": "forbidden"}})); }
     // Unsupported requests never reach a handler. Keep the JSON check on every mutation.
     if method == "POST" && route.starts_with("/v1/") && !matches!(route,
-        "/v1/chat/completions" | "/v1/messages" | "/v1/messages/count_tokens" | "/v1/vram" | "/v1/models/unload") {
+        "/v1/chat/completions" | "/v1/chat/count_tokens" | "/v1/messages" | "/v1/messages/count_tokens" | "/v1/vram" | "/v1/models/unload") {
         if keys.who(&auth).is_none() {
             return send(&mut w, "401 Unauthorized", json!({"error":{"message":"missing or wrong API key","type":"invalid_api_key"}}));
         }
-        return send(&mut w, "404 Not Found", json!({"error":{"type":"not_supported","message":"Supported POST routes include /v1/chat/completions, /v1/messages and /v1/messages/count_tokens"}}));
+        return send(&mut w, "404 Not Found", json!({"error":{"type":"not_supported","message":"Supported POST routes include /v1/chat/completions, /v1/chat/count_tokens, /v1/messages and /v1/messages/count_tokens"}}));
     }
     // `/api/unload` also takes a form post or an empty body (a chat server's slash command), but only with a key:
     // without one, any web page could send that request from the browser of the person who runs the server.
@@ -7807,8 +7868,8 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, l: Option<&mut Lo
     let Some(who) = keys.who(&auth) else { return send(&mut w, "401 Unauthorized", json!({"error": {"message": "missing or wrong API key", "type": "invalid_api_key"}})) };
     // Customer keys may not load models, download files or read the server's stats. `/slots` is read-only slot
     // state (busy, cached tokens, owner), so it is allowed here too.
-    if !who.admin && !matches!(route, "/v1/chat/completions" | "/v1/messages" | "/v1/messages/count_tokens" | "/v1/models" | "/tokenize" | "/detokenize" | "/slots") {
-        return send(&mut w, "403 Forbidden", json!({"error": {"message": "this key may use only /v1/chat/completions, /v1/messages (and count_tokens), /v1/models, /slots, /tokenize and /detokenize", "type": "permission_error"}}));
+    if !who.admin && !matches!(route, "/v1/chat/completions" | "/v1/chat/count_tokens" | "/v1/messages" | "/v1/messages/count_tokens" | "/v1/models" | "/tokenize" | "/detokenize" | "/slots") {
+        return send(&mut w, "403 Forbidden", json!({"error": {"message": "this key may use only /v1/chat/completions, /v1/chat/count_tokens, /v1/messages (and count_tokens), /v1/models, /slots, /tokenize and /detokenize", "type": "permission_error"}}));
     }
     match (method.as_str(), route) {
         ("GET", "/api/models") => {
@@ -8071,14 +8132,18 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, l: Option<&mut Lo
             }
         }
         // The prompt's tokens as the model would see them, template and tools included.
-        ("POST", "/v1/messages/count_tokens") => {
+        ("POST", p @ ("/v1/messages/count_tokens" | "/v1/chat/count_tokens")) => {
+            let anth = p == "/v1/messages/count_tokens";
             let Some(l) = l else { return send(&mut w, "503 Service Unavailable", json!({"error": {"message": "no model loaded", "type": "server_error"}})) };
+            if !anth && matches!(l.r, Runner::Own(_)) {
+                return send(&mut w, "400 Bad Request", json!({"error": {"message": "preflight requires the main engine", "type": "invalid_request_error"}}));
+            }
             // An image the server cannot use (no projector, a URL that is not an image) gets a 400 like a malformed body.
             let muse = matches!(l.r, Runner::Own(_)) && rusting_strata::gguf::Gguf::arch(&l.target.path).as_deref() == Some(rusting_strata::muse_glimmer::ARCH);
-            if !muse && anthropic_refused(&mut w, &l.r) { return Ok(()); }
-            let n = serve::messages_body(&body).and_then(|b| serve::chat_request(&b)).and_then(|mut req| {
+            if anth && !muse && anthropic_refused(&mut w, &l.r) { return Ok(()); }
+            let n = if anth { serve::messages_body(&body).and_then(|b| serve::chat_request(&b)) } else { serve::chat_request(&body) }.and_then(|mut req| {
                 req.default_effort(e.reasoning_effort.as_deref());
-                if muse {
+                if anth && muse {
                     let effort = rusting_strata::muse_glimmer::effort_for(Some(req.think.unwrap_or(e.think_default)), req.reasoning_effort.as_deref());
                     let prompt = rusting_strata::muse_glimmer::render(&req.messages, &req.tools, effort);
                     let images: Vec<String> = req.messages.iter().flat_map(|m| m.images.iter().cloned()).collect();
@@ -8090,7 +8155,7 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, l: Option<&mut Lo
                 }
                 let (tpl, think) = l.tpl.with_effort(req.reasoning_effort.as_deref(), req.think);
                 let think = e.prepare_thinking(&mut req.messages, think);
-                let (_, prompt) = tpl.generation_prompt(l.jinja, &req.messages, &req.tools, think, req.preserve_thinking.unwrap_or(e.preserve_thinking))?;
+                let (prompt, _) = rendered_input(l.jinja, tpl, &req, think, req.preserve_thinking.unwrap_or(e.preserve_thinking))?;
                 let images: Vec<String> = req.messages.iter().flat_map(|m| m.images.iter().cloned()).collect();
                 Ok(if images.is_empty() { l.tok.encode(&prompt)?.len() } else {
                     let mmproj = e.mmproj_for(&l.target.path);
@@ -8101,6 +8166,7 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, l: Option<&mut Lo
                 })
             });
             match n {
+                Ok(n) if !anth => send(&mut w, "200 OK", json!({"input_tokens": n, "context_length": e.ctx})),
                 Ok(n) => send(&mut w, "200 OK", json!({"input_tokens": n})),
                 Err(err) => {
                     let sent = send(&mut w, "400 Bad Request", json!({"error": {"message": format!("{err:#}"), "type": "invalid_request_error"}}));
@@ -8199,11 +8265,10 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, l: Option<&mut Lo
             // An assistant message at the end is continued, not answered: the prompt stops inside it.
             let think = e.prepare_thinking(&mut req.messages, req.think);
             // A Jinja template can refuse a conversation (`raise_exception`): that is a bad request.
-            let (open, prompt) = match tpl.generation_prompt(jinja, &req.messages, &req.tools, think, preserve) {
+            let (prompt, n_hist) = match rendered_input(jinja, tpl, &req, think, preserve) {
                 Ok(x) => x,
                 Err(err) => return send(&mut w, "400 Bad Request", json!({"error": {"message": format!("{err:#}"), "type": "invalid_request_error"}})),
             };
-            let n_hist = req.messages.len() - open as usize;
             // The system and tools block, which compacted or rewritten conversations keep. These two only find cached
             // tokens to reuse: a template that refuses the shorter conversation gives nothing to reuse.
             let n_sys = req.messages.iter().take_while(|m| m.role == "system").count();
@@ -8278,8 +8343,17 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, l: Option<&mut Lo
                 Ok(c) => c,
                 Err(err) => return send(&mut w, "400 Bad Request", json!({"error": {"message": format!("{err:#}"), "type": "invalid_request_error"}})),
             };
-            let n = room(e, ids.len(), req.max_tokens.unwrap_or(usize::MAX).min(s.max_tokens));
+            let requested = req.max_tokens.unwrap_or(s.max_tokens);
+            let n = room(e, ids.len(), requested.min(s.max_tokens));
+            say!("budget {i}: context={} prompt={} requested={} server_max={} effective={}",
+                e.ctx, ids.len(), requested, s.max_tokens, n);
             if n == 0 { return send(&mut w, "400 Bad Request", json!({"error": {"message": serve::too_long(ids.len(), e.ctx), "type": "invalid_request_error"}})); }
+            let minimum = s.min_output_tokens.min(requested.min(s.max_tokens));
+            if n < minimum {
+                let message = format!("prompt is too long: {} tokens, context size {}, only {n} output tokens available; at least {minimum} required. Reduce the prompt or compact the session.", ids.len(), e.ctx);
+                say!("budget {i}: rejected, minimum_output={minimum}");
+                return send(&mut w, "400 Bad Request", json!({"error": {"message": message, "type": "invalid_request_error"}}));
+            }
             let id = format!("chatcmpl-{i}");
             let chunk = |delta: serde_json::Value, finish: Option<&str>| json!({"id": id, "object": "chat.completion.chunk", "created": created, "model": name,
                 "choices": [{"index": 0, "delta": delta, "finish_reason": finish}]});
@@ -8368,7 +8442,8 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, l: Option<&mut Lo
                     }
                 }
                 let mut last_stream_activity = Instant::now();
-                let think_cap = Some((think_open, req.thinking_budget.unwrap_or(e.thinking_budget), tpl.think_close_newlines()));
+                let think_budget = effective_thinking_budget(req.thinking_budget, e.thinking_budget, n);
+                let think_cap = Some((think_open, think_budget, tpl.think_close_newlines()));
                 decode(r, tok, e.mtp() > 0, &mut smp, logits, n, think_cap, &mut |t| {
                     s.stats.lock().unwrap().live_tokens += 1;
                     // A client that left stops the reply (a stream notices on the next write; held text writes nothing).
@@ -8466,6 +8541,16 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, l: Option<&mut Lo
             let called = calls.is_some() && (whole || stop);
             last.completion_tokens = out.len();
             last.finish = if called { "tool_calls" } else if stop { "stop" } else { "length" }.into();
+            if !called && !stop {
+                let limit = if n == e.ctx.saturating_sub(ids.len()) {
+                    "context"
+                } else if n == s.max_tokens {
+                    "server"
+                } else {
+                    "request"
+                };
+                say!("budget {i}: finish=length limit={limit} generated={}", out.len());
+            }
             let timings = llama_timings(&last, draft_counts.map(|(_, proposed, accepted)| (proposed, accepted)));
             log(&last, &experts, &drafts);
             s.stats.lock().unwrap().record(last);
@@ -8578,6 +8663,26 @@ fn qwen4_tool_stream_flushes_pending_text() {
 #[cfg(test)]
 mod messages_api_tests {
     use super::*;
+
+    #[test]
+    fn preflight_qwen4_includes_effort_and_respects_continuations() {
+        let tools_json = json!([{"type":"function","function":{"name":"read_file","description":"Read lines","parameters":{"type":"object","properties":{"path":{"type":"string"}},"required":["path"]}}}]);
+        for last in ["user", "assistant"] {
+            let body = json!({
+                "reasoning_effort": "off",
+                "tools": tools_json,
+                "messages": [{"role": "user", "content": "Fix it"}, {"role": last, "content": "ação"}],
+                "response_format": {"type": "json_object"}
+            });
+            let req = serve::chat_request(&serde_json::to_vec(&body).unwrap()).unwrap();
+            let (tpl, think) = Template::Qwen4 { effort: None }.with_effort(req.reasoning_effort.as_deref(), req.think);
+            let (s, n) = rendered_input(None, tpl, &req, think.unwrap(), false).unwrap();
+            assert!(s.contains("Reasoning effort is set to off."));
+            assert!(s.contains("read_file"));
+            assert_eq!(n, if last == "assistant" { 1 } else { 2 });
+            assert_eq!(s.ends_with("ação"), last == "assistant");
+        }
+    }
 
     /// The events a Messages API stream wrote, one line each.
     fn events(out: &[u8]) -> Vec<String> {
@@ -10958,7 +11063,7 @@ mod dockerignore_tests {
 
 #[cfg(test)]
 mod reply_cache_tests {
-    use super::{reply_keep_len, think_close_str};
+    use super::{effective_thinking_budget, reply_keep_len, think_close_str};
     use rusting_strata::chat::Template;
 
     #[test]
@@ -10982,6 +11087,17 @@ mod reply_cache_tests {
         assert_eq!(think_close_str(true, "hello\n"), "</think>\n\n");
         assert!(!Template::Qwen4 { effort: None }.think_close_newlines());
         assert!(Template::Xml.think_close_newlines());
+    }
+
+    #[test]
+    fn effective_thinking_budget_preserves_answer_room() {
+        assert_eq!(effective_thinking_budget(Some(0), 2048, 4096), 0);
+        assert_eq!(effective_thinking_budget(Some(4096), 2048, 4096), 4096);
+        assert_eq!(effective_thinking_budget(None, 0, 12288), 0);
+        assert_eq!(effective_thinking_budget(None, 2048, 12288), 2048);
+        assert_eq!(effective_thinking_budget(None, 2048, 3072), 1536);
+        assert_eq!(effective_thinking_budget(None, 2048, 1024), 512);
+        assert_eq!(effective_thinking_budget(None, 2048, 1), 0);
     }
 }
 
