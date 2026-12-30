@@ -138,10 +138,14 @@ pub use dense_stream::{
     OptimizedPlacement, PlacementEvaluation, WeightStreamConfig, WeightStreamMode,
 };
 use dense_stream::DenseStream;
+mod requant;
+pub use requant::DenseRequant;
 
 /// Optional overrides passed into `GpuModel::load_split_with`.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct GpuLoadOptions<'a> {
+    pub dense_requant: Option<DenseRequant>,
+    pub head_host: Option<bool>,
     pub strp: Option<&'a [f32]>,
 }
 #[cfg(test)]
@@ -185,11 +189,17 @@ fn f32_up(name: &str, ty: GgmlType) -> bool { ty == GgmlType::F16 && !name.conta
 /// `f32_up` tensors rewritten as `backend::upload_type` stores them, and tensors `load_part`'s gate rejects left out
 /// (the load itself then fails). Used by the Vulkan shared-memory preflight; no model is loaded.
 pub fn gpu_weight_types(g: &crate::gguf::Gguf) -> Vec<GgmlType> {
+    gpu_weight_types_for(g, None, None)
+}
+
+pub fn gpu_weight_types_for(g: &crate::gguf::Gguf, cfg: Option<&crate::config::ModelConfig>, dense_requant: Option<DenseRequant>) -> Vec<GgmlType> {
     let mut v: Vec<GgmlType> = vec![];
     for t in g.tensors.values() {
         if cpu_only(&t.name) { continue; }
         let Ok(ty) = GgmlType::from_u32(t.ty) else { continue };  // load_part rejects the tensor
-        let ty = if f32_up(&t.name, ty) { crate::backend::upload_type(ty) } else { ty };
+        let cols = t.dims.first().copied().unwrap_or(0) as usize;
+        let rows = t.dims.get(1).copied().unwrap_or(1) as usize;
+        let ty = requant::dense_upload_type(&t.name, ty, cols, rows, cfg, dense_requant);
         if ty.gpu("vulkan") && !v.contains(&ty) { v.push(ty); }  // F16 has no kernels: load_part rejects it
     }
     v
@@ -1456,7 +1466,15 @@ fn output_lora_runtime_bytes(m: &Model<'_>, has_lora_rows: bool, max_rows: usize
     factors.saturating_add(zero_bytes).saturating_add(tmp_bytes)
 }
 
-fn part_weight_bytes(m: &Model<'_>, range: std::ops::Range<usize>, last: bool, has_lora_rows: bool, max_lora_rows: usize) -> usize {
+fn upload_tensor_bytes(c: &crate::config::ModelConfig, name: &str, t: &crate::weights::Tensor<'_>, req: Option<DenseRequant>) -> usize {
+    if let Some(target_ty) = req.and_then(|r| r.target(name, t.ty, t.cols, t.rows, c)) {
+        t.rows * target_ty.row_bytes(t.cols as u64)
+    } else {
+        t.data.len()
+    }
+}
+
+fn part_weight_bytes(m: &Model<'_>, range: std::ops::Range<usize>, last: bool, has_lora_rows: bool, max_lora_rows: usize, opts: GpuLoadOptions<'_>) -> usize {
     let c = &m.cfg;
     let mut layers: Vec<usize> = range.map(|il| c.phys_layer.get(il).copied().unwrap_or(il)).collect();
     layers.sort_unstable();
@@ -1469,17 +1487,25 @@ fn part_weight_bytes(m: &Model<'_>, range: std::ops::Range<usize>, last: bool, h
     };
     // `get` rather than the file's bytes: a repacked or LoRA-baked tensor is uploaded in its new size.
     let mut total: usize = m.w.g.tensors.values().filter(|t| in_part(&t.name))
-        .filter_map(|t| m.w.get(&t.name).ok()).map(|t| t.data.len()).sum();
+        .filter_map(|t| m.w.get(&t.name).ok().map(|tensor| upload_tensor_bytes(c, &t.name, &tensor, opts.dense_requant))).sum();
     if last {
         if c.hc_n > 0 {
-            for s in ["norm", "down", "up", "inject"] { add_weight(&mut total, m.w.get(&format!("output_hc_{s}.weight"))); }
+            for s in ["norm", "down", "up", "inject"] {
+                let name = format!("output_hc_{s}.weight");
+                if let Ok(t) = m.w.get(&name) { total = total.saturating_add(upload_tensor_bytes(c, &name, &t, opts.dense_requant)); }
+            }
         } else {
             add_weight(&mut total, m.w.get("output_norm.weight"));
         }
         if let Some(baked) = output_lora_baked_bytes(m, has_lora_rows) {
             total = total.saturating_add(baked);
         } else {
-            add_weight(&mut total, m.w.get("output.weight").or_else(|_| m.w.get("token_embd.weight")));
+            if opts.head_host != Some(true) {
+                match m.w.get("output.weight") {
+                    Ok(t) => total = total.saturating_add(upload_tensor_bytes(c, "output.weight", &t, opts.dense_requant)),
+                    Err(_) => add_weight(&mut total, m.w.get("token_embd.weight")),
+                }
+            }
             total = total.saturating_add(output_lora_runtime_bytes(m, has_lora_rows, max_lora_rows));
         }
     }
@@ -1655,24 +1681,53 @@ impl<'a> GpuModel<'a> {
             ensure!(k == 0 || m.cfg.dflash.is_some(), "MiniCPM5 speculation currently supports only the DFlash draft model; MTP (--mtp without --draft-model) is not implemented");
         }
         let last = range.end == m.cfg.n_layer;
+        ensure!(
+            stream_spec.is_none() || (opts.dense_requant.is_none() && opts.head_host != Some(true)),
+            "--dense-requant and --head-host are not supported with dense layer streaming (--resident-layers)"
+        );
         // Every allocation on this device keeps the margin free, the K/V growth and scratch after the load included.
         // A margin larger than the card asks for no resident experts (the tests pass `usize::MAX / 2` for it); as a floor
         // it would refuse the weights and scratch too, so it only sets the budget there, and the after-load check below skips.
         let floor_on = crate::backend::margin_floor() && gpu.mem_info().is_ok_and(|(_, total)| vram_margin < total);
         if floor_on { gpu.set_vram_margin(vram_margin); }
-        if let Some(t) = m.w.g.tensors.values().find(|t| !cpu_only(&t.name)
-            && GgmlType::from_u32(t.ty).is_ok_and(|ty| !ty.gpu(gpu.name()) && !f32_up(&t.name, ty))) {
-            anyhow::bail!("tensor {} has type {}, which the {} backend does not support yet", t.name, GgmlType::from_u32(t.ty)?.name(), gpu.name());
-        }
         let c = &m.cfg;
+        if let Some((t, ty)) = m.w.g.tensors.values().filter(|t| !cpu_only(&t.name)).find_map(|t| {
+            let src_ty = GgmlType::from_u32(t.ty).ok()?;
+            let cols = t.dims.first().copied().unwrap_or(0) as usize;
+            let rows = t.dims.get(1).copied().unwrap_or(1) as usize;
+            let dst_ty = requant::dense_upload_type(&t.name, src_ty, cols, rows, Some(c), opts.dense_requant);
+            (!dst_ty.gpu(gpu.name()) && !f32_up(&t.name, src_ty)).then_some((t, dst_ty))
+        }) {
+            anyhow::bail!("tensor {} has type {}, which the {} backend does not support yet", t.name, ty.name(), gpu.name());
+        }
         if let Some((plan, cfg)) = &stream_spec {
             dense_stream::validate_load(m, &*gpu, range.clone(), ns, k, snap, plan, *cfg)?;
         }
         // The dense weights come from 64 MiB chunks on HIP (2 MiB rounding; see `arena`). The chunks may drop after
         // the load: every view holds its chunk in the `Buf`'s keepalive.
         let arena = arena::WeightArena::new(&*gpu);
+        let requant_saved = std::cell::Cell::new(0usize);
+        let upload_dense = |name: &str, t: crate::weights::Tensor<'_>, usage: crate::backend::WeightUse, host: bool| -> anyhow::Result<GpuTensor> {
+            let ty = opts.dense_requant.and_then(|r| r.target(name, t.ty, t.cols, t.rows, c));
+            let converted = ty.map(|ty| crate::quant::quantize_tensor_to(&t, ty))
+                .transpose().with_context(|| format!("requantize {name}"))?;
+            let weight = match (ty, &converted) {
+                (Some(ty), Some(data)) => crate::weights::Tensor { ty, data, ..t },
+                _ => t,
+            };
+            let result = if host {
+                gpu.upload_host(&weight)?.with_context(|| format!("{} does not support --head-host", gpu.name()))?
+            } else {
+                arena.upload_with_use(&*gpu, &weight, usage)?
+            };
+            if converted.is_some() {
+                let old = t.rows * crate::backend::upload_type(t.ty).row_bytes(t.cols as u64);
+                requant_saved.set(requant_saved.get() + old.saturating_sub(weight.data.len()));
+            }
+            Ok(result)
+        };
         let up_use = |name: &str, usage: crate::backend::WeightUse| -> anyhow::Result<GpuTensor> {
-            arena.upload_with_use(&*gpu, &m.w.get(name)?, usage)
+            upload_dense(name, m.w.get(name)?, usage, false)
         };
         let up = |name: &str| -> anyhow::Result<GpuTensor> { up_use(name, crate::backend::WeightUse::Other) };
         let up_mat = |name: &str| -> anyhow::Result<GpuTensor> { up_use(name, crate::backend::WeightUse::Matrix) };
@@ -1717,7 +1772,7 @@ impl<'a> GpuModel<'a> {
                     return Ok(cached.clone());
                 }
             }
-            let gt = arena.upload_with_use(&*gpu, &m.w.layer(il, s)?, usage)?;
+            let gt = upload_dense(&format!("blk.{il}.{s}"), m.w.layer(il, s)?, usage, false)?;
             lt_cache.borrow_mut().insert((p, s.to_string()), gt.clone());
             Ok(gt)
         };
@@ -1787,7 +1842,7 @@ impl<'a> GpuModel<'a> {
                 slot_state_bytes(range.clone(), &c.layers, delta_bytes, attn, uma, on_host) + draft
             };
             let max_lora_rows = TMAX.max(if chunk > 0 && ns > STEP_ROWS { ns.min(128) } else { 0 });
-            let w = part_weight_bytes(m, range.clone(), last, gpu.has_lora_rows(), max_lora_rows);
+            let w = part_weight_bytes(m, range.clone(), last, gpu.has_lora_rows(), max_lora_rows, opts);
             let room = free0.saturating_sub(w.saturating_add(vram_margin).saturating_add(1 << 29))
                 / if c.is_moe() { 2 } else { 1 };
             let room = room.saturating_sub(stage_bytes);
@@ -1851,7 +1906,7 @@ impl<'a> GpuModel<'a> {
             // extra slots instead of re-streaming them every token.
             let mib = std::env::var("STRATA_KV_RESIDENT_MIB").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(0);
             let mib_decode = std::env::var("STRATA_KV_RESIDENT_MIB_DECODE").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(0);
-            let free_w = free0.saturating_sub(part_weight_bytes(m, range.clone(), last, gpu.has_lora_rows(), TMAX) + vram_margin);
+            let free_w = free0.saturating_sub(part_weight_bytes(m, range.clone(), last, gpu.has_lora_rows(), TMAX, opts) + vram_margin);
             let resident = if mib > 0 { mib * (1 << 20) } else { free_w / 4 };
             let per_cell = n_lay * (k_row + v_row);
             let n_slots = crate::kv_stream::KvStream::slots_for(resident, per_cell).min(n_pages.max(1));
@@ -1997,6 +2052,10 @@ impl<'a> GpuModel<'a> {
                     }
                 }
             }
+            anyhow::ensure!(
+                out_adapters.is_empty() || opts.head_host != Some(true),
+                "--head-host is not supported with LoRA adapters on output.weight"
+            );
             if !out_adapters.is_empty() && gpu.has_lora_rows() && c.hadamard.is_none() {
                 let up_f32 = |v: &[Vec<f32>]| -> anyhow::Result<Buf> {
                     let f = v.concat();
@@ -2008,7 +2067,7 @@ impl<'a> GpuModel<'a> {
                     output_lora.push(LoraDown { mult, rank: e.rank, nexp: 1, a: up_f32(&e.a)?, b: up_f32(&e.b)? });
                 }
                 crate::say!("lora: output.weight ({} adapter(s)) applied at runtime on GPU", output_lora.len());
-                Some(up_mat("output.weight")?)
+                Some(arena.upload_with_use(&*gpu, &m.w.get("output.weight")?, crate::backend::WeightUse::Matrix)?)
             } else if !out_adapters.is_empty() {
                 use rayon::prelude::*;
                 let base = m.w.get("output.weight")?;
@@ -2035,9 +2094,22 @@ impl<'a> GpuModel<'a> {
                 gpu.put(&w, &b, 0)?;
                 Some(GpuTensor::new(GgmlType::F32, base.rows, base.cols, b))
             } else {
-                Some(up_mat("output.weight").or_else(|_| up_use("token_embd.weight", crate::backend::WeightUse::Embedding))?)
+                let (head_name, head_t) = match m.w.get("output.weight") {
+                    Ok(t) => ("output.weight", t),
+                    Err(e) if e.to_string().starts_with("missing tensor ") => ("token_embd.weight", m.w.get("token_embd.weight")?),
+                    Err(e) => return Err(e),
+                };
+                let host = opts.head_host == Some(true);
+                let res = upload_dense(head_name, head_t, crate::backend::WeightUse::Matrix, host)?;
+                if host {
+                    crate::say!("output head: {} MiB in mapped host memory", res.bytes() >> 20);
+                }
+                Some(res)
             }
         } else { None };
+        if let Some(r) = opts.dense_requant && requant_saved.get() > 0 {
+            crate::say!("dense requant ({}): saved {} MiB of VRAM", r.to_spec(), requant_saved.get() >> 20);
+        }
         let dflash = if k > 0 && last && ns == 1 {
             if let Some(dc) = c.dflash.clone() {
                 dflash_check(m, &dc, gpu.name())?;
@@ -8027,21 +8099,27 @@ mod tests {
         crate::testutil::make_qwen3(&path, 0);
         let g = Gguf::open(&path).unwrap();
         let m = Model::load(&g).unwrap();
-        let layers = super::part_weight_bytes(&m, 0..m.cfg.n_layer, false, true, super::TMAX);
-        let head = super::part_weight_bytes(&m, 0..0, true, true, super::TMAX);
-        let full = super::part_weight_bytes(&m, 0..m.cfg.n_layer, true, true, super::TMAX);
+        let layers = super::part_weight_bytes(&m, 0..m.cfg.n_layer, false, true, super::TMAX, super::GpuLoadOptions::default());
+        let head = super::part_weight_bytes(&m, 0..0, true, true, super::TMAX, super::GpuLoadOptions::default());
+        let full = super::part_weight_bytes(&m, 0..m.cfg.n_layer, true, true, super::TMAX, super::GpuLoadOptions::default());
         assert!(layers > 0 && head > 0);
+        let req = super::DenseRequant { ty: crate::quant::GgmlType::Q4_0, include_head: true };
+        let req_full = super::part_weight_bytes(
+            &m, 0..m.cfg.n_layer, true, true, super::TMAX,
+            super::GpuLoadOptions { dense_requant: Some(req), head_host: Some(true), ..Default::default() },
+        );
+        assert!(req_full < layers, "requant + host head ({req_full}) must shrink VRAM weight estimate below dense layers ({layers})");
         let mut free = [100., 200., (300 + head) as f64];
         super::rpc::dense_shares(&m, &mut free).unwrap();
         assert_eq!(free, [100., 200., 300.]);
         assert!(super::rpc::dense_shares(&m, &mut [head as f64]).is_err());
         assert_eq!(full, layers + head);
-        assert_eq!(super::part_weight_bytes(&m, 0..0, false, true, super::TMAX), 0);
+        assert_eq!(super::part_weight_bytes(&m, 0..0, false, true, super::TMAX, super::GpuLoadOptions::default()), 0);
         // A range split in two adds up to the whole: no layer counted twice, none missed.
         let half = m.cfg.n_layer / 2;
         assert_eq!(
-            super::part_weight_bytes(&m, 0..half, false, true, super::TMAX)
-                + super::part_weight_bytes(&m, half..m.cfg.n_layer, true, true, super::TMAX),
+            super::part_weight_bytes(&m, 0..half, false, true, super::TMAX, super::GpuLoadOptions::default())
+                + super::part_weight_bytes(&m, half..m.cfg.n_layer, true, true, super::TMAX, super::GpuLoadOptions::default()),
             full
         );
         std::fs::remove_dir_all(&dir).ok();
@@ -8059,7 +8137,7 @@ mod tests {
         let out_t = m.w.get("output.weight").unwrap();
         let (rows, cols) = (out_t.rows, out_t.cols);
         let max_rows = 32usize;
-        let base_head = super::part_weight_bytes(&m, 0..0, true, true, max_rows);
+        let base_head = super::part_weight_bytes(&m, 0..0, true, true, max_rows, super::GpuLoadOptions::default());
 
         // Attach two runtime output LoRA adapters with distinct ranks (4 and 12).
         for rank in [4usize, 12] {
@@ -8079,12 +8157,12 @@ mod tests {
         }
         let expected_factors = ((4 * cols + rows * 4) + (12 * cols + rows * 12)) * 4;
         let expected_scratch = max_rows * 4 + max_rows * 12 * 4;
-        let with_runtime_lora = super::part_weight_bytes(&m, 0..0, true, true, max_rows);
+        let with_runtime_lora = super::part_weight_bytes(&m, 0..0, true, true, max_rows, super::GpuLoadOptions::default());
         assert_eq!(with_runtime_lora, base_head + expected_factors + expected_scratch);
         // Non-last part does not pay for output LoRA.
-        assert_eq!(super::part_weight_bytes(&m, 0..0, false, true, max_rows), 0);
+        assert_eq!(super::part_weight_bytes(&m, 0..0, false, true, max_rows, super::GpuLoadOptions::default()), 0);
         // Without `has_lora_rows`, output.weight is baked to full F32 instead of runtime factors.
-        let with_baked_lora = super::part_weight_bytes(&m, 0..0, true, false, max_rows);
+        let with_baked_lora = super::part_weight_bytes(&m, 0..0, true, false, max_rows, super::GpuLoadOptions::default());
         let norm_bytes = m.w.get("output_norm.weight").unwrap().data.len();
         assert_eq!(with_baked_lora, norm_bytes + rows * cols * 4);
         std::fs::remove_dir_all(&dir).ok();

@@ -1,8 +1,11 @@
 //! GGML block layouts and scalar reference dequantization.
 //! Ported from llama.cpp `ggml-quants.c` `dequantize_row_*` (MIT License, ggml authors).
 
+pub mod requant;
 pub mod tables;
 pub mod tq_lut;
+
+pub use requant::quantize_tensor_to;
 
 use half::{bf16, f16};
 use tables::*;

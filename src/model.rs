@@ -45,6 +45,7 @@ pub struct Model<'a> {
     fast_matvec: bool,
     /// Fast CPU path: LoRA deltas added at run time instead of baked, keyed by the base tensor's data address.
     lora_rt: HashMap<usize, Vec<RtLora>>,
+    pub tmac: Option<std::sync::Arc<crate::tmac::TmacColdStore>>,
     #[cfg(feature = "cvec")]
     cvec: Option<crate::cvec::CvecHost>,
     #[cfg(feature = "cvec")]
@@ -516,7 +517,7 @@ impl<'a> Model<'a> {
     /// `moe` of each of `hs`. The tokens are grouped by expert, so an expert's rows are read once for every token of
     /// the chunk that routes to it; each token's sum keeps its route's order, so the bits are those of `moe`.
     fn moe_batch(&self, il: usize, hs: &[Vec<f32>]) -> Vec<Vec<f32>> {
-        if (!self.fast_matvec && self.cfg.arch != mellum::ARCH) || hs.len() <= 1 {
+        if !self.fast_matvec || hs.len() <= 1 || (!self.w.g.moe.no_fused && self.loras.is_empty() && self.tmac.is_some()) {
             return hs.iter().map(|h| self.moe(il, h)).collect();
         }
         let c = &self.cfg;
@@ -873,6 +874,7 @@ impl<'a> Model<'a> {
             mellum_rope,
             fast_matvec,
             lora_rt: HashMap::new(),
+            tmac: None,
             #[cfg(feature = "cvec")]
             cvec: None,
             #[cfg(feature = "cvec")]
@@ -880,6 +882,12 @@ impl<'a> Model<'a> {
         };
         m.apply_lora(loras)?;
         Ok(m)
+    }
+
+    /// Pack routed CPU experts into T-MAC bit-plane tiles (`--cold-lut`, `--cold-q2-lut`, `--cold-q3-lut`).
+    pub fn attach_tmac(&mut self, mode: crate::tmac::ColdLutMode, cache_path: Option<&Path>) -> anyhow::Result<()> {
+        self.tmac = crate::tmac::TmacColdStore::build_for_model(self, mode, cache_path)?;
+        Ok(())
     }
 
     pub fn apply_lora(&mut self, specs: &[(String, f32)]) -> anyhow::Result<()> {
@@ -1990,7 +1998,15 @@ impl<'a> Model<'a> {
 
     /// Router, top-k and the weighted sum of routed experts (no shared expert).
     pub fn routed_experts(&self, il: usize, h: &[f32]) -> Vec<f32> {
-        self.project_routed_experts(il, h, &self.route(il, h))
+        let route = self.route(il, h);
+        if !self.w.g.moe.no_fused
+            && self.loras.is_empty()
+            && self.cfg.hadamard.is_none()
+            && self.tmac.as_deref().is_some_and(|tm| tm.layer_mats(il).is_some())
+        {
+            return crate::cpu_moe::experts(self, il, h, &route);
+        }
+        self.project_routed_experts(il, h, &route)
     }
 
     pub(crate) fn project_expert(&self, il: usize, e: usize, h: &[f32]) -> Vec<f32> {

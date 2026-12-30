@@ -1080,9 +1080,35 @@ const HA_T: usize = 64;
 const HA_W: usize = 64 * 514;
 // Registered pages can have a separate device address on Windows. The CPU callback
 // needs the original mapping for both the KV cache and its staging buffers.
-struct HostKv { _map: memmap2::MmapMut, host: usize }
+struct HostKv { _map: memmap2::MmapMut, host: usize, ctx: Arc<CudaContext> }
 impl Drop for HostKv {
-    fn drop(&mut self) { unsafe { let _ = sys::cuMemHostUnregister(self.host as *mut _); } }
+    fn drop(&mut self) {
+        if self.ctx.bind_to_thread().is_ok() {
+            unsafe { let _ = sys::cuMemHostUnregister(self.host as *mut _); }
+        }
+    }
+}
+
+fn mapped_host_buf(ctx: &Arc<CudaContext>, bytes: usize, fill: impl FnOnce(&mut [u8])) -> anyhow::Result<Buf> {
+    // Anonymous memory on 2 MB huge pages, pinned and mapped into the device with cuMemHostRegister.
+    const HP: usize = 2 << 20;
+    let len = bytes.max(1).next_multiple_of(HP);
+    let mut m = memmap2::MmapMut::map_anon(len + HP)?;
+    #[cfg(target_os = "linux")]
+    let _ = m.advise(memmap2::Advice::HugePage);
+    let base = m.as_mut_ptr() as usize;
+    let h = base.next_multiple_of(HP);
+    let offset = h - base;
+    fill(&mut m[offset..offset + bytes]);
+    ctx.bind_to_thread()?;
+    let r = unsafe { sys::cuMemHostRegister_v2(h as *mut _, len, sys::CU_MEMHOSTREGISTER_DEVICEMAP | sys::CU_MEMHOSTREGISTER_PORTABLE) };
+    anyhow::ensure!(r == sys::CUresult::CUDA_SUCCESS, "cuMemHostRegister: {r:?}");
+    // From here a failure drops `reg`, which unregisters the range before the mapping goes.
+    let reg = HostKv { _map: m, host: h, ctx: Arc::clone(ctx) };
+    let mut dev = 0;
+    let r = unsafe { sys::cuMemHostGetDevicePointer_v2(&mut dev, h as *mut _, 0) };
+    anyhow::ensure!(r == sys::CUresult::CUDA_SUCCESS, "cuMemHostGetDevicePointer: {r:?}");
+    Ok(Buf::new(dev, bytes, reg))
 }
 struct HostStage { buf: Buf, host: usize }
 
@@ -2340,26 +2366,29 @@ impl Backend for Gpu {
         Ok(())
     }
 
+    fn upload_host(&self, t: &crate::weights::Tensor) -> anyhow::Result<Option<crate::backend::GpuTensor>> {
+        let ty = crate::backend::upload_type(t.ty);
+        let buf = mapped_host_buf(&self.ctx, t.rows * ty.row_bytes(t.cols as u64), |out| {
+            if ty == t.ty {
+                out.copy_from_slice(t.data);
+            } else {
+                let mut values = vec![0f32; t.cols];
+                for (src, dst) in t.data.chunks_exact(t.row_bytes()).zip(out.chunks_exact_mut(4 * t.cols)) {
+                    crate::quant::dequant_row(t.ty, src, &mut values);
+                    for (v, b) in values.iter().zip(dst.chunks_exact_mut(4)) {
+                        b.copy_from_slice(&v.to_le_bytes());
+                    }
+                }
+            }
+        })?;
+        Ok(Some(crate::backend::GpuTensor::new(ty, t.rows, t.cols, buf).with_scale(t.scale)))
+    }
+
     fn alloc_host(&self, bytes: usize) -> anyhow::Result<Buf> {
-        // Anonymous memory on 2 MB huge pages (the CPU attention walks it all each token: 4 KB pages cost ~30% in
-        // TLB misses), then pinned and mapped into the device with cuMemHostRegister.
-        const HP: usize = 2 << 20;
-        let len = bytes.max(1).next_multiple_of(HP);
-        let mut m = memmap2::MmapMut::map_anon(len + HP)?;
-        #[cfg(target_os = "linux")]
-        let _ = m.advise(memmap2::Advice::HugePage);
-        let base = m.as_mut_ptr() as usize;
-        let h = base.next_multiple_of(HP);
-        unsafe { std::ptr::write_bytes(h as *mut u8, 0, len) };
-        self.ctx.bind_to_thread()?;
-        let r = unsafe { sys::cuMemHostRegister_v2(h as *mut _, len, sys::CU_MEMHOSTREGISTER_DEVICEMAP | sys::CU_MEMHOSTREGISTER_PORTABLE) };
-        anyhow::ensure!(r == sys::CUresult::CUDA_SUCCESS, "cuMemHostRegister: {r:?}");
-        // From here a failure drops `reg`, which unregisters the range before the mapping goes.
-        let reg = HostKv { _map: m, host: h };
-        let mut dev = 0;
-        let r = unsafe { sys::cuMemHostGetDevicePointer_v2(&mut dev, h as *mut _, 0) };
-        anyhow::ensure!(r == sys::CUresult::CUDA_SUCCESS, "cuMemHostGetDevicePointer: {r:?}");
-        let b = Buf::new(dev, bytes, reg);
+        let b = mapped_host_buf(&self.ctx, bytes, |data| {
+            // SAFETY: `data` is a freshly allocated writable slice of `bytes` bytes.
+            unsafe { std::ptr::write_bytes(data.as_mut_ptr(), 0, data.len()) };
+        })?;
         // The staging of `attn_host`, made here at load time: allocating inside a graph capture breaks it.
         let mut st = HA_STAGE.lock().unwrap();
         if st.is_none() {

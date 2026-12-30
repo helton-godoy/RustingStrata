@@ -97,6 +97,18 @@ struct Engine {
     /// Accelerate CPU generation using Q8_K activations. This can change logits and generated tokens.
     #[arg(long)]
     fast_cpu: bool,
+    /// Pack cold CPU routed experts into T-MAC bit-plane lookup tables (auto-precision 2-4 bit, zero gather).
+    #[arg(long, conflicts_with_all = ["cold_q2_lut", "cold_q3_lut"])]
+    cold_lut: bool,
+    /// Pack cold CPU routed experts into 2-bit T-MAC lookup tables (`~2.5 bpw`, halves DDR4 traffic).
+    #[arg(long, conflicts_with_all = ["cold_lut", "cold_q3_lut"])]
+    cold_q2_lut: bool,
+    /// Pack cold CPU routed experts into 3-bit symmetric T-MAC lookup tables (`3.5 bpw`).
+    #[arg(long, conflicts_with_all = ["cold_lut", "cold_q2_lut"])]
+    cold_q3_lut: bool,
+    /// Persistent `"TMAC\x00\x01"` mmap cache file for T-MAC packed cold CPU experts.
+    #[arg(long, value_name = "PATH")]
+    cold_lut_cache: Option<PathBuf>,
     /// Load model weights into anonymous RAM when they fit with 6 GiB to spare. Pin for CUDA transfers when possible.
     /// Qwen4 and the other MoE models of the main engine on a discrete Vulkan card: the experts, as many as fit, then
     /// move to RAM the GPU copies from directly.
@@ -134,6 +146,13 @@ struct Engine {
     /// gives one per device in `--device` order, and `0:512,1:256` gives one per GPU index.
     #[arg(long, value_delimiter = ',')]
     vram_margin: Vec<String>,
+    /// Requantize eligible dense GPU weights at load time. Changes model numerics.
+    /// Formats: q4_0, q5_0, q8_0, iq4_nl. Add +head to include output.weight.
+    #[arg(long, value_name = "SPEC")]
+    dense_requant: Option<rusting_strata::gpu_model::DenseRequant>,
+    /// Keep the output projection in mapped host RAM on CUDA. Frees VRAM but reads the head over PCIe.
+    #[arg(long)]
+    head_host: bool,
     /// Speculative decoding with the model's MTP draft head, N drafts per step (GPU; sampling keeps its distribution, greedy output can differ at a near tie)
     /// [default: calibrated, else 0].
     #[arg(long, value_name = "N", default_missing_value = "1", num_args = 0..=1)]
@@ -589,6 +608,9 @@ struct CalibSetup {
     /// CPU pinning topology mode: off, physical-all, dedicated-host, pcores, or pcores-smt (`--pin` aliases dedicated-host).
     #[arg(long, value_name = "MODE")]
     pin_mode: Option<rusting_strata::gguf::PinMode>,
+    /// Requantize eligible dense GPU weights at load time. Formats: q4_0, q5_0, q8_0, iq4_nl, optionally followed by +head.
+    #[arg(long, value_name = "SPEC")]
+    dense_requant: Option<rusting_strata::gpu_model::DenseRequant>,
     /// As `--prefill-cpu` of the other commands.
     #[arg(long)]
     prefill_cpu: bool,
@@ -623,6 +645,7 @@ impl CalibSetup {
         val("--cpu-frac", self.cpu_frac.map(|n| n.to_string()));
         val("--host-share", self.host_share.map(|n| n.to_string()));
         val("--pin-mode", self.pin_mode.map(|m| m.as_str().to_string()));
+        val("--dense-requant", self.dense_requant.map(|r| r.to_spec()));
         for (flag, on) in [("--arena", self.arena), ("--pin", self.pin), ("--prefill-cpu", self.prefill_cpu)] {
             if on { a.push(flag.to_string()); }
         }
@@ -1435,7 +1458,7 @@ impl Engine {
         if self.fixed_experts { unsafe { std::env::set_var("STRATA_FIXED_EXPERTS", "1") } }  // read by ExpertCache::new
         // Before the first weight is uploaded: fail if a pipeline these weight types need does not fit the device's
         // shared memory (Vulkan; a no-op elsewhere). No pipeline or model buffer exists yet.
-        let mut types = rusting_strata::gpu_model::gpu_weight_types(&m.w.g);
+        let mut types = rusting_strata::gpu_model::gpu_weight_types_for(&m.w.g, Some(&m.cfg), self.dense_requant);
         if let Some(dm) = &m.draft_model {
             for t in rusting_strata::gpu_model::gpu_weight_types(&dm.w.g) {
                 if !types.contains(&t) {
@@ -1476,14 +1499,21 @@ impl Engine {
         let strp_path = self.strp_profile.clone()
             .or_else(|| std::env::var_os("STRATA_STRP_PROFILE").filter(|p| !p.is_empty()).map(PathBuf::from));
         anyhow::ensure!(strp_path.is_none() || std::env::var_os("STRATA_FIXED_EXPERTS").is_none(), "--strp-profile conflicts with fixed expert placement");
-        anyhow::ensure!(self.rpc.is_empty() || strp_path.is_none(), "STRP placement requires local layers");
+        anyhow::ensure!(
+            self.rpc.is_empty() || (self.dense_requant.is_none() && !self.head_host && strp_path.is_none()),
+            "dense requant, --head-host and STRP placement require local layers"
+        );
         let strp = strp_path.as_deref().map(|path| {
             anyhow::ensure!(m.cfg.is_moe(), "--strp-profile requires a model with routed experts");
             let scores = rusting_strata::expert_cache::load_strp_profile(path, m.cfg.n_layer, m.cfg.n_expert)?;
             say!("STRP expert profile: {}", path.display());
             Ok::<_, anyhow::Error>(scores)
         }).transpose()?;
-        let load_opts = rusting_strata::gpu_model::GpuLoadOptions { strp: strp.as_deref() };
+        let load_opts = rusting_strata::gpu_model::GpuLoadOptions {
+            dense_requant: self.dense_requant,
+            head_host: self.head_host.then_some(true),
+            strp: strp.as_deref(),
+        };
         let mut bk = Some(bk);
         let mut g = if let Some(res) = self.resident_layers {
             self.load_streaming(m, bk.take().unwrap(), margins[0], k, res, stream_cfg.unwrap_or_default())?
@@ -1690,6 +1720,7 @@ impl Engine {
             arena: self.arena,
             pin: self.pin,
             pin_mode: self.pin_mode,
+            dense_requant: self.dense_requant,
             prefill_cpu: self.prefill_cpu,
             cpu_frac: self.cpu_frac,
             host_share: (self.host_share != 0).then_some(self.host_share),
@@ -2473,9 +2504,26 @@ impl Engine {
         }
     }
 
+    fn cold_lut_mode(&self) -> Option<rusting_strata::tmac::ColdLutMode> {
+        if self.cold_q2_lut {
+            Some(rusting_strata::tmac::ColdLutMode::Q2)
+        } else if self.cold_q3_lut {
+            Some(rusting_strata::tmac::ColdLutMode::Q3)
+        } else if self.cold_lut {
+            Some(rusting_strata::tmac::ColdLutMode::Auto)
+        } else {
+            None
+        }
+    }
+
     fn load_inference_model<'a>(&self, g: &'a Gguf, aux: Option<&'a Gguf>) -> anyhow::Result<Model<'a>> {
+        let cold_mode = self.cold_lut_mode();
+        let fast_matvec = (self.fast_cpu || cold_mode.is_some()) && !self.gpu;
         #[cfg_attr(not(feature = "cvec"), allow(unused_mut))]
-        let mut m = Model::load_with_matvec(g, aux, &self.lora_specs(), self.fast_cpu && !self.gpu)?;
+        let mut m = Model::load_with_matvec(g, aux, &self.lora_specs(), fast_matvec)?;
+        if let Some(mode) = cold_mode {
+            m.attach_tmac(mode, self.cold_lut_cache.as_deref())?;
+        }
         #[cfg(feature = "cvec")]
         if let Some(spec) = self.cvec_spec()? {
             let host = rusting_strata::cvec::CvecHost::load(&spec, m.cfg.n_layer, m.cfg.n_embd, &m.cfg.arch)?;

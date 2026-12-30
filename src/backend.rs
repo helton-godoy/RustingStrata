@@ -642,6 +642,8 @@ pub trait Backend: Send {
         Ok(GpuTensor::new(t.ty, t.rows, t.cols, b).with_scale(t.scale))
     }
 
+    fn upload_host(&self, _t: &Tensor) -> anyhow::Result<Option<GpuTensor>> { Ok(None) }
+
     /// u16 words of a KV cache buffer for `n` values at head width `hd` in the K format (and, separately, the V
     /// format). `kv_row_words` is the size of one K buffer plus one V buffer.
     fn kv_words(&self, n: usize, hd: usize) -> usize;

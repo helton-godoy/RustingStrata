@@ -33,6 +33,7 @@ pub mod metal;
 pub mod gpu_model;
 pub mod bus_router;
 pub mod cpu_moe;
+pub mod tmac;
 pub mod expert_cache;
 pub mod cpu_worker;
 pub mod serve;

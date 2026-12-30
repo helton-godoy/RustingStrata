@@ -5469,6 +5469,12 @@ pub fn experts(m: &Model, il: usize, h: &[f32], sel: &[(usize, f32)]) -> Vec<f32
     if m.cfg.arch == crate::mellum::config::ARCH {
         return m.project_routed_experts(il, h, sel);
     }
+    if m.cfg.hadamard.is_none()
+        && !m.w.g.moe.no_fused
+        && m.tmac.as_deref().is_some_and(|tm| tm.layer_mats(il).is_some())
+    {
+        return DecodeExpertScratch::new().run(m, il, h, sel).to_vec();
+    }
     let c = &m.cfg;
     let mut y = vec![0f32; c.n_embd];
     if sel.is_empty() { return y; }
@@ -5556,11 +5562,15 @@ fn fused_q8k_dot(layout: Projection) -> Q8KDot {
     }
 }
 
-/// Whether the fused CPU experts support layer `il` (integer kernels for gate, up and down, no rotation).
+/// Whether the fused CPU experts support layer `il` (T-MAC or integer kernels for gate, up and down, no rotation).
 pub fn fused_experts_supported(m: &Model, il: usize) -> bool {
+    if m.cfg.hadamard.is_some() { return false; }
+    if m.tmac.as_deref().is_some_and(|tm| tm.layer_mats(il).is_some()) {
+        return true;
+    }
     let t = |s: &str| m.w.layer(il, s).ok();
     let (Some(g), Some(u), Some(d)) = (t("ffn_gate_exps.weight"), t("ffn_up_exps.weight"), t("ffn_down_exps.weight")) else { return false };
-    m.cfg.hadamard.is_none() && g.ty == u.ty && [&g, &d].into_iter().all(|t| {
+    g.ty == u.ty && [&g, &d].into_iter().all(|t| {
         float_dot(t.ty).is_none()
             && matches!(projection(m, t, q8o::q8o_opt_in(), true), Projection::Q8O | Projection::Q8K(_) | Projection::PartialQ8K(_))
     })
@@ -5629,6 +5639,9 @@ pub struct DecodeExpertScratch {
     input_iq4xs: Vec<avx2::Iq4XsQ8>,
     activation: Vec<Q8K>,
     act_q8o: Vec<q8o::Q8O>,
+    tmac_in_g: crate::tmac::TmacActivation,
+    tmac_in_u: Option<crate::tmac::TmacActivation>,
+    tmac_act: Vec<crate::tmac::TmacActivation>,
     left: Vec<std::sync::atomic::AtomicUsize>,
     down_chunks: Vec<std::sync::atomic::AtomicUsize>,
 }
@@ -5640,7 +5653,11 @@ impl DecodeExpertScratch {
             input: Vec::new(), input_q8o: Vec::new(),
             #[cfg(target_feature = "avx2")]
             input_iq4xs: Vec::new(),
-            activation: Vec::new(), act_q8o: Vec::new(), left: Vec::new(), down_chunks: Vec::new(),
+            activation: Vec::new(), act_q8o: Vec::new(),
+            tmac_in_g: crate::tmac::TmacActivation::default(),
+            tmac_in_u: None,
+            tmac_act: Vec::new(),
+            left: Vec::new(), down_chunks: Vec::new(),
         }
     }
 
@@ -5669,6 +5686,70 @@ impl DecodeExpertScratch {
         self.combined.resize(ne, 0.0);
         self.combined.fill(0.0);
         if k == 0 { return &self.combined; }
+        let tmac = if !q8o_on && m.cfg.hadamard.is_none() {
+            m.tmac.as_deref().and_then(|tm| Some((tm, tm.layer_mats(il)?)))
+        } else { None };
+        let (gu_rows, down_rows) = (if tmac.is_some() { 128usize } else { 64usize }, 128usize);
+        let (ga, da) = ((2 * ff).div_ceil(gu_rows), ne.div_ceil(down_rows));
+        let blocks = ff.div_ceil(256);
+        self.gate_up.resize(self.gate_up.len().max(2 * k * ff), 0.0);
+        self.output.resize(self.output.len().max(k * ne), 0.0);
+        self.left.resize_with(self.left.len().max(k), || AtomicUsize::new(0));
+        self.down_chunks.resize_with(self.down_chunks.len().max(k), || AtomicUsize::new(0));
+        let (left, down_chunks) = (&self.left[..k], &self.down_chunks[..k]);
+        for counter in left { counter.store(ga, Relaxed); }
+        for counter in down_chunks { counter.store(usize::MAX, Relaxed); }
+        let (ap, op) = (SendPtr(self.gate_up.as_mut_ptr()), SendPtr(self.output.as_mut_ptr()));
+        let next_a = AtomicUsize::new(0);
+
+        if let Some((tm, (tm_g, tm_u, tm_d))) = tmac {
+            self.tmac_in_g.build(h, tm_g.fmt.group_size);
+            let in_u = if tm_u.fmt.group_size == tm_g.fmt.group_size {
+                &self.tmac_in_g
+            } else {
+                let u_buf = self.tmac_in_u.get_or_insert_with(Default::default);
+                u_buf.build(h, tm_u.fmt.group_size);
+                &*u_buf
+            };
+            let in_g = &self.tmac_in_g;
+            self.tmac_act.resize_with(k, Default::default);
+            let taqp = SendPtr(self.tmac_act.as_mut_ptr());
+            on_pool(|| {
+                let (ap, op, taqp) = (ap, op, taqp);
+                let mut swiglu = vec![0.0f32; ff];
+                loop {
+                    let i = next_a.fetch_add(1, Relaxed);
+                    if i >= k * ga { break; }
+                    let (j, ch) = (i / ga, i % ga);
+                    let e = sel[j].0;
+                    let r_start = ch * gu_rows;
+                    let r_end = ((ch + 1) * gu_rows).min(2 * ff);
+                    if r_start < ff {
+                        let hi = r_end.min(ff);
+                        tm.gemv_rows(tm_g, e, r_start, hi, &[in_g], |_, r, v| unsafe { *ap.0.add(2 * j * ff + r) = v; });
+                    }
+                    if r_end > ff {
+                        let lo = r_start.saturating_sub(ff);
+                        let hi = r_end - ff;
+                        tm.gemv_rows(tm_u, e, lo, hi, &[in_u], |_, r, v| unsafe { *ap.0.add(2 * j * ff + ff + r) = v; });
+                    }
+                    if left[j].fetch_sub(1, AcqRel) == 1 {
+                        let g = unsafe { std::slice::from_raw_parts(ap.0.add(2 * j * ff), 2 * ff) };
+                        let (gate_s, up_s) = g.split_at(ff);
+                        for ((dst, &gv), &uv) in swiglu.iter_mut().zip(gate_s).zip(up_s) { *dst = ops::silu(gv) * uv; }
+                        unsafe { (&mut *taqp.0.add(j)).build(&swiglu, tm_d.fmt.group_size); }
+                        down_chunks[j].store(da, Release);
+                    }
+                }
+                let mut cursor = 0;
+                while let Some((j, ch)) = claim_down(down_chunks, &mut cursor, da) {
+                    let act_j = unsafe { &*taqp.0.add(j) };
+                    let r_start = ch * down_rows;
+                    let r_end = ((ch + 1) * down_rows).min(ne);
+                    tm.gemv_rows(tm_d, sel[j].0, r_start, r_end, &[act_j], |_, r, v| unsafe { *op.0.add(j * ne + r) = v; });
+                }
+            });
+        } else {
         let t = |s: &str| m.w.layer(il, s).unwrap_or_else(|e| panic!("{e:#}"));
         let (gate, up, down) = (t("ffn_gate_exps.weight"), t("ffn_up_exps.weight"), t("ffn_down_exps.weight"));
         let gate_layout = projection(m, &gate, q8o_on, true);
@@ -5687,29 +5768,13 @@ impl DecodeExpertScratch {
         }
         let xq = &self.input;
         let xq_q8o = &self.input_q8o;
-        let (gu_rows, down_rows) = (64usize, 128usize);
-        let (ga, da) = ((2 * ff).div_ceil(gu_rows), ne.div_ceil(down_rows));
-        let blocks = ff.div_ceil(256);
         let q8o_blocks = if down_q8o { ff / 32 } else { 0 };
-        self.gate_up.resize(self.gate_up.len().max(2 * k * ff), 0.0);
-        self.output.resize(self.output.len().max(k * ne), 0.0);
         if down_q8o {
             self.act_q8o.resize(self.act_q8o.len().max(k * q8o_blocks), q8o::Q8O::default());
         } else {
             self.activation.resize_with(self.activation.len().max(k * blocks), || Q8K { d: 0.0, qs: [0; 256], bs: [0; 16] });
         }
-        self.left.resize_with(self.left.len().max(k), || AtomicUsize::new(0));
-        self.down_chunks.resize_with(self.down_chunks.len().max(k), || AtomicUsize::new(0));
-        let (left, down_chunks) = (&self.left[..k], &self.down_chunks[..k]);
-        for counter in left { counter.store(ga, Relaxed); }
-        for counter in down_chunks { counter.store(usize::MAX, Relaxed); }
-        let (ap, op, aq, aq8o) = (
-            SendPtr(self.gate_up.as_mut_ptr()),
-            SendPtr(self.output.as_mut_ptr()),
-            SendPtr(self.activation.as_mut_ptr()),
-            SendPtr(self.act_q8o.as_mut_ptr()),
-        );
-        let next_a = AtomicUsize::new(0);
+        let (aq, aq8o) = (SendPtr(self.activation.as_mut_ptr()), SendPtr(self.act_q8o.as_mut_ptr()));
         let (rbg, rbd) = (gate.row_bytes(), down.row_bytes());
         #[cfg(target_feature = "avx2")]
         let use_iq4xs = !gate_q8o && !gate_partial && gate.ty == GgmlType::IQ4XS && uses_avx2_dot(dg, avx2::dot_iq4xs);
@@ -5854,6 +5919,7 @@ impl DecodeExpertScratch {
                 }
             }
         });
+        }
         if !m.loras.is_empty() {
             let name = format!("blk.{il}.ffn_down_exps.weight");
             for (j, &(e, _)) in sel.iter().enumerate() {
@@ -5990,6 +6056,9 @@ pub struct MultiExpertScratch {
     xq_iq4xs: Vec<Vec<avx2::Iq4XsQ8>>,
     activation: Vec<Q8K>,
     act_q8o: Vec<q8o::Q8O>,
+    tmac_in_g: Vec<crate::tmac::TmacActivation>,
+    tmac_in_u: Vec<crate::tmac::TmacActivation>,
+    tmac_act: Vec<crate::tmac::TmacActivation>,
     left: Vec<std::sync::atomic::AtomicUsize>,
     down_chunks: Vec<std::sync::atomic::AtomicUsize>,
 }
@@ -6002,7 +6071,11 @@ impl MultiExpertScratch {
             xq: Vec::new(), xqf: Vec::new(), inputs_q8o: Vec::new(),
             #[cfg(target_feature = "avx2")]
             xq_iq4xs: Vec::new(),
-            activation: Vec::new(), act_q8o: Vec::new(), left: Vec::new(), down_chunks: Vec::new(),
+            activation: Vec::new(), act_q8o: Vec::new(),
+            tmac_in_g: Vec::new(),
+            tmac_in_u: Vec::new(),
+            tmac_act: Vec::new(),
+            left: Vec::new(), down_chunks: Vec::new(),
         }
     }
 
@@ -6066,6 +6139,95 @@ impl MultiExpertScratch {
             idx = end;
         }
         let ng = self.g_exp.len();
+        if !q8o_on
+            && m.cfg.hadamard.is_none()
+            && let Some(tm) = m.tmac.as_deref()
+            && let Some((tm_g, tm_u, tm_d)) = tm.layer_mats(il)
+        {
+            let ch_gu: usize = if hs.len() <= 4 { 64 } else { 32 };
+            let ch_dn: usize = if hs.len() <= 4 { 128 } else { 32 };
+            let (ga, da) = ((2 * ff).div_ceil(ch_gu), ne.div_ceil(ch_dn));
+            self.gate_up.resize(self.gate_up.len().max(2 * k * ff), 0.0);
+            self.down_out.resize(self.down_out.len().max(k * ne), 0.0);
+            self.left.resize_with(self.left.len().max(ng), || AtomicUsize::new(0));
+            self.down_chunks.resize_with(self.down_chunks.len().max(ng), || AtomicUsize::new(0));
+            let (left, down_chunks) = (&self.left[..ng], &self.down_chunks[..ng]);
+            for c_l in left { c_l.store(ga, Relaxed); }
+            for c_d in down_chunks { c_d.store(usize::MAX, Relaxed); }
+            let (tp, dp) = (SendPtr(self.gate_up.as_mut_ptr()), SendPtr(self.down_out.as_mut_ptr()));
+            let next_a = AtomicUsize::new(0);
+            let (g_exp, g_start, g_len, toks_flat) = (&self.g_exp, &self.g_start, &self.g_len, &self.toks_flat);
+            self.tmac_in_g.resize_with(hs.len(), Default::default);
+            if hs.len() <= 4 {
+                for (dst, h) in self.tmac_in_g[..hs.len()].iter_mut().zip(hs.iter()) {
+                    dst.build(h, tm_g.fmt.group_size);
+                }
+            } else {
+                self.tmac_in_g[..hs.len()].par_iter_mut().zip(hs.par_iter()).for_each(|(dst, h)| {
+                    dst.build(h, tm_g.fmt.group_size);
+                });
+            }
+            let same_in_gs = tm_u.fmt.group_size == tm_g.fmt.group_size;
+            if !same_in_gs {
+                self.tmac_in_u.resize_with(hs.len(), Default::default);
+                for (dst, h) in self.tmac_in_u[..hs.len()].iter_mut().zip(hs.iter()) {
+                    dst.build(h, tm_u.fmt.group_size);
+                }
+            }
+            let in_g = &self.tmac_in_g[..hs.len()];
+            let in_u = if same_in_gs { in_g } else { &self.tmac_in_u[..hs.len()] };
+            self.tmac_act.resize_with(k, Default::default);
+            let taqp = SendPtr(self.tmac_act.as_mut_ptr());
+            on_pool(|| {
+                let (tp, dp, taqp) = (tp, dp, taqp);
+                let mut acts_buf: Vec<&crate::tmac::TmacActivation> = Vec::with_capacity(32);
+                let mut swiglu = vec![0.0f32; ff];
+                loop {
+                    let i = next_a.fetch_add(1, Relaxed);
+                    if i >= ng * ga { break; }
+                    let (gi, ch) = (i / ga, i % ga);
+                    let (e, at, gl) = (g_exp[gi], g_start[gi], g_len[gi]);
+                    let gtoks = &toks_flat[at..at + gl];
+                    let r_start = ch * ch_gu;
+                    let r_end = ((ch + 1) * ch_gu).min(2 * ff);
+                    if r_start < ff {
+                        let hi = r_end.min(ff);
+                        acts_buf.clear();
+                        acts_buf.extend(gtoks.iter().map(|&t| &in_g[t]));
+                        tm.gemv_rows(tm_g, e, r_start, hi, &acts_buf, |ti, r, v| unsafe { *tp.0.add(2 * ff * at + r * gl + ti) = v; });
+                    }
+                    if r_end > ff {
+                        let lo = r_start.saturating_sub(ff);
+                        let hi = r_end - ff;
+                        acts_buf.clear();
+                        acts_buf.extend(gtoks.iter().map(|&t| &in_u[t]));
+                        tm.gemv_rows(tm_u, e, lo, hi, &acts_buf, |ti, r, v| unsafe { *tp.0.add(2 * ff * at + (ff + r) * gl + ti) = v; });
+                    }
+                    if left[gi].fetch_sub(1, AcqRel) == 1 {
+                        let b = unsafe { std::slice::from_raw_parts(tp.0.add(2 * ff * at), 2 * ff * gl) };
+                        for j in 0..gl {
+                            for row_i in 0..ff {
+                                swiglu[row_i] = ops::silu(b[row_i * gl + j]) * b[(ff + row_i) * gl + j];
+                            }
+                            unsafe { (&mut *taqp.0.add(at + j)).build(&swiglu, tm_d.fmt.group_size); }
+                        }
+                        down_chunks[gi].store(da, Release);
+                    }
+                }
+                let mut cursor = 0;
+                while let Some((gi, ch)) = claim_down(down_chunks, &mut cursor, da) {
+                    let (e, at, gl) = (g_exp[gi], g_start[gi], g_len[gi]);
+                    let r_start = ch * ch_dn;
+                    let r_end = ((ch + 1) * ch_dn).min(ne);
+                    acts_buf.clear();
+                    for j in 0..gl {
+                        acts_buf.push(unsafe { &*taqp.0.add(at + j) });
+                    }
+                    tm.gemv_rows(tm_d, e, r_start, r_end, &acts_buf, |ti, r, v| unsafe { *dp.0.add(ne * at + r * gl + ti) = v; });
+                }
+            });
+            return;
+        }
 
         let gate_layout = projection(m, &gate, q8o_on, true);
         let down_layout = projection(m, &down, q8o_on, true);

@@ -3725,13 +3725,13 @@ impl Backend for Vk {
         Ok(())
     }
     /// `attn_prefill_m` over the paged KV pool: as `attn_decode_q_paged`, the query tokens' causal keys resolve
-    /// through the page table (the PAGED specialization of the coop and dp kernels). The sliced submits, the QSA mask,
-    /// sink and window are `attn_prefill_m`'s; the llama-numerics and tiled non-coop kernels are not paged yet.
+    /// through the page table (the PAGED specialization of the coop and per-query `attn_prefill_dp` kernels). The
+    /// sliced submits, QSA mask, sink and window are `attn_prefill_m`'s; non-coop devices (including when `dp_tile`
+    /// handles contiguous prefill) use `attn_prefill_dp`, while llama-numerics stay contiguous-only.
     fn attn_prefill_m_paged(&self, q: u64, pool_k: u64, pool_v: u64, ring_k: u64, ring_v: u64, page_table: u64,
                             qg: u64, out: u64, step: u64, t: usize, nh: usize, nkv: usize, hd: usize, scale: f32,
                             page_size: usize, qm: u64, mw: usize, sink: u64, win: usize) -> anyhow::Result<()> {
         ensure!(self.0.llama == 0, "paged prefill attention: llama numerics not implemented");
-        ensure!(!self.0.dp_tile, "paged prefill attention: the tiled non-coop kernel is not paged yet");
         if self.0.coop { ensure!([64, 128, 256].contains(&hd), "attention prefill: head_dim {hd} unsupported (64, 128 or 256)"); }
         if t == 0 { return Ok(()); }
         let pos = self.step_pos(step)?;
