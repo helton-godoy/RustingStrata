@@ -1,0 +1,15 @@
+model = /media/helton/arquivos/inference_engine/modelos/s5-nano/S5-nano-Q4_K_M.gguf
+alias = s5-nano
+ctx = 4096
+kv = q8
+threads = 4
+parallel = 1
+chunk = 512
+mtp = 0
+spec-type = none
+gpu = true
+backend = cuda
+device = 0
+vram-margin = 384
+max-tokens = 768
+cache-ram = 256

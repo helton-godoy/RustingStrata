@@ -1,0 +1,11 @@
+model = /media/helton/arquivos/inference_engine/modelos/qwen35-2b-q8/Qwen3.5-2B-UD-Q8_K_XL.gguf
+alias = qwen35-2b-q8-cpu
+ctx = 4096
+kv = f16
+threads = 4
+parallel = 1
+chunk = 256
+mtp = 0
+spec-type = none
+max-tokens = 768
+cache-ram = 256
