@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-BIN="/home/helton/git/RustingStrata-1.6.1/target/release/rustingstrata"
-PRESET="/home/helton/git/RustingStrata-1.6.1/qwen4-gtx1650.preset"
-DEFAULT_MODEL="/persistent/home/helton/git/RustingStrata/exp-qwen4/Qwen4-35B-A3B/UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf"
+BIN="/media/helton/arquivos/RustingStrata-1.6.1/target/release/rustingstrata"
+PRESET="/media/helton/arquivos/RustingStrata-1.6.1/qwen4-gtx1650.preset"
+DEFAULT_MODEL="/media/helton/arquivos/RustingStrata/exp-qwen4/Qwen4-35B-A3B/UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf"
 
 MODE="${1:-serve}"
 if [[ $# -gt 0 ]]; then

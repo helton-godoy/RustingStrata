@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-BIN="/home/helton/git/RustingStrata-1.6.1/target/release/rustingstrata"
+BIN="/media/helton/arquivos/RustingStrata-1.6.1/target/release/rustingstrata"
 MODEL="/media/helton/arquivos/model/Inkling-2-Mini-GGUF/Inkling-2-Mini-UD-Q4_K_XL.gguf"
-PRESET="/home/helton/git/RustingStrata-1.6.1/inkling2-gtx1650.preset"
+PRESET="/media/helton/arquivos/RustingStrata-1.6.1/inkling2-gtx1650.preset"
 
 MODE="${1:-serve}"
 if [[ $# -gt 0 ]]; then

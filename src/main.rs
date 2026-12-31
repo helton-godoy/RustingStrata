@@ -1455,7 +1455,7 @@ enum Cmd {
     Serve {
         #[arg(long)]
         model: Option<PathBuf>,
-        /// Folder of .gguf models the chat page offers [default: $XDG_DATA_HOME/rusting_strata/models,
+        /// Folder of .gguf models the chat page offers [default: $STRATA_MODELS_DIR, else $XDG_DATA_HOME/rusting_strata/models,
         /// %LOCALAPPDATA%\rusting_strata\models on Windows, else ~/.local/share/rusting_strata/models].
         #[arg(long)]
         models_dir: Option<PathBuf>,
@@ -2543,7 +2543,7 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
             anyhow::ensure!(host.api_keys.is_none() || !users.is_empty() || api_key.is_some(), "the key file has no keys");
             let keys = std::sync::Arc::new(std::sync::RwLock::new(serve::Keys { admin: api_key, users }));
             // Beside the default models folder (its parent), whatever --models-dir says.
-            let mcp = mcp.or_else(|| std::env::var_os("STRATA_MCP").map(PathBuf::from)).unwrap_or_else(|| models_dir_default().with_file_name("mcp.json"));
+            let mcp = mcp.or_else(|| std::env::var_os("STRATA_MCP").map(PathBuf::from)).unwrap_or_else(|| data_dir_default().join("mcp.json"));
             // The page's chats (`chats/`) and the sandbox's files (`workspaces/`) go beside the MCP file.
             let store = std::sync::Arc::new(mcp.parent().map_or_else(PathBuf::new, PathBuf::from));
             let hub = std::sync::Arc::new(rusting_strata::mcp::Hub::new(mcp));
@@ -4868,14 +4868,20 @@ fn gpu_model_stats(g: &GpuModel, s: &mut serve::Stats) {
     s.drafts = (g.drafts.0 > 0).then_some((g.drafts.0 as u64, g.drafts.1 as u64));
 }
 
-/// Default models folder: `$XDG_DATA_HOME`, `%LOCALAPPDATA%` on Windows, else `~/.local/share`.
-/// The totals behind `rustingstrata stats`, next to the default models folder.
-fn usage_file() -> PathBuf { models_dir_default().with_file_name("usage.json") }
-
-fn models_dir_default() -> PathBuf {
+/// Default data folder: `$XDG_DATA_HOME`, `%LOCALAPPDATA%` on Windows, else `~/.local/share`.
+fn data_dir_default() -> PathBuf {
     std::env::var_os("XDG_DATA_HOME").or_else(|| std::env::var_os("LOCALAPPDATA")).map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(".local/share"))
-        .join("rusting_strata").join("models")
+        .join("rusting_strata")
+}
+
+/// The totals behind `rustingstrata stats`, in the default data folder.
+fn usage_file() -> PathBuf { data_dir_default().join("usage.json") }
+
+/// Default models folder: `$STRATA_MODELS_DIR`, else `$XDG_DATA_HOME/rusting_strata/models`.
+fn models_dir_default() -> PathBuf {
+    std::env::var_os("STRATA_MODELS_DIR").filter(|v| !v.is_empty()).map(PathBuf::from)
+        .unwrap_or_else(|| data_dir_default().join("models"))
 }
 
 fn open_browser(url: &str) {
