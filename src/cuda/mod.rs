@@ -538,6 +538,8 @@ struct Tune {
     gemm_min_blocks: usize,
     /// M2-T5 candidate: widen the Q4_K header/scale read of the GEMV path to one 16-byte load (`GEMV_LOADW`).
     gemv_loadw: usize,
+    /// CUDA sm_75 multi-row GEMV gate (`STRATA_CUDA_MULTIROW`: 0 = off, 1 = gemv+moe_gemv, 2 = moe_gemv only, 3 = +gemvn).
+    cuda_multirow: usize,
 }
 
 /// Graphs kept by `Gpu::graph`.
@@ -546,7 +548,7 @@ const GRAPHS_MAX: usize = 32;
 impl Tune {
     /// The shipped values: `GEMM_BK = 64`, no minimum-block hint, the byte-for-byte `QI` load widths.
     #[cfg(test)]
-    const fn def() -> Tune { Tune { gemm_bk: GEMM_BK, gemm_min_blocks: 1, gemv_loadw: 0 } }
+    const fn def() -> Tune { Tune { gemm_bk: GEMM_BK, gemm_min_blocks: 1, gemv_loadw: 0, cuda_multirow: 0 } }
 
     /// The window-selected candidates: `STRATA_GEMM_BK` (M2-T3 C3, a multiple of 8), `STRATA_GEMM_MIN_BLOCKS`
     /// (M2-T3 C2, `__launch_bounds__(·, n)` on `gemm_*`/`gemms_*`) and `STRATA_GEMV_LOADW` (M2-T5, 0 or 1).
@@ -555,7 +557,8 @@ impl Tune {
         let gemm_bk = tuned(std::env::var("STRATA_GEMM_BK").ok().as_deref(), GEMM_BK, |v| v > 0 && v % 8 == 0);
         let gemm_min_blocks = tuned(std::env::var("STRATA_GEMM_MIN_BLOCKS").ok().as_deref(), 1, |v| (1..=8).contains(&v));
         let gemv_loadw = tuned(std::env::var("STRATA_GEMV_LOADW").ok().as_deref(), 0, |v| v <= 1);
-        Tune { gemm_bk, gemm_min_blocks, gemv_loadw }
+        let cuda_multirow = tuned(std::env::var("STRATA_CUDA_MULTIROW").ok().as_deref(), 0, |v| v <= 3);
+        Tune { gemm_bk, gemm_min_blocks, gemv_loadw, cuda_multirow }
     }
 }
 
@@ -597,7 +600,7 @@ fn source_with(k_mode: u32, v_mode: u32, gemm_tc: bool, tune: Tune) -> String {
          __device__ const signed char kvalues_iq4nl[16] = {{{}}};\n\
          __device__ const float tq_lut[4096] = {{{}}};\n\
           #define LLAMA_Q8 {}\n#define KV_MODE {}\n#define K_MODE {}\n#define V_MODE {}\n#define TQ_KBITS {}\n#define TQ_VBITS {}\n#define GEMM_TC {}\n\
-         #define GEMM_BM {}\n#define GEMM_BK {}\n#define GEMM_MIN_BLOCKS {}\n#define GEMV_LOADW {}\n\
+         #define GEMM_BM {}\n#define GEMM_BK {}\n#define GEMM_MIN_BLOCKS {}\n#define GEMV_LOADW {}\n#define STRATA_CUDA_MULTIROW {}\n\
          #define FA_BQ {}\n#define FA_BK {}\n#define STRATA_HIP 0\n{}",
         join(IQ2XS_GRID.iter().map(|v| format!("{v:#x}ULL")).collect()),
         join(IQ2XXS_GRID.iter().map(|v| format!("{v:#x}ULL")).collect()),
@@ -619,6 +622,7 @@ fn source_with(k_mode: u32, v_mode: u32, gemm_tc: bool, tune: Tune) -> String {
         tune.gemm_bk,
         tune.gemm_min_blocks,
         tune.gemv_loadw,
+        tune.cuda_multirow,
         FA_BQ,
         FA_BK,
         include_str!("kernels.cu"),
@@ -3008,10 +3012,11 @@ impl Backend for Gpu {
         self.deltanet_strided(y, s, beta, g, dt_bias, a, o, nk, nv, interleave, dk, dv, scale, t, ych, snap, nsnap, 1)
     }
     fn delta_snap_stride(&self) -> usize { crate::gpu_model::SNAP_STRIDE }
+    fn supports_deltanet_deferred(&self) -> bool { true }
     fn deltanet_strided(&self, y: u64, s: u64, beta: u64, g: u64, dt_bias: u64, a: u64, o: u64, nk: usize, nv: usize, interleave: bool, dk: usize, dv: usize, scale: f32, t: usize, ych: usize, snap: u64, nsnap: usize, snap_stride: usize) -> anyhow::Result<()> {
         let rows = 512 / dk.max(1);  // state rows per warp
         anyhow::ensure!(matches!(dk, 32 | 64 | 128 | 256) && dv % rows == 0, "deltanet: head dims {dk}/{dv} unsupported");
-        let stride = snap_stride.max(1) as i32;
+        let stride = if snap_stride == 0 && nsnap > 0 { 0i32 } else { snap_stride.max(1) as i32 };
         launch!(self, "deltanet_seq", cfg((nv as u32, dv.div_ceil(8 * rows) as u32), 256, 0),
             y, s, beta, g, o, nk as i32, nv as i32, interleave as i32, dk as i32, dv as i32, scale, t as i32, ych as i32, snap, nsnap as i32,
             dt_bias, a, 0u64, stride);
@@ -4573,6 +4578,9 @@ mod tests {
         assert!(c23.contains("#define GEMM_MIN_BLOCKS 2"));
         let lw = super::source_with(0, 0, true, super::Tune { gemv_loadw: 1, ..super::Tune::def() });
         assert!(lw.contains("#define GEMV_LOADW 1"));
+        let mr = super::source_with(0, 0, true, super::Tune { cuda_multirow: 2, ..super::Tune::def() });
+        assert!(mr.contains("#define STRATA_CUDA_MULTIROW 2"));
+        assert_ne!(super::cache_key(&src, "sm_75", "12.9"), super::cache_key(&mr, "sm_75", "12.9"));
     }
 
     /// M2-T5, CPU-only: the GEMV family knobs are parsed defensively and the family override wins over the global

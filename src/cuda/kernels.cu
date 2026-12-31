@@ -1336,6 +1336,10 @@ __device__ __forceinline__ void gemv_rows_qn(const u8* __restrict__ w, size_t ro
             if (lane == 0) { float v = a * sc; y[(size_t)t * ys + row + r * nw] = hsc != 0.0f ? silu(v * hsc) : v; }
         }
 }
+#ifndef STRATA_CUDA_MULTIROW
+#define STRATA_CUDA_MULTIROW 0
+#endif
+
 // In gemvn_*: the rows of this warp that fill groups of 4, then of 2, advancing r0 past them; the row-by-row loop
 // after it takes what is left. Types whose loads do not split (QR<T>::SPLIT) keep the row-by-row loop, as in gemv_*,
 // and so does an nt outside 2 to 4, which that loop runs as one input.
@@ -1344,7 +1348,7 @@ __device__ __forceinline__ void gemv_rows_qn(const u8* __restrict__ w, size_t ro
             for (; r0 + nw < r1; r0 += 2 * nw) gemv_rows_qn<T, SBB, P, 2, NT>(w + r0 * rb, rb, nw, xs, xd, y, ys, r0, cols, sc, GEMV_ACT); \
         }
 #define GEMVN_ROWS(T, SBB, P)                                                                                   \
-        if constexpr (STRATA_HIP ? (QR<T>::SPLIT && T != 39) : (T == 2 || T == 20)) { /* MXFP4: see split_rows */ \
+        if constexpr (STRATA_HIP ? (QR<T>::SPLIT && T != 39) : (T == 2 || T == 20 || (STRATA_CUDA_MULTIROW >= 3 && (T == 8 || T == 23)))) { /* MXFP4: see split_rows */ \
             size_t rb = ROWB(cols, SBB);                                                                        \
             if (nt == 2) GEMVN_ROWS_(T, SBB, P, 2) else if (nt == 3) GEMVN_ROWS_(T, SBB, P, 3) else if (nt == 4) GEMVN_ROWS_(T, SBB, P, 4) \
         }
@@ -1493,7 +1497,7 @@ DEF_FGEMV(141, mxfp8, 264)
         /* Called once with the global xq and once with the shared sx, never with a pointer chosen between them: */ \
         /* that would be a generic pointer, read with flat loads on HIP. */                                     \
         auto run = [&](const signed char* xs, const float* xd) {                                                \
-            if (STRATA_HIP ? split_rows<T>(cols) : (T == 2 || T == 20 || T == 143)) {  /* as moe_gemv: a warp's rows read together */ \
+            if (STRATA_HIP ? split_rows<T>(cols) : (T == 2 || T == 20 || T == 143 || (STRATA_CUDA_MULTIROW == 1 && split_rows<T>(cols)) || (STRATA_CUDA_MULTIROW >= 3 && split_rows<T>(cols)))) {  /* as moe_gemv: a warp's rows read together */ \
                 for (; row + 3 * nw < r1; row += 4 * nw) gemv_rows_q<T, SBB, P, QS<T>, 4>(w + row * rb, rb, nw, xs, xd, y, row, cols, sc, GEMV_ACT); \
                 for (; row + nw < r1; row += 2 * nw) gemv_rows_q<T, SBB, P, QS<T>, 2>(w + row * rb, rb, nw, xs, xd, y, row, cols, sc, GEMV_ACT); \
             }                                                                                                   \
@@ -1523,7 +1527,7 @@ DEF_FGEMV(141, mxfp8, 264)
         auto run = [&](const signed char* xs, const float* xd) {  /* as gemv_: xq and sx stay apart */         \
             /* CUDA keeps one row at a time: the multi-row read is measured on gfx1151 only. Q6_K and IQ4_XS */ \
             /* too: their split reads came later and no expert matrix of either has been timed with one. */     \
-            if (STRATA_HIP && split_rows<T>(cols) && T != 14 && T != 23) {                                         \
+            if ((STRATA_HIP || STRATA_CUDA_MULTIROW >= 1) && split_rows<T>(cols) && (!STRATA_HIP || (T != 14 && T != 23))) { \
                 for (; row + 3 * nw < r1; row += 4 * nw) gemv_rows_q<T, SBB, P, QS<T>, 4>(we + row * rb, rb, nw, xs, xd, yk, row, cols); \
                 for (; row + nw < r1; row += 2 * nw) gemv_rows_q<T, SBB, P, QS<T>, 2>(we + row * rb, rb, nw, xs, xd, yk, row, cols); \
             }                                                                                                   \
@@ -5573,6 +5577,7 @@ extern "C" __global__ void DELTANET_LB deltanet_seq(const float* y, float* S, co
     // C tokens a stage: C (2 dk) <= DELTANET_KQ_FLOATS and C rb <= 512 (rb = 4096 / dk).
     const int C = min((DELTANET_KQ_FLOATS / 2) / dk, dk / 8);
     bool act = j0 < dv;  // R divides dv: a warp is all in or all out
+    const bool deferred = (snap_stride == 0 && nsnap > 0 && T > 1 && o != nullptr);
     float r[16];
     float4* row = (float4*)(S + ((size_t)vh * dv + (act ? j : 0)) * dk);
 #pragma unroll
@@ -5631,7 +5636,12 @@ extern "C" __global__ void DELTANET_LB deltanet_seq(const float* y, float* S, co
                     r[4 * i] += d * kv.x; r[4 * i + 1] += d * kv.y; r[4 * i + 2] += d * kv.z; r[4 * i + 3] += d * kv.w;
                 }
             }
-            if (nsnap > 0 && tok + 1 < T && (tok % snap_stride) == 0 && (tok / snap_stride) < nsnap) {
+            if (deferred) {
+                if (tok == 0) {
+#pragma unroll
+                    for (int i = 0; i < 4; i++) row[s + L * i] = make_float4(r[4 * i], r[4 * i + 1], r[4 * i + 2], r[4 * i + 3]);
+                }
+            } else if (snap_stride > 0 && nsnap > 0 && tok + 1 < T && (tok % snap_stride) == 0 && (tok / snap_stride) < nsnap) {
                 int slot = tok / snap_stride;
                 float4* sr = (float4*)(snap + (size_t)slot * nv * dv * dk + ((size_t)vh * dv + j) * dk);
 #pragma unroll
@@ -5639,7 +5649,7 @@ extern "C" __global__ void DELTANET_LB deltanet_seq(const float* y, float* S, co
             }
         }
     }
-    if (!act) return;
+    if (!act || deferred) return;
 #pragma unroll
     for (int i = 0; i < 4; i++) row[s + L * i] = make_float4(r[4 * i], r[4 * i + 1], r[4 * i + 2], r[4 * i + 3]);
 }

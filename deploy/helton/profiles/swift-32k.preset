@@ -1,7 +1,9 @@
-model = /media/helton/arquivos/inference_engine/modelos/swift-iq2/Swift-Qwen4-35B-A3B-IQ2_S-00001-of-00002.gguf
-alias = qwen4-swift-iq2-32k
+model = /media/helton/arquivos/inference_engine/modelos/swift-iq4/Swift-Qwen4-35B-A3B-IQ4_XS-00001-of-00002.gguf
+alias = qwen4-swift-iq4-32k
 ctx = 32768
 kv = q5
+kv-stream = true
+kv-resident-mib = 128
 threads = 4
 parallel = 1
 chunk = 1024

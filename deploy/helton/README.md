@@ -9,8 +9,8 @@ O drop-in `rustingstrata-swift.service.d/99-helton.conf` prepara o serviço de u
 | `swift-atual` | **Padrão lossless P1**: Swift IQ4_XS, ctx 49.152, KV q8 (`--kv-stream --kv-resident-mib 128`), `prefill-cpu = true`, MTP 1/suffix, sem `dense-requant`. |
 | `swift-atual-q5head-optin` | **Opt-in lossy** (troca fidelidade por ~15-23% mais decode): adiciona `dense-requant = q5_0+head` (`mean_kld ~0.042` nats). |
 | `swift-16k` | Mesmo Swift IQ4_XS, Q5/16k, sem MTP ou requantização densa. Controle curto. |
-| `swift-32k` | Swift IQ2_S, Q5/32k, chunk 1024. Contexto longo em 32k. |
-| `swift-256k-experimental` | Swift IQ2_S, Q2/256k com `kv-stream` (`kv-resident-mib = 64`). Experimental (sem streaming dá OOM na 1.9.1); exige teste de recuperação por tarefa. |
+| `swift-32k` | Swift IQ4_XS, Q5/32k com `kv-stream` (`kv-resident-mib = 128`), chunk 1024. Contexto longo em 32k (migrado do antigo IQ2_S removido). |
+| `swift-256k-experimental` | Swift IQ4_XS, Q2/256k com `kv-stream` (`kv-resident-mib = 64`). Experimental; exige teste de recuperação por tarefa. |
 | `tiel-4k` | Tiel IQ4_XS, Q8/4k, chunk 512, MTP 1/suffix. Baseline sem requantização adicional. |
 | `qwen35-2b-q4`, `qwen35-4b-q4`, `s5-nano` | CUDA, Q8/4k, chunk 512, MTP 0; candidatos para cargas curtas. |
 | `qwen35-2b-q8-cpu` | CPU, F16/4k, chunk 256; tentativa CUDA anterior teve OOM. |

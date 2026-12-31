@@ -352,9 +352,53 @@ struct Layer { attn_norm: Option<GpuTensor>, post_norm: Option<GpuTensor>, hc: O
 /// Buffers for a copy of the DeltaNet (conv, s) states of `layers` (all or none).
 /// `host`: in host memory where the backend has it (`Backend::host_buf`), as for the saved state of each of several
 /// slots, which is copied only at a prompt's start and end; the VRAM goes to the slots' live state and the experts.
-fn alloc_saved(g: &dyn Backend, layers: &[Layer], host: bool) -> anyhow::Result<Vec<(Buf, Buf)>> {
-    let a = |n: usize| -> anyhow::Result<Buf> { match if host { g.host_buf(n)? } else { None } { Some(b) => Ok(b), None => g.alloc(n) } };
-    saved_lens(layers).map(|(c, s)| Ok((a(c)?, a(s)?))).collect()
+fn env_flag_opt(name: &str) -> Option<bool> {
+    std::env::var(name).ok().and_then(|v| match v.trim().to_ascii_lowercase().as_str() {
+        "1" | "on" | "true" | "yes" => Some(true),
+        "0" | "off" | "false" | "no" => Some(false),
+        _ => None,
+    })
+}
+
+fn saved_on_host_opt(ns: usize, uma: bool, has_delta: bool, tight_vram: bool, env: Option<bool>) -> bool {
+    if ns > 1 { return true; }
+    if !has_delta { return false; }
+    match env {
+        Some(v) => v && !uma,
+        None => !uma && tight_vram,
+    }
+}
+
+fn saved_on_host(ns: usize, uma: bool, has_delta: bool, tight_vram: bool) -> bool {
+    saved_on_host_opt(ns, uma, has_delta, tight_vram, env_flag_opt("STRATA_SAVED_HOST"))
+}
+
+fn gdn_deferred_enabled_opt(supported: bool, ns: usize, nsnap: usize, has_delta: bool, env: Option<bool>) -> bool {
+    if !supported || ns != 1 || nsnap == 0 || !has_delta { return false; }
+    env.unwrap_or(true)
+}
+
+fn gdn_deferred_enabled(supported: bool, ns: usize, nsnap: usize, has_delta: bool) -> bool {
+    gdn_deferred_enabled_opt(supported, ns, nsnap, has_delta, env_flag_opt("STRATA_GDN_DEFERRED"))
+}
+
+/// Allocate each recurrent layer's saved conv and DeltaNet state (`host`: in pinned mapped host memory via `host_buf`
+/// when supported, else device VRAM). Also returns whether every buffer actually landed in host memory.
+fn alloc_saved(g: &dyn Backend, layers: &[Layer], host: bool) -> anyhow::Result<(Vec<(Buf, Buf)>, bool)> {
+    let mut all_host = host;
+    let mut bufs = Vec::new();
+    for (c, s) in saved_lens(layers) {
+        let mut alloc_one = |n: usize| -> anyhow::Result<Buf> {
+            if host {
+                if let Some(b) = g.host_buf(n)? { return Ok(b); }
+                all_host = false;
+            }
+            g.alloc(n)
+        };
+        bufs.push((alloc_one(c)?, alloc_one(s)?));
+    }
+    let on_host = all_host && !bufs.is_empty();
+    Ok((bufs, on_host))
 }
 
 /// The lengths of the buffers `alloc_saved` makes: a pair for each recurrent layer.
@@ -1253,6 +1297,11 @@ pub struct GpuModel<'a> {
     kv_replacements: Vec<Buf>,
     #[cfg(test)]
     kv_resize_fault: Option<KvResizeFault>,
+    tight_ple: bool,
+    saved_host: bool,
+    gdn_deferred: bool,
+    gdn_pending: usize,
+    gdn_committed_after_verify: bool,
 }
 
 #[cfg(test)]
@@ -1649,7 +1698,7 @@ impl<'a> GpuModel<'a> {
         // One draft length for every part: each caps it by its own backend's verify rows.
         let k = parts.iter().map(|p| p.k).min().unwrap();
         let nsnap = parts.iter().map(|p| p.nsnap).min().unwrap();
-        for p in &mut parts { p.k = k; p.nsnap = nsnap; }
+        for p in &mut parts { p.k = k; p.nsnap = nsnap; p.gdn_deferred &= nsnap > 0; }
         let mut it = parts.into_iter().rev();
         let mut acc = it.next().unwrap();
         for mut p in it { p.next = Some(Box::new(acc)); acc = p; }
@@ -1949,6 +1998,8 @@ impl<'a> GpuModel<'a> {
         } else {
             0
         };
+        let has_delta_part = range.clone().any(|il| c.layers[il] == LayerKind::Delta);
+        let gdn_deferred = gdn_deferred_enabled(gpu.supports_deltanet_deferred(), ns, nsnap, has_delta_part);
         let load_layer = |il: usize, kind: LayerKind| -> anyhow::Result<Layer> {
             let mixer = if kind == LayerKind::Delta {
                 Mixer::Delta {
@@ -1959,9 +2010,10 @@ impl<'a> GpuModel<'a> {
                     s: (0..ns).map(|_| gpu.zeros::<f32>(nv * c.ssm_dv() * dk)).collect::<anyhow::Result<_>>()?,
                     snap: if nsnap > 0 {
                         let stride = gpu.delta_snap_stride().max(1);
+                        let ss_len = if gdn_deferred { 1 } else { nsnap.div_ceil(stride) * c.ssm_d_inner * dk };
                         Some((
                             gpu.zeros::<f32>(nsnap * (c.ssm_conv - 1) * channels)?,
-                            gpu.zeros::<f32>(nsnap.div_ceil(stride) * c.ssm_d_inner * dk)?,
+                            gpu.zeros::<f32>(ss_len)?,
                             gpu.zeros::<f32>(TMAX * channels)?,
                             gpu.zeros::<f32>(TMAX * nv)?,
                             gpu.zeros::<f32>(TMAX * nv)?,
@@ -2413,14 +2465,18 @@ impl<'a> GpuModel<'a> {
         let rope_buf = gpu.zeros::<i32>(2 * TMAX)?;
         let gpu_mrope = gpu.zeros::<i32>(8)?;
         let pf_min = chunk.min(ctx);
-        let pf_slab_rest = prefill::Scratch::slab_bytes(m, pf_min);
+        let full_moe_bytes = if c.is_moe() { crate::expert_cache::full_cache_bytes(m).unwrap_or(0) } else { 0 };
+        let tight_vram = floor_on || (c.is_moe() && full_moe_bytes > free0.saturating_sub(vram_margin));
+        let tight_ple = c.hc_n > 0 && tight_vram && gpu.name() == "cuda";
+        let saved_host = saved_on_host(ns, uma, has_delta_part, tight_vram);
+        let pf_slab_rest = prefill::Scratch::slab_bytes_for(m, pf_min, tight_ple);
         let auto_cap = auto.map_or(ctx, |(_, cap)| if cap == 0 { ctx } else { cap.min(ctx) });
         let qsa_rows = auto_cap.max(pf_min).next_multiple_of(64);
         let qsa_reserve = if qsa_on {
             4 * qsa_rows * (c.idx_top_k + QSA_POOL + 1) + 4 * qsa_rows * (ctx / QSA_POOL + 1).div_ceil(32)
         } else { 0 };
         let att_reserve = 2 * ctx * c.n_head_kv * c.head_dim * 2 + (768 << 20) + qsa_reserve + (384 << 20) + (384 << 20);
-        let pf_extras = prefill::Scratch::extra_bytes(m, auto_cap.min(ctx));
+        let pf_extras = prefill::Scratch::extra_bytes_for(m, auto_cap.min(ctx), tight_ple);
         // Under an enforced margin the arena leaves room on top of it for the buffers made after it (a margin above
         // `att_reserve` used to hide them there, and the check after the load then halved the chunk): the QSA scratch
         // (`QsaBufs`: `sel` and `mask` are `qsa_reserve`, plus `score` and each slot's `ring` and `saved`), the int8
@@ -2431,7 +2487,7 @@ impl<'a> GpuModel<'a> {
             let (qsa, qsa_bufs) = if qsa_on {
                 (qsa_reserve + 4 * QSA_ROWS.max(TMAX) * (ctx / QSA_POOL) + 2 * ns * 4 * c.n_layer * QSA_RING, 3 + 2 * ns)
             } else { (0, 0) };
-            let saved_bytes: usize = if ns == 1 { saved_lens(&layers).map(|(c, s)| c + s).sum() } else { 0 };
+            let saved_bytes: usize = if ns == 1 && !saved_host { saved_lens(&layers).map(|(c, s)| c + s).sum() } else { 0 };
             qsa + saved_bytes + lazy_scratch(c, auto_cap) + ((qsa_bufs + 2 + 6) << 21)
         } else { 0 };
         let held = (vram_margin + post_arena).max(1536 << 20).max(att_reserve);
@@ -2449,7 +2505,7 @@ impl<'a> GpuModel<'a> {
         };
         let pf_max = match auto {
             Some(_) if arena_bytes > pf_slab_rest + (64 << 20) => {
-                prefill::Scratch::fit_chunk(m, arena_bytes - pf_slab_rest, pf_min, auto_cap.max(pf_min))
+                prefill::Scratch::fit_chunk_for(m, arena_bytes - pf_slab_rest, pf_min, auto_cap.max(pf_min), tight_ple)
             }
             _ => pf_min,
         };
@@ -2482,7 +2538,7 @@ impl<'a> GpuModel<'a> {
         if auto.is_some() && arena_bytes <= pf_slab_rest + (64 << 20) {
             crate::say!("--chunk dynamic: the {} MB left after the margin and the attention buffers hold no arena with a prefill buffer; this load runs a fixed chunk", arena_bytes >> 20);
         }
-        let want = prefill::Scratch::slab_bytes(m, pf_max).saturating_sub(pf_slab_rest);
+        let want = prefill::Scratch::slab_bytes_for(m, pf_max, tight_ple).saturating_sub(pf_slab_rest);
         let cache_range = range.start..range.end + (mtp && c.eagle3.is_none()) as usize;
         let arena_fits = arena_bytes > pf_slab_rest + (64 << 20);
         // `--arena`: with all experts in host memory the GPU copies from, those a prompt's buffer pushes out come back
@@ -2538,15 +2594,15 @@ impl<'a> GpuModel<'a> {
                 Some(a) => {
                     let base = (a.addr() + a.len() as u64 - pf_slab_rest as u64) & !15;
                     let view = Buf::new(base, (a.addr() + a.len() as u64 - base) as usize, a.clone());
-                    Some(prefill::Scratch::with_slab(m, &*gpu, pf_min, view)?)
+                    Some(prefill::Scratch::with_slab_for(m, &*gpu, pf_min, view, tight_ple)?)
                 }
                 None => {
                     let big = if auto.is_some() { pf_min.max(4096.min(ctx)) } else { pf_min };
-                    match prefill::Scratch::new(m, &*gpu, big) {
+                    match prefill::Scratch::new_for(m, &*gpu, big, tight_ple) {
                         Ok(s) => Some(s),
                         Err(e) if big != pf_min => {
                             crate::say!("prefill buffer: {e:#}; the chunk stays {pf_min}");
-                            Some(prefill::Scratch::new(m, &*gpu, pf_min)?)
+                            Some(prefill::Scratch::new_for(m, &*gpu, pf_min, tight_ple)?)
                         }
                         Err(e) => return Err(e).context("prefill buffer"),
                     }
@@ -2577,10 +2633,13 @@ impl<'a> GpuModel<'a> {
         // Each slot's `save_state` copy, before the expert plan so that it leaves room for them (one slot allocates it
         // at its first `save_state`).
         let mut seqs: Vec<Seq> = (0..ns).map(|_| Seq { ple_prev: [-1, -1], saved_ple_prev: [-1, -1], ple_undo: ([-1, -1], vec![]), ..Default::default() }).collect();
+        let mut saved_is_host = false;
         if ns > 1 {
-            for q in &mut seqs { q.saved = alloc_saved(&*gpu, &layers, true)?; }
-        } else if floor_on {
-            seqs[0].saved = alloc_saved(&*gpu, &layers, false).unwrap_or_default();
+            for q in &mut seqs { q.saved = alloc_saved(&*gpu, &layers, true)?.0; }
+        } else if floor_on || saved_host {
+            let (s0, on_host) = alloc_saved(&*gpu, &layers, saved_host).unwrap_or_default();
+            seqs[0].saved = s0;
+            saved_is_host = on_host;
         }
         let saved = std::mem::take(&mut seqs[0].saved);
         // `step_batch` covers plain dense attention models in one part; the rest decode `STEP_ROWS` rows a forward.
@@ -2625,7 +2684,7 @@ impl<'a> GpuModel<'a> {
             };
             dg.graph_tag = 1u64 << 62;
             if dg.saved.is_empty() {
-                dg.saved = alloc_saved(&*dg.gpu, &dg.layers, false)?;
+                dg.saved = alloc_saved(&*dg.gpu, &dg.layers, false)?.0;
             }
             Some(Box::new(dg))
         } else {
@@ -2690,8 +2749,12 @@ impl<'a> GpuModel<'a> {
             saved_tracker.record(a, a.len());
             saved_tracker.record(b, b.len());
         }
-        let saved_live_bytes = saved_tracker.bytes();
-        let pending_saved = if saved.is_empty() {
+        let (saved_live_bytes, saved_host_bytes) = if ns == 1 && saved_is_host {
+            (0, saved_tracker.bytes())
+        } else {
+            (saved_tracker.bytes(), 0)
+        };
+        let pending_saved = if !saved_is_host && saved.is_empty() {
             recurrent_state_bytes(c, range.clone())?
         } else {
             0
@@ -2721,7 +2784,7 @@ impl<'a> GpuModel<'a> {
         ledger.set_category(crate::gpu_arena::BudgetCategory::SavedState, saved_live_bytes.saturating_add(pending_saved));
         ledger.set_category(crate::gpu_arena::BudgetCategory::PrefillScratch, pf_live_bytes.saturating_add(lazy));
         ledger.set_category(crate::gpu_arena::BudgetCategory::AfterPools, after);
-        let mut host_pinned = 0usize;
+        let mut host_pinned = saved_host_bytes;
         let mut host_mapped = kv_usage.host_bytes + kv_usage.paged_host_bytes;
         if let Some(ds) = &dense_stream {
             host_pinned += if ds.host_pinned { ds.host_slab.len() } else { 0 };
@@ -2953,6 +3016,7 @@ impl<'a> GpuModel<'a> {
                       kv_win: if grow { vec![0; ns] } else { vec![] }, kv_drop: if grow { vec![0; ns] } else { vec![] },
                       kv_window_on: std::env::var_os("STRATA_KV_WINDOW").is_some_and(|v| v != "0"), rows: vec![], row_keys: HashMap::new(), row_tokens: 0, cpu_frac: 0.5, cpu_unsampled: 0, kv_stage, pinned_host, hand: Vec::new(), stream: dense_stream, ledger, host_kv_bytes: kv_mapped_host, paged_kv_pinned_bytes, kvrt, ptables, kv_pl,
                       kv_replacements: Vec::new(), #[cfg(test)] kv_resize_fault: None,
+                      tight_ple, saved_host, gdn_deferred, gdn_pending: 0, gdn_committed_after_verify: false,
                       kv_kind: kv_kind(), prompt_cache_dirty: false, adapter_identity: Default::default() })
     }
 
@@ -3020,6 +3084,8 @@ impl<'a> GpuModel<'a> {
         self.pos = 0;
         self.rope_offset = 0;
         self.ple_prev = [-1, -1];
+        self.gdn_pending = 0;
+        self.gdn_committed_after_verify = false;
         for r in &mut self.rpc { r.send(rpc::RESET, &[])?; }
         if let Some(n) = self.next.as_mut() { n.reset()?; }
         Ok(())
@@ -3794,6 +3860,7 @@ impl<'a> GpuModel<'a> {
     /// is graphed by its slots and attention regimes; the last part's is left running.
     fn rows_pass(&mut self, rows: &[(usize, u32, bool)], pos: &[usize]) -> anyhow::Result<()> {
         self.ensure_expert_caches_available()?;
+        self.flush_gdn_pending()?;
         let nt = rows.len();
         #[cfg(feature = "cvec")]
         if self.cvec.is_some() {
@@ -3981,32 +4048,32 @@ impl<'a> GpuModel<'a> {
             q.gpu.sync()?;
             if let (Some(arena), Some(cache)) = (q.pf_arena.as_ref(), q.cache.as_mut()) {
                 let end = arena.addr() + arena.len() as u64;
-                let limit = end.saturating_sub(prefill::Scratch::slab_bytes(q.m, chunk) as u64) & !15;
+                let limit = end.saturating_sub(prefill::Scratch::slab_bytes_for(q.m, chunk, q.tight_ple) as u64) & !15;
                 let (pools_end, moved) = match cache.reclaim(q.m, &*q.gpu, crate::gpu_arena::ReclamationTarget::BelowAddress(limit), &mut q.ledger) {
                     Ok(v) => v,
                     Err(e) => { let _ = q.gpu.graph_clear(); return Err(e) }
                 };
                 if moved { q.gpu.graph_clear()?; }
                 debug_assert_eq!(pools_end % 16, 0, "pool slots are 16-byte strides from a 256-byte-aligned arena");
-                let want = prefill::Scratch::slab_bytes(q.m, chunk);
+                let want = prefill::Scratch::slab_bytes_for(q.m, chunk, q.tight_ple);
                 let avail = (end - pools_end) as usize;
-                let floor = prefill::Scratch::slab_bytes(q.m, q.pf_auto.map_or(chunk, |a| a.min));
+                let floor = prefill::Scratch::slab_bytes_for(q.m, q.pf_auto.map_or(chunk, |a| a.min), q.tight_ple);
                 if avail < floor {
                     return Err(anyhow::anyhow!("prefill buffer: the arena's free end holds {} MB, the resting buffer needs {} MB",
                         avail >> 20, floor >> 20));
                 }
                 let chunk = if avail < want {
                     let min = q.pf_auto.map_or(chunk, |a| a.min);
-                    let fit = prefill::Scratch::fit_chunk(q.m, avail, min, chunk);
+                    let fit = prefill::Scratch::fit_chunk_for(q.m, avail, min, chunk, q.tight_ple);
                     crate::say!("prefill buffer: {chunk} tokens needs {} MB, the host cache's free slots cover {} MB; using {fit} tokens", want >> 20, avail >> 20);
                     fit
                 } else { chunk };
-                let need = prefill::Scratch::slab_bytes(q.m, chunk);
+                let need = prefill::Scratch::slab_bytes_for(q.m, chunk, q.tight_ple);
                 let base = end.saturating_sub(need as u64) & !15;
                 let prev = q.pf.take().map(|old| old.chunk);
                 q.gpu.sync_freed()?;
                 let scratch = match pools_end <= base {
-                    true => prefill::Scratch::with_slab(q.m, &*q.gpu, chunk, Buf::new(base, (end - base) as usize, arena.clone())),
+                    true => prefill::Scratch::with_slab_for(q.m, &*q.gpu, chunk, Buf::new(base, (end - base) as usize, arena.clone()), q.tight_ple),
                     false => Err(anyhow::anyhow!("prefill buffer: {chunk} tokens needs {} MB, the arena's free end holds {} MB", need >> 20, avail >> 20)),
                 };
                 let (scratch, built) = match scratch {
@@ -4014,7 +4081,7 @@ impl<'a> GpuModel<'a> {
                     Err(e) => match prev {
                         None => return Err(e).with_context(|| format!("prefill buffer of {chunk} tokens")),
                         Some(old) => {
-                            let want = prefill::Scratch::slab_bytes(q.m, old);
+                            let want = prefill::Scratch::slab_bytes_for(q.m, old, q.tight_ple);
                             let (pools_end, moved) = match cache.reclaim(q.m, &*q.gpu, crate::gpu_arena::ReclamationTarget::BelowAddress(end.saturating_sub(want as u64) & !15), &mut q.ledger) {
                                 Ok(v) => v,
                                 Err(e2) => { let _ = q.gpu.graph_clear(); return Err(e2) }
@@ -4022,13 +4089,13 @@ impl<'a> GpuModel<'a> {
                             if moved { q.gpu.graph_clear()?; }
                             let avail = (end - pools_end) as usize;
                             let min = q.pf_auto.map_or(old, |a| a.min);
-                            let old = if avail >= want { old } else { prefill::Scratch::fit_chunk(q.m, avail, min, old) };
-                            let want = prefill::Scratch::slab_bytes(q.m, old);
+                            let old = if avail >= want { old } else { prefill::Scratch::fit_chunk_for(q.m, avail, min, old, q.tight_ple) };
+                            let want = prefill::Scratch::slab_bytes_for(q.m, old, q.tight_ple);
                             let base = end.saturating_sub(want as u64) & !15;
                             if pools_end > base {
                                 return Err(e).with_context(|| format!("prefill buffer of {old} tokens: the pools cover the slab"));
                             }
-                            match prefill::Scratch::with_slab(q.m, &*q.gpu, old, Buf::new(base, (end - base) as usize, arena.clone())) {
+                            match prefill::Scratch::with_slab_for(q.m, &*q.gpu, old, Buf::new(base, (end - base) as usize, arena.clone()), q.tight_ple) {
                                 Ok(s) => { crate::say!("prefill buffer: {e:#}; back to the {old} token buffer"); (s, false) }
                                 Err(e2) => return Err(e2).with_context(|| format!("prefill buffer of {old} tokens")),
                             }
@@ -4055,7 +4122,7 @@ impl<'a> GpuModel<'a> {
             q.gpu.sync_freed()?;
             let slots0 = q.cache.as_ref().map_or(0, |c| c.slots());
             let before = q.cache.as_ref().map_or(0, |c| c.slot_bytes_total());
-            let mut budget = (before + q.gpu.mem_info()?.0).saturating_sub(q.vram_margin).saturating_sub(prefill::Scratch::bytes_for(q.m, chunk));
+            let mut budget = (before + q.gpu.mem_info()?.0).saturating_sub(q.vram_margin).saturating_sub(prefill::Scratch::bytes_for_tight(q.m, chunk, q.tight_ple));
             let mut scratch = None;
             let mut err = None;
             for attempt in 0..2 {
@@ -4063,7 +4130,7 @@ impl<'a> GpuModel<'a> {
                     finish_cache_update(&*q.gpu, cache.resize_accounted(q.m, &*q.gpu, budget, &mut q.ledger))?;
                 }
                 q.gpu.sync_freed()?;
-                match prefill::Scratch::new(q.m, &*q.gpu, chunk) {
+                match prefill::Scratch::new_for(q.m, &*q.gpu, chunk, q.tight_ple) {
                     Ok(s) => { scratch = Some(s); break }
                     Err(e) if attempt == 0 && q.cache.is_some() => {
                         crate::say!("prefill buffer of {chunk} tokens: {e:#}; giving the expert cache {} MB back to try again", budget / 4 >> 20);
@@ -4075,7 +4142,7 @@ impl<'a> GpuModel<'a> {
             let Some(s) = scratch else {
                 let e = err.unwrap_or_else(|| anyhow::anyhow!("prefill buffer of {chunk} tokens: no VRAM left after four tries"));
                 if let Some(old) = prev {
-                    if let Ok(s) = prefill::Scratch::new(q.m, &*q.gpu, old) {
+                    if let Ok(s) = prefill::Scratch::new_for(q.m, &*q.gpu, old, q.tight_ple) {
                         crate::say!("prefill buffer: {e:#}; back to the {old} token buffer");
                         q.pf = Some(s);
                         applied = false;
@@ -4088,7 +4155,7 @@ impl<'a> GpuModel<'a> {
             q.pf = Some(s);
             q.gpu.graph_clear()?;
             crate::say!("prefill buffer: {chunk} tokens, {} MB; expert slots {slots0} -> {}; {} MB of VRAM free ({:.0} ms)",
-                prefill::Scratch::bytes_for(q.m, chunk) >> 20, q.cache.as_ref().map_or(0, |c| c.slots()),
+                prefill::Scratch::bytes_for_tight(q.m, chunk, q.tight_ple) >> 20, q.cache.as_ref().map_or(0, |c| c.slots()),
                 q.gpu.mem_info()?.0 >> 20, t0.elapsed().as_secs_f64() * 1e3);
             part = q.next.as_deref_mut();
         }
@@ -4226,11 +4293,16 @@ impl<'a> GpuModel<'a> {
     /// Run the forward of `nt` tokens (input in `x`, per-token values in `step_buf`) through this part and the
     /// parts after it. The last part's forward is left running, as `run` leaves it.
     fn pass(&mut self, nt: usize) -> anyhow::Result<()> {
+        self.flush_gdn_pending()?;
         let t0 = std::time::Instant::now();
         // Paged KV: this ubatch's placement (the written cells' pages resident for every layer, victims written back,
         // saved pages reloaded); each paged layer streams its own attended pages + uploads its own table in `run`.
         if self.kvrt.is_some() { self.kv_stream_ubatch(self.pos, nt)?; }
         self.run(nt)?;
+        if self.gdn_deferred {
+            self.gdn_pending = if nt > 1 { nt - 1 } else { 0 };
+            self.gdn_committed_after_verify = false;
+        }
         if self.next.is_none() { return Ok(()); }
         self.gpu.sync()?;
         let t1 = std::time::Instant::now();
@@ -4517,9 +4589,10 @@ impl<'a> GpuModel<'a> {
     }
 
     pub(super) fn save_state_inner(&mut self) -> anyhow::Result<()> {
+        self.flush_gdn_pending()?;
         self.dflash_commit_ctx()?;
         let g = &self.gpu;
-        if self.saved.is_empty() { self.saved = alloc_saved(&**g, &self.layers, self.seqs.len() > 1)?; }
+        if self.saved.is_empty() { self.saved = alloc_saved(&**g, &self.layers, self.seqs.len() > 1 || self.saved_host)?.0; }
         let mut it = self.saved.iter();
         for l in &self.layers {
             if let Mixer::Delta { conv, s, .. } = &l.mixer {
@@ -5359,6 +5432,45 @@ impl<'a> GpuModel<'a> {
         self.m.cfg.layers.contains(&LayerKind::Delta)
     }
 
+    /// Replay `rem` DeltaNet tokens (`t0..t0 + rem`) from saved verify inputs `(y_s, b_s, g_s)` into `s[self.cur]`.
+    fn replay_delta_layers(&self, t0: usize, rem: usize) -> anyhow::Result<()> {
+        if rem == 0 { return Ok(()); }
+        let g = &self.gpu;
+        let c = &self.m.cfg;
+        let (dk, nk, nv) = (c.ssm_d_state, c.ssm_n_group, c.ssm_dt_rank);
+        let (dv, channels) = (c.ssm_dv(), c.ssm_d_inner + 2 * nk * dk);
+        let scale = 1.0 / (dk as f32).sqrt();
+        g.batch(&mut || {
+            for l in &self.layers {
+                if let Mixer::Delta { s, dt_bias, a, snap: Some((_, _, y_s, b_s, g_s)), .. } = &l.mixer {
+                    g.deltanet(
+                        y_s.addr() + 4 * (t0 * channels) as u64, s[self.cur].addr(),
+                        b_s.addr() + 4 * (t0 * nv) as u64, g_s.addr() + 4 * (t0 * nv) as u64,
+                        dt_bias.ptr, a.ptr, 0,
+                        nk, nv, c.k_interleave, dk, dv, scale, rem, channels, 0, 0,
+                    )?;
+                }
+            }
+            Ok(())
+        })
+    }
+
+    pub(super) fn flush_gdn_pending(&mut self) -> anyhow::Result<()> {
+        let rem = self.gdn_pending;
+        if rem == 0 { return Ok(()); }
+        if self.layers.iter().any(|l| matches!(l.mixer, Mixer::Delta { .. })) {
+            if self.graph_allowed() {
+                let key = 0x2FD0_0000_0000_0000u64 | self.graph_tag | (rem as u64) | ((self.cur as u64) << 16) | ((self.first as u64) << 24);
+                self.gpu.graph(key, &mut || self.replay_delta_layers(1, rem))?;
+            } else {
+                self.replay_delta_layers(1, rem)?;
+            }
+        }
+        self.gdn_pending = 0;
+        self.gdn_committed_after_verify = true;
+        Ok(())
+    }
+
     /// Keep only the first `keep` tokens of the last `verify`, which started at position `start` (1 <= keep <= `k`):
     /// recurrent states come from the snapshots it wrote, KV entries past them are dropped by rewinding `pos`.
     pub fn rollback(&mut self, start: usize, keep: usize) -> anyhow::Result<()> {
@@ -5386,50 +5498,39 @@ impl<'a> GpuModel<'a> {
         if !(1..=nsnap).contains(&keep) || start + keep > self.pos { bail!("rollback: keep {keep} of verify at {start}"); }
         if self.layers.iter().any(|l| matches!(l.mixer, Mixer::Delta { .. })) {
             let g = &self.gpu;
-            let stride = g.delta_snap_stride().max(1);
-            let c = &self.m.cfg;
-            let (dk, nk, nv) = (c.ssm_d_state, c.ssm_n_group, c.ssm_dt_rank);
-            let (dv, channels) = (c.ssm_dv(), c.ssm_d_inner + 2 * nk * dk);
-            let scale = 1.0 / (dk as f32).sqrt();
-            let cp_tok = ((keep - 1) / stride) * stride;
-            let cp_slot = cp_tok / stride;
-            let rem = (keep - 1) - cp_tok;
+            let (cp_slot, t0, rem) = if self.gdn_deferred {
+                ensure!(!self.gdn_committed_after_verify, "rollback: deferred GDN state already committed");
+                (None, 1, keep - 1)
+            } else {
+                let stride = g.delta_snap_stride().max(1);
+                let cp_tok = ((keep - 1) / stride) * stride;
+                (Some(cp_tok / stride), cp_tok + 1, (keep - 1) - cp_tok)
+            };
             let mut do_rollback = || -> anyhow::Result<()> {
                 g.batch(&mut || {
                     for l in &self.layers {
                         if let Mixer::Delta { conv, s, snap: Some((sc, ss, ..)), .. } = &l.mixer {
                             let (conv, s) = (&conv[self.cur], &s[self.cur]);
-                            // Conv snapshots are kept for every verify position; DeltaNet state snapshots are strided every `stride`.
+                            // Conv snapshots are kept for every verify position; DeltaNet state snapshots are strided every `stride`,
+                            // or deferred in `s` at post-token-0 when `gdn_deferred` is enabled.
                             let (nc, ns) = (conv.len(), s.len());
                             g.dtod(sc, (keep - 1) * nc, conv, 0, nc)?;
-                            g.dtod(ss, cp_slot * ns, s, 0, ns)?;
+                            if let Some(slot) = cp_slot { g.dtod(ss, slot * ns, s, 0, ns)?; }
                         }
                     }
                     Ok(())
                 })?;
-                if rem > 0 {
-                    let t0 = cp_tok + 1;
-                    g.batch(&mut || {
-                        for l in &self.layers {
-                            if let Mixer::Delta { s, dt_bias, a, snap: Some((_, _, y_s, b_s, g_s)), .. } = &l.mixer {
-                                g.deltanet(
-                                    y_s.addr() + 4 * (t0 * channels) as u64, s[self.cur].addr(),
-                                    b_s.addr() + 4 * (t0 * nv) as u64, g_s.addr() + 4 * (t0 * nv) as u64,
-                                    dt_bias.ptr, a.ptr, 0,
-                                    nk, nv, c.k_interleave, dk, dv, scale, rem, channels, 0, 0,
-                                )?;
-                            }
-                        }
-                        Ok(())
-                    })?;
-                }
-                Ok(())
+                self.replay_delta_layers(t0, rem)
             };
             if self.graph_allowed() {
                 let key = 0x2FC0_0000_0000_0000u64 | self.graph_tag | (keep as u64) | ((self.cur as u64) << 16) | ((self.first as u64) << 24);
                 g.graph(key, &mut do_rollback)?;
             } else {
                 do_rollback()?;
+            }
+            if self.gdn_deferred {
+                self.gdn_pending = 0;
+                self.gdn_committed_after_verify = false;
             }
         }
         self.pos = start + keep;
@@ -5478,6 +5579,8 @@ impl<'a> GpuModel<'a> {
 
     pub(super) fn restore_state_inner(&mut self) -> anyhow::Result<()> {
         let g = &self.gpu;
+        self.gdn_pending = 0;
+        self.gdn_committed_after_verify = false;
         let mut it = self.saved.iter();
         for l in &self.layers {
             if let Mixer::Delta { conv, s, .. } = &l.mixer {
@@ -7044,7 +7147,8 @@ impl<'a> GpuModel<'a> {
                 Mixer::Delta { qkv, gate, beta, alpha, dt_bias, a, conv_w, norm, out, conv, s, snap } => {
                     // Every allocated snapshot, not `self.k` of them: the count is baked into the captured graph.
                     let (sc, ss, ns, y_sv, b_sv, g_sv) = snap.as_ref().map_or((0, 0, 0, 0, 0, 0), |(c_b, s_b, y_b, b_b, g_b)| {
-                        (c_b.addr(), s_b.addr(), s_b.len() / s[self.cur].len(), y_b.addr(), b_b.addr(), g_b.addr())
+                        let ns = if self.gdn_deferred { self.nsnap } else { s_b.len() / s[self.cur].len() };
+                        (c_b.addr(), s_b.addr(), ns, y_b.addr(), b_b.addr(), g_b.addr())
                     });
                     let rows = !self.rows.is_empty();
                     let save_snap = nt > 1 && !rows && ns > 0;
@@ -7102,7 +7206,9 @@ impl<'a> GpuModel<'a> {
                             Ok(())
                         })?;
                     } else {
-                        g.deltanet_strided(y_dst, s[self.cur].addr(), b_dst, g_dst, dt_bias.ptr, a.ptr, p("o"), nk, nv, c.k_interleave, dk, dv, scale, nt, channels, ss, ns, g.delta_snap_stride())?;
+                        let stride = if self.gdn_deferred && save_snap { 0 } else { g.delta_snap_stride() };
+                        let nsnap_arg = if save_snap { ns } else { 0 };
+                        g.deltanet_strided(y_dst, s[self.cur].addr(), b_dst, g_dst, dt_bias.ptr, a.ptr, p("o"), nk, nv, c.k_interleave, dk, dv, scale, nt, channels, ss, nsnap_arg, stride)?;
                     }
                     #[cfg(test)]
                     self.inject_stream_fault(StreamFault::AfterRecurrent(il))?;
@@ -9687,6 +9793,24 @@ mod tests {
             }
         }
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn saved_on_host_and_gdn_deferred_policies_respect_tight_vram_and_overrides() {
+        assert!(!super::saved_on_host_opt(1, false, true, false, None));
+        assert!(super::saved_on_host_opt(1, false, true, true, None));
+        assert!(!super::saved_on_host_opt(1, true, true, true, None));
+        assert!(!super::saved_on_host_opt(1, false, true, true, Some(false)));
+        assert!(super::saved_on_host_opt(1, false, true, false, Some(true)));
+        assert!(!super::saved_on_host_opt(1, true, true, false, Some(true)));
+        assert!(super::saved_on_host_opt(2, false, true, false, None));
+
+        assert!(super::gdn_deferred_enabled_opt(true, 1, 3, true, None));
+        assert!(!super::gdn_deferred_enabled_opt(false, 1, 3, true, None));
+        assert!(!super::gdn_deferred_enabled_opt(true, 2, 3, true, None));
+        assert!(!super::gdn_deferred_enabled_opt(true, 1, 0, true, None));
+        assert!(!super::gdn_deferred_enabled_opt(true, 1, 3, false, None));
+        assert!(!super::gdn_deferred_enabled_opt(true, 1, 3, true, Some(false)));
     }
 }
 

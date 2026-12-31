@@ -155,8 +155,39 @@ pub(super) struct Scratch {
 
 struct Plan { lay: Lay, total: usize, ple_rows: usize, feat: usize, dflash_feat: usize, ints: usize, tiles: usize, staging: usize, groups: usize, sec: usize, stage_off: usize }
 
-fn plan(m: &Model, chunk: usize) -> Plan {
-    let ple_rows = if m.cfg.hc_n > 0 { std::env::var("STRATA_PLE_TILE").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(0) } else { 0 };
+const AUTO_PLE_TILE: usize = usize::MAX;
+
+/// Lossless PLE slice height that fits `pk/pq/pg/pn/pv` inside the existing mixer/FFN slack when possible,
+/// returning `0` when the full chunk already fits without expanding the slab.
+fn auto_ple_tile(total: usize, base: usize, hd: usize, hc_rank: usize, ne: usize, chunk: usize) -> usize {
+    if chunk == 0 { return 0; }
+    let floor = crate::cpu_worker::TMAX.min(chunk).max(1);
+    let slack_base = base + (2 * hd + hc_rank) * chunk;
+    if total <= slack_base { return floor; }
+    let per_row = 4 * hd + ne;
+    if per_row == 0 { return 0; }
+    let max_fit = (total - slack_base) / per_row;
+    if max_fit >= chunk { return 0; }
+    let aligned = max_fit & !15;
+    if aligned >= floor { aligned } else { max_fit.max(floor) }
+}
+
+fn plan_for(m: &Model, chunk: usize, tight_vram: bool) -> Plan {
+    let raw = std::env::var("STRATA_PLE_TILE").ok();
+    plan_for_env(m, chunk, raw.as_deref(), tight_vram)
+}
+
+fn plan_for_env(m: &Model, chunk: usize, raw: Option<&str>, tight_vram: bool) -> Plan {
+    let ple_rows = if m.cfg.hc_n > 0 {
+        match raw.map(str::trim) {
+            Some("auto") => AUTO_PLE_TILE,
+            None | Some("") if tight_vram => AUTO_PLE_TILE,
+            Some(v) => v.parse::<usize>().ok().unwrap_or(0),
+            None => 0,
+        }
+    } else {
+        0
+    };
     plan_with(m, chunk, ple_rows)
 }
 
@@ -194,6 +225,13 @@ fn plan_with(m: &Model, chunk: usize, ple_rows: usize) -> Plan {
     let hw = ne.max(c.n_head * c.head_dim).max(c.ssm_d_inner);
     let hr = if c.hadamard.as_ref().is_some_and(|r| r.dense) { total += hw * chunk; total - hw * chunk } else { hr };
     let (mut xn, mut lo, mut hg, mut pk, mut pq, mut pg, mut pn, mut pv, mut inj, mut mix, mut mo, mut emb) = Default::default();
+    let ple_rows = if c.hc_n > 0 && ple_rows == AUTO_PLE_TILE {
+        auto_ple_tile(total, base, hd, c.hc_rank, ne, chunk)
+    } else if c.hc_n == 0 {
+        0
+    } else {
+        ple_rows
+    };
     // STRATA_PLE_TILE=N: the PLE temporaries (`pk pq pg pn pv`) hold N rows of a slice, not the whole chunk, so the
     // shared region they alias is sized by the mixer/FFN or by the PLE slice, whichever is larger. 0 = off.
     if c.hc_n > 0 {
@@ -236,13 +274,23 @@ fn plan_with(m: &Model, chunk: usize, ple_rows: usize) -> Plan {
 }
 
 impl Scratch {
+    #[allow(dead_code)]
     pub fn new(m: &Model, gpu: &dyn Backend, chunk: usize) -> anyhow::Result<Scratch> {
-        let p = plan(m, chunk);
+        Scratch::new_for(m, gpu, chunk, false)
+    }
+
+    pub fn new_for(m: &Model, gpu: &dyn Backend, chunk: usize, tight_vram: bool) -> anyhow::Result<Scratch> {
+        let p = plan_for(m, chunk, tight_vram);
         Scratch::from_plan(gpu, chunk, gpu.zeros::<f32>(p.total)?, p)
     }
 
+    #[allow(dead_code)]
     pub fn with_slab(m: &Model, gpu: &dyn Backend, chunk: usize, slab: Buf) -> anyhow::Result<Scratch> {
-        let p = plan(m, chunk);
+        Scratch::with_slab_for(m, gpu, chunk, slab, false)
+    }
+
+    pub fn with_slab_for(m: &Model, gpu: &dyn Backend, chunk: usize, slab: Buf, tight_vram: bool) -> anyhow::Result<Scratch> {
+        let p = plan_for(m, chunk, tight_vram);
         anyhow::ensure!(slab.len() >= 4 * p.total, "prefill slab: {} bytes, {} needed for {chunk} tokens", slab.len(), 4 * p.total);
         gpu.memset(&slab)?;
         Scratch::from_plan(gpu, chunk, slab, p)
@@ -273,20 +321,35 @@ impl Scratch {
         gpu.memset(&self.slab.view(4 * self.lay.mo, 4 * (self.lay.emb - self.lay.mo))?)
     }
 
-    pub fn slab_bytes(m: &Model, chunk: usize) -> usize { 4 * plan(m, chunk).total }
+    #[allow(dead_code)]
+    pub fn slab_bytes(m: &Model, chunk: usize) -> usize { Scratch::slab_bytes_for(m, chunk, false) }
 
-    pub fn bytes_for(m: &Model, chunk: usize) -> usize {
-        let p = plan(m, chunk);
+    pub fn slab_bytes_for(m: &Model, chunk: usize, tight_vram: bool) -> usize { 4 * plan_for(m, chunk, tight_vram).total }
+
+    pub fn bytes_for(m: &Model, chunk: usize) -> usize { Scratch::bytes_for_tight(m, chunk, false) }
+
+    pub fn bytes_for_tight(m: &Model, chunk: usize, tight_vram: bool) -> usize {
+        let p = plan_for(m, chunk, tight_vram);
         4 * (p.total + p.feat + p.dflash_feat + p.ints) + 8 * p.tiles + p.staging
     }
 
-    pub fn extra_bytes(m: &Model, chunk: usize) -> usize { Scratch::bytes_for(m, chunk) - Scratch::slab_bytes(m, chunk) }
+    #[allow(dead_code)]
+    pub fn extra_bytes(m: &Model, chunk: usize) -> usize { Scratch::extra_bytes_for(m, chunk, false) }
 
+    pub fn extra_bytes_for(m: &Model, chunk: usize, tight_vram: bool) -> usize {
+        Scratch::bytes_for_tight(m, chunk, tight_vram) - Scratch::slab_bytes_for(m, chunk, tight_vram)
+    }
+
+    #[allow(dead_code)]
     pub fn fit_chunk(m: &Model, budget: usize, min: usize, max: usize) -> usize {
+        Scratch::fit_chunk_for(m, budget, min, max, false)
+    }
+
+    pub fn fit_chunk_for(m: &Model, budget: usize, min: usize, max: usize, tight_vram: bool) -> usize {
         let (mut lo, mut hi, mut best) = (min, max.max(min), min);
         while lo <= hi {
             let mid = lo + (hi - lo) / 2;
-            if Scratch::slab_bytes(m, mid) <= budget { best = mid; lo = mid + 1 } else { hi = mid - 1 }
+            if Scratch::slab_bytes_for(m, mid, tight_vram) <= budget { best = mid; lo = mid + 1 } else { hi = mid - 1 }
         }
         best
     }
@@ -915,6 +978,7 @@ impl GpuModel<'_> {
         let chunk = match self.pf.as_ref() { Some(p) => p.chunk, None => anyhow::bail!("prefill pass without a prefill buffer") };
         anyhow::ensure!(toks.len() <= chunk, "prefill pass of {} tokens into a buffer of {chunk}", toks.len());
         let tl0 = std::time::Instant::now();
+        self.flush_gdn_pending()?;
         self.dflash_commit_ctx()?;
         // Paged KV: this chunk's placement (the written cells' pages resident for every layer, victims written back,
         // saved pages reloaded); each Attn layer's attended pages stream + its table uploads in its branch below
@@ -3243,5 +3307,31 @@ mod tests {
             assert_eq!(std::fs::read(&file).unwrap(), bytes);
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn auto_ple_tile_fits_qwen4_slack_and_respects_override() {
+        // Swift-Qwen4-35B-A3B geometry: ne=2048, hc_n=4 (hd=8192), hc_rank=32, chunk=1024, mixer slack=24640*chunk.
+        let chunk = 1024;
+        let base = (8192 + 2048) * chunk;
+        let total = base + 24640 * chunk;
+        let rows = super::auto_ple_tile(total, base, 8192, 32, 2048, chunk);
+        assert_eq!(rows, 240);
+        // If mixer slack already covers the whole chunk's PLE temporaries, return 0 (no tiling).
+        assert_eq!(super::auto_ple_tile(base + 52000 * chunk, base, 8192, 32, 2048, chunk), 0);
+
+        let path = write_tiny_mtp_gguf("auto_ple_plan", 0);
+        let gg = Gguf::open(&path.0).unwrap();
+        let mut m = Model::load(&gg).unwrap();
+        m.cfg.hc_n = 4;
+        m.cfg.hc_rank = 32;
+        let untiled = super::plan_for_env(&m, 128, None, false);
+        let tight = super::plan_for_env(&m, 128, None, true);
+        let force_off = super::plan_for_env(&m, 128, Some("0"), true);
+        assert_eq!(untiled.ple_rows, 0);
+        assert!(tight.ple_rows > 0 && tight.ple_rows < 128, "expected tiled PLE rows, got {}", tight.ple_rows);
+        assert!(tight.total < untiled.total, "tight total {} must be < untiled {}", tight.total, untiled.total);
+        assert_eq!(force_off.ple_rows, 0);
+        assert_eq!(force_off.total, untiled.total);
     }
 }

@@ -1338,6 +1338,8 @@ pub trait Backend: Send {
     }
     /// Stride (in tokens) between saved DeltaNet checkpoints in `snap` (`1` saves every token, `4` saves every 4th token).
     fn delta_snap_stride(&self) -> usize { 1 }
+    /// Whether `deltanet_strided` supports deferred single-slot commit (`snap_stride == 0`, `nsnap > 0`).
+    fn supports_deltanet_deferred(&self) -> bool { false }
     fn deltanet_strided(&self, y: u64, s: u64, beta: u64, g: u64, dt_bias: u64, a: u64, o: u64, nk: usize, nv: usize, interleave: bool, dk: usize, dv: usize, scale: f32, t: usize, ych: usize, snap: u64, nsnap: usize, _snap_stride: usize) -> anyhow::Result<()> {
         self.deltanet(y, s, beta, g, dt_bias, a, o, nk, nv, interleave, dk, dv, scale, t, ych, snap, nsnap)
     }

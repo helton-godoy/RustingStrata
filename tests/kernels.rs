@@ -1094,6 +1094,60 @@ fn deltanet_chunk_matches_steps() {
     }
 }
 
+/// Deferred DeltaNet (`snap_stride = 0`) leaves only token 0's state in `S` while outputting exact logits for `T > 1`,
+/// so `keep = 1` needs no state copy and `keep > 1` replays `1..keep` to match stepped execution bit-for-bit.
+#[test]
+fn deltanet_deferred_matches_steps() {
+    for (bk, gpu) in common::backends() {
+        let gpu = &*gpu;
+        if !gpu.supports_deltanet_deferred() {
+            eprintln!("backend {bk}: skip deferred deltanet (not supported)");
+            continue;
+        }
+        let (nk, nv, dk, dv, t) = (2, 4, 128, 128, 5);
+        let ych = 2 * nk * dk + nv * dv;
+        let y: Vec<f32> = xs(t * ych).iter().map(|v| 0.1 * v).collect();
+        let beta: Vec<f32> = xs(t * nv).iter().map(|v| 0.5 + 0.4 * v).collect();
+        let g: Vec<f32> = xs(t * nv + 1)[1..].iter().map(|v| -0.2 * v.abs()).collect();
+        let s0: Vec<f32> = xs(nv * dv * dk + 2)[2..].iter().map(|v| 0.1 * v).collect();
+        let (dy, db, dg) = (up(gpu, &y), up(gpu, &beta), up(gpu, &g));
+        let p = |d: u64, per: usize, i: usize| d + (i * per * 4) as u64;
+
+        let mut step_states = Vec::new();
+        let ds_ref = up(gpu, &s0);
+        let o_ref = gpu.zeros::<f32>(t * nv * dv).unwrap();
+        for i in 0..t {
+            gpu.deltanet_strided(
+                p(dy.addr(), ych, i), ds_ref.addr(), p(db.addr(), nv, i), p(dg.addr(), nv, i), 0, 0,
+                p(o_ref.addr(), nv * dv, i), nk, nv, false, dk, dv, 0.5, 1, ych, 0, 0, 1,
+            ).unwrap();
+            step_states.push(down::<f32>(gpu, &ds_ref));
+        }
+        let ref_out = down::<f32>(gpu, &o_ref);
+
+        for keep in 1..=t {
+            let ds = up(gpu, &s0);
+            let o = gpu.zeros::<f32>(t * nv * dv).unwrap();
+            let snap_stub = gpu.zeros::<f32>(1).unwrap();
+            gpu.deltanet_strided(
+                dy.addr(), ds.addr(), db.addr(), dg.addr(), 0, 0, o.addr(),
+                nk, nv, false, dk, dv, 0.5, t, ych, snap_stub.addr(), t - 1, 0,
+            ).unwrap();
+            let def_out = down::<f32>(gpu, &o);
+            assert!(rel_l2(&def_out, &ref_out) <= 1e-5, "{bk} keep={keep} deferred out mismatch");
+            assert_eq!(down::<f32>(gpu, &ds), step_states[0], "{bk} post-tok0 state must stay in S");
+            if keep > 1 {
+                gpu.deltanet(
+                    p(dy.addr(), ych, 1), ds.addr(), p(db.addr(), nv, 1), p(dg.addr(), nv, 1), 0, 0, 0,
+                    nk, nv, false, dk, dv, 0.5, keep - 1, ych, 0, 0,
+                ).unwrap();
+            }
+            let es = rel_l2(&down::<f32>(gpu, &ds), &step_states[keep - 1]);
+            assert!(es <= 1e-5, "{bk} deferred replay keep={keep} state rel_l2 {es}");
+        }
+    }
+}
+
 /// deltanet with dt_bias set gives the same bits as ssm_gates then deltanet.
 #[test]
 fn deltanet_gates_match_ssm_gates() {
