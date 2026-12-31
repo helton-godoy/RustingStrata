@@ -1,4 +1,4 @@
-model = /media/helton/arquivos/inference_engine/modelos/quasar-swift-q4km/Swift-Qwen4-35B-A3B-QUASAR-Q4_K_M-00001-of-00002.gguf
+model = /home/helton/models/qwen4-swift-quasar-q4km/Swift-Qwen4-35B-A3B-QUASAR-Q4_K_M-00001-of-00002.gguf
 alias = qwen4-swift-35b-a3b
 ctx = 32768
 kv = q5

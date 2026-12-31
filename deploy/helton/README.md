@@ -1,13 +1,14 @@
 # Implantação local no computador Helton (RustingStrata 1.9.1-helton.2)
 
-O executável de serviço fica instalado em `~/.local/lib/rustingstrata/1.9.1-helton.2/rustingstrata`, preservando `~/.local/lib/rustingstrata/1.9.1-helton.1/` e `~/.local/lib/rustingstrata/1.8.6-helton.1/` intactos como fallback/rollback imediato. Os pesos do modelo padrão ficam em `/media/helton/arquivos/inference_engine/modelos/quasar-swift-q4km/` (com shard 2 reutilizado via symlink) e em `/home/helton/.local/share/rusting_strata/swift-fixo/`.
+O executável de serviço fica instalado em `~/.local/lib/rustingstrata/1.9.1-helton.2/rustingstrata`, preservando `~/.local/lib/rustingstrata/1.9.1-helton.1/` e `~/.local/lib/rustingstrata/1.8.6-helton.1/` intactos como fallback/rollback imediato. No NVMe (`/home/helton/models/`) ficam exclusivamente os modelos dependentes da tabela n-gram (`qwen4-swift-quasar-q4km/` com o shard 1 + a tabela n-gram compartilhada `00002-of-00002.gguf`, e `qwen4-swift-iq4xs/` com a referência `ukisai Swift-IQ4_XS`), sem symlinks; modelos sem n-gram permanecem diretamente na SATA em `/media/helton/arquivos/models/`.
 
-O drop-in `rustingstrata-swift.service.d/99-helton.conf` prepara o serviço de usuário na porta `127.0.0.1:8080` com `STRATA_CUDA_PARALLEL_UPLOAD=0` (evita contenção em 4 núcleos físicos), o perfil lossless `swift-atual` (agora apontando para `Swift-Qwen4-35B-A3B-QUASAR-Q4_K_M-00001-of-00002.gguf`, alias `qwen4-swift-35b-a3b`) e o armazenamento da fila existente em `~/.local/share/rusting_strata/`. Só recarregue/ative a unidade após confirmar `nvidia-smi` saudável e a fila ociosa.
+O drop-in `rustingstrata-swift.service.d/99-helton.conf` prepara o serviço de usuário na porta `127.0.0.1:8080` com `MemorySwapMax=0`, `STRATA_CUDA_PARALLEL_UPLOAD=0` (evita contenção em 4 núcleos físicos), `STRATA_PRELOAD=0`, `STRATA_PRELOAD_PLE=0` e `STRATA_DIRECT_ROWS=0` (tabela n-gram lida sob demanda do SSD NVMe com cache CLOCK de 256 MiB via `--ple-cache-mib 256`), o perfil lossless `swift-atual` (`Swift-Qwen4-35B-A3B-QUASAR-Q4_K_M-00001-of-00002.gguf`, alias `qwen4-swift-35b-a3b`) e o armazenamento da fila em `~/.local/share/rusting_strata/`. Só recarregue/ative a unidade após confirmar `nvidia-smi` saudável e a fila ociosa.
 
 | Preset | Uso |
 |---|---|
-| `swift-atual` | **Padrão lossless P1**: Swift `QUASAR-Q4_K_M`, ctx 49.152, KV q8 (`--kv-stream --kv-resident-mib 128`), `prefill-cpu = true`, MTP 1/suffix, sem `dense-requant`. |
+| `swift-atual` | **Padrão lossless P1**: Swift `QUASAR-Q4_K_M` (NVMe), ctx 49.152, KV q8 (`--kv-stream --kv-resident-mib 128`), `prefill-cpu = true`, MTP 1/suffix, sem `dense-requant`. |
 | `swift-atual-q5head-optin` | **Opt-in lossy** (troca fidelidade por ~15-23% mais decode): adiciona `dense-requant = q5_0+head` no `QUASAR-Q4_K_M` (`mean_kld ~0.042` nats medido anteriormente no `IQ4_XS`). |
+| `swift-iq4xs-ref` | **Referência lossless (`ukisai Swift-IQ4_XS`)** no NVMe com os mesmos parâmetros do `swift-atual`, compartilhando a tabela n-gram via `ple = ...` (sem symlinks). |
 | `swift-16k` | Mesmo Swift `QUASAR-Q4_K_M`, Q5/16k, sem MTP ou requantização densa. Controle curto. |
 | `swift-32k` | Swift `QUASAR-Q4_K_M`, Q5/32k com `kv-stream` (`kv-resident-mib = 128`), chunk 1024. Contexto longo em 32k. |
 | `swift-256k-experimental` | Swift `QUASAR-Q4_K_M`, Q2/256k com `kv-stream` (`kv-resident-mib = 64`). Experimental; exige teste de recuperação por tarefa. |

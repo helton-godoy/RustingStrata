@@ -3,8 +3,8 @@ set -euo pipefail
 
 ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
 LAUNCHER="$ROOT/tools/run_qwen4.py"
-SATA_BIN="/media/helton/arquivos/inference_engine/builds/strata-1.9.1-helton/bin/rustingstrata-1.9.1-helton.1"
-INSTALLED_BIN="${HOME}/.local/lib/rustingstrata/1.9.1-helton.1/rustingstrata"
+SATA_BIN="/media/helton/arquivos/inference_engine/builds/strata-1.9.1-helton/bin/rustingstrata-1.9.1-helton.2"
+INSTALLED_BIN="${HOME}/.local/lib/rustingstrata/1.9.1-helton.2/rustingstrata"
 if [[ -z "${BIN:-}" ]]; then
   if [[ -n "${CARGO_TARGET_DIR:-}" && -x "${CARGO_TARGET_DIR}/release/rustingstrata" ]]; then
     BIN="${CARGO_TARGET_DIR}/release/rustingstrata"
@@ -17,7 +17,7 @@ if [[ -z "${BIN:-}" ]]; then
   fi
 fi
 export BIN
-export STRATA_MODELS_DIR="${STRATA_MODELS_DIR:-/media/helton/arquivos/inference_engine/modelos}"
+export STRATA_MODELS_DIR="${STRATA_MODELS_DIR:-/home/helton/models/qwen4-swift-quasar-q4km}"
 # A instância anterior usa 8080.
 export PORT="${PORT:-8081}"
 # Mantém as sessões, fila e estado de agente separados da instância anterior.
@@ -35,7 +35,7 @@ case "$profile" in
     ;;
   swift32|swift256)
     if [[ -z "${MODEL:-}" ]]; then
-      MODEL="/media/helton/arquivos/inference_engine/modelos/swift-iq2/Swift-Qwen4-35B-A3B-IQ2_S-00001-of-00002.gguf"
+      MODEL="/home/helton/models/qwen4-swift-quasar-q4km/Swift-Qwen4-35B-A3B-QUASAR-Q4_K_M-00001-of-00002.gguf"
       export MODEL
     fi
     if [[ "$profile" == swift32 ]]; then
@@ -104,9 +104,9 @@ case "$profile" in
   help|-h|--help)
     cat <<'HELP'
 Uso: tools/helton.sh {build|qwen4|swift32|swift256|preset <nome>|inkling2} [opções]
-  qwen4                  Swift IQ4_XS, serviço de programação e agente (lossless)
-  swift32                Swift IQ2_S, KV q5 e contexto de 32k
-  swift256               Swift IQ2_S, KV q2 e contexto experimental de 256k
+  qwen4                  Swift QUASAR-Q4_K_M, serviço de programação e agente (lossless)
+  swift32                Swift QUASAR-Q4_K_M, KV q5 e contexto de 32k
+  swift256               Swift QUASAR-Q4_K_M, KV q2 e contexto experimental de 256k
   preset <nome>          Sobe um arquivo de deploy/helton/profiles/<nome>.preset
   inkling2 [modo]        Perfil CUDA, requer MODEL com o GGUF alvo
   build                  Compila o motor, dev_mcp, requant_dspark e agent_probe na SATA

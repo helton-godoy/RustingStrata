@@ -1,4 +1,4 @@
-model = /media/helton/arquivos/inference_engine/modelos/qwen35-4b-q4/Qwen3.5-4B-UD-Q4_K_XL.gguf
+model = /media/helton/arquivos/models/rusting_strata/Qwen3.5-4B-UD-Q4_K_XL.gguf
 alias = qwen35-4b-q4
 ctx = 4096
 kv = q8

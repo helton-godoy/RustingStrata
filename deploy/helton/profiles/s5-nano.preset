@@ -1,4 +1,4 @@
-model = /media/helton/arquivos/inference_engine/modelos/s5-nano/S5-nano-Q4_K_M.gguf
+model = /media/helton/arquivos/models/translation-bench/s5-nano/S5-nano-Q4_K_M.gguf
 alias = s5-nano
 ctx = 4096
 kv = q8

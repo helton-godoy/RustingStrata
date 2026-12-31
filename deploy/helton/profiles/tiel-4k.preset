@@ -1,4 +1,4 @@
-model = /media/helton/arquivos/inference_engine/modelos/tiel/Tiel-Coder-35B-A3B-MTP-UD-IQ4_XS.gguf
+model = /media/helton/arquivos/models/rusting_strata/Tiel-Coder-35B-A3B-MTP-UD-IQ4_XS.gguf
 alias = tiel-coder-35b-a3b
 ctx = 4096
 kv = q8

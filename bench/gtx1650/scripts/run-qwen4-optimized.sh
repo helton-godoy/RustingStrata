@@ -85,6 +85,10 @@ SATA_BUILD_BIN="/media/helton/arquivos/inference_engine/builds/strata-1.9.1-helt
 if [[ -z "${BIN:-}" ]]; then
   if [[ -n "${CARGO_TARGET_DIR:-}" && -x "${CARGO_TARGET_DIR}/release/rustingstrata" ]]; then
     BIN="${CARGO_TARGET_DIR}/release/rustingstrata"
+  elif [[ -x "$SATA_BUILD_BIN/rustingstrata-1.9.1-helton.2" ]]; then
+    BIN="$SATA_BUILD_BIN/rustingstrata-1.9.1-helton.2"
+  elif [[ -x "$HOME/.local/lib/rustingstrata/1.9.1-helton.2/rustingstrata" ]]; then
+    BIN="$HOME/.local/lib/rustingstrata/1.9.1-helton.2/rustingstrata"
   elif [[ -x "$SATA_BUILD_BIN/rustingstrata-1.9.1-helton.1" ]]; then
     BIN="$SATA_BUILD_BIN/rustingstrata-1.9.1-helton.1"
   elif [[ -x "$HOME/.local/lib/rustingstrata/1.9.1-helton.1/rustingstrata" ]]; then
@@ -98,6 +102,8 @@ if [[ -z "${PROBE_BIN:-}" ]]; then
     PROBE_BIN="${CARGO_TARGET_DIR}/release/examples/agent_probe"
   elif [[ -x "$SATA_BUILD_BIN/agent_probe" ]]; then
     PROBE_BIN="$SATA_BUILD_BIN/agent_probe"
+  elif [[ -x "$HOME/.local/lib/rustingstrata/1.9.1-helton.2/agent_probe" ]]; then
+    PROBE_BIN="$HOME/.local/lib/rustingstrata/1.9.1-helton.2/agent_probe"
   elif [[ -x "$HOME/.local/lib/rustingstrata/1.9.1-helton.1/agent_probe" ]]; then
     PROBE_BIN="$HOME/.local/lib/rustingstrata/1.9.1-helton.1/agent_probe"
   else
@@ -345,10 +351,8 @@ find_swift_model() {
     printf '%s\n' "$QWEN4_SWIFT_MODEL"; return 0
   fi
   for c in \
-    /media/helton/arquivos/inference_engine/modelos/quasar-swift-q4km/Swift-Qwen4-35B-A3B-QUASAR-Q4_K_M-00001-of-00002.gguf \
-    /media/helton/arquivos/inference_engine/modelos/swift-iq4/Swift-Qwen4-35B-A3B-IQ4_XS-00001-of-00002.gguf \
-    "$ROOT/../.bench_cache"/Swift-Qwen4-*/IQ4_XS/*-00001-of-00002.gguf \
-    "$ROOT/.bench_cache"/Swift-Qwen4-*/IQ4_XS/*-00001-of-00002.gguf \
+    /home/helton/models/qwen4-swift-quasar-q4km/Swift-Qwen4-35B-A3B-QUASAR-Q4_K_M-00001-of-00002.gguf \
+    /home/helton/models/qwen4-swift-iq4xs/Swift-Qwen4-35B-A3B-IQ4_XS-00001-of-00002.gguf \
     "${XDG_DATA_HOME:-$HOME/.local/share}/rusting_strata/models"/*Swift*Qwen4*00001-of-00002.gguf \
     "$HOME"/models*/*Swift*Qwen4*00001-of-00002.gguf; do
     if [[ -f "$c" ]]; then
@@ -364,8 +368,7 @@ find_ud_model() {
     printf '%s\n' "$QWEN4_UD_MODEL"; return 0
   fi
   for c in \
-    /media/*/arquivos/RustingStrata/exp-qwen4/Qwen4-35B-A3B/UD-IQ4_XS/*-00001-of-00002.gguf \
-    "$ROOT/../.bench_cache"/Qwen4-*/UD-IQ4_XS/*-00001-of-00002.gguf \
+    /media/helton/arquivos/models/rusting_strata/*Qwen4*UD*00001-of-00002.gguf \
     "${XDG_DATA_HOME:-$HOME/.local/share}/rusting_strata/models"/*Qwen4*UD*00001-of-00002.gguf; do
     if [[ -f "$c" ]]; then
       printf '%s\n' "$c"; return 0
@@ -400,6 +403,13 @@ resolve_model_alias() {
       fi
       ;;
   esac
+  if [[ -z "$PLE" && -f "$MODEL" && "$MODEL" == *Swift-Qwen4-35B-A3B-IQ4_XS-00001-of-00002.gguf ]]; then
+    local sib="${MODEL%-00001-of-00002.gguf}-00002-of-00002.gguf"
+    local shared_ple="/home/helton/models/qwen4-swift-quasar-q4km/Swift-Qwen4-35B-A3B-QUASAR-Q4_K_M-00002-of-00002.gguf"
+    if [[ ! -f "$sib" && -f "$shared_ple" ]]; then
+      PLE="$shared_ple"
+    fi
+  fi
 }
 
 detect_storage_medium() {
@@ -1478,6 +1488,8 @@ if [[ "$USES_GGUF" -eq 1 ]]; then
     SHARD2="${MODEL/-00001-of-00002/-00002-of-00002}"
     if [[ -f "$SHARD2" ]]; then
       info "Shard 2 : $SHARD2 ($(human_size "$(stat -c %s "$SHARD2")"))"
+    elif [[ -n "$PLE" && -f "$PLE" ]]; then
+      info "PLE     : $PLE ($(human_size "$(stat -c %s "$PLE")"))"
     else
       warn "segundo shard não encontrado: $SHARD2"
     fi

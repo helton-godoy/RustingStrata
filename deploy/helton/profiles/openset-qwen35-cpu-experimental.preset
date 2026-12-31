@@ -1,4 +1,4 @@
-model = /media/helton/arquivos/inference_engine/modelos/openset-qwen35/model.gguf
+model = /media/helton/arquivos/models/openset-llm/models/model.gguf
 alias = openset-qwen35-cpu
 ctx = 2048
 kv = f16
