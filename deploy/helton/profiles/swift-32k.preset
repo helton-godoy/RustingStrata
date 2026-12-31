@@ -1,5 +1,5 @@
-model = /media/helton/arquivos/inference_engine/modelos/swift-iq4/Swift-Qwen4-35B-A3B-IQ4_XS-00001-of-00002.gguf
-alias = qwen4-swift-iq4-32k
+model = /media/helton/arquivos/inference_engine/modelos/quasar-swift-q4km/Swift-Qwen4-35B-A3B-QUASAR-Q4_K_M-00001-of-00002.gguf
+alias = qwen4-swift-35b-a3b
 ctx = 32768
 kv = q5
 kv-stream = true

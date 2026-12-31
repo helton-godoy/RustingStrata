@@ -1,6 +1,6 @@
-# Swift Qwen4 35B-A3B IQ4_XS — perfil lossless vencedor no P1 para a GTX 1650 4 GiB
+# Swift Qwen4 35B-A3B QUASAR-Q4_K_M — perfil padrão lossless na GTX 1650 4 GiB
 # (requer STRATA_CUDA_PARALLEL_UPLOAD=0 no ambiente em CPUs de 4 núcleos físicos)
-model = /media/helton/arquivos/inference_engine/modelos/swift-iq4/Swift-Qwen4-35B-A3B-IQ4_XS-00001-of-00002.gguf
+model = /media/helton/arquivos/inference_engine/modelos/quasar-swift-q4km/Swift-Qwen4-35B-A3B-QUASAR-Q4_K_M-00001-of-00002.gguf
 alias = qwen4-swift-35b-a3b
 ctx = 49152
 kv = q8

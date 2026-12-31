@@ -3,7 +3,7 @@
 # VRAM para mais especialistas residentes (~358 vs ~230) e elevar decode em ~15-23%
 # (~37 tok/s), ao custo mensurado de KLD médio ~0.042 nats e divergência top-1/top-5 vs lossless.
 # Use apenas quando velocidade de geração tiver prioridade sobre fidelidade exata dos pesos.
-model = /media/helton/arquivos/inference_engine/modelos/swift-iq4/Swift-Qwen4-35B-A3B-IQ4_XS-00001-of-00002.gguf
+model = /media/helton/arquivos/inference_engine/modelos/quasar-swift-q4km/Swift-Qwen4-35B-A3B-QUASAR-Q4_K_M-00001-of-00002.gguf
 alias = qwen4-swift-35b-a3b
 ctx = 49152
 kv = q8

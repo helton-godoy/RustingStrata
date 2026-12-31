@@ -1,8 +1,8 @@
 # EXPERIMENTAL: na 1.9.1, ctx=262144 com kv=q2 sem --kv-stream excede a VRAM livre dentro de
 # --vram-margin 384 na GTX 1650 4 GiB (OOM ao carregar); com kv-stream=true e kv-resident-mib=64
 # carrega em 3310 MiB (~13,6-16,8 tok/s em pp512/pp2048, ~6 MiB swap_out). Uso apenas experimental.
-model = /media/helton/arquivos/inference_engine/modelos/swift-iq4/Swift-Qwen4-35B-A3B-IQ4_XS-00001-of-00002.gguf
-alias = qwen4-swift-iq4-256k
+model = /media/helton/arquivos/inference_engine/modelos/quasar-swift-q4km/Swift-Qwen4-35B-A3B-QUASAR-Q4_K_M-00001-of-00002.gguf
+alias = qwen4-swift-35b-a3b
 ctx = 262144
 kv = q2
 kv-stream = true

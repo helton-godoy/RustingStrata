@@ -345,6 +345,7 @@ find_swift_model() {
     printf '%s\n' "$QWEN4_SWIFT_MODEL"; return 0
   fi
   for c in \
+    /media/helton/arquivos/inference_engine/modelos/quasar-swift-q4km/Swift-Qwen4-35B-A3B-QUASAR-Q4_K_M-00001-of-00002.gguf \
     /media/helton/arquivos/inference_engine/modelos/swift-iq4/Swift-Qwen4-35B-A3B-IQ4_XS-00001-of-00002.gguf \
     "$ROOT/../.bench_cache"/Swift-Qwen4-*/IQ4_XS/*-00001-of-00002.gguf \
     "$ROOT/.bench_cache"/Swift-Qwen4-*/IQ4_XS/*-00001-of-00002.gguf \
@@ -482,7 +483,7 @@ Perfis de trabalho e contexto (combináveis; flags explícitas sempre vencem):
   --calibrate-quick       Calibração rápida (10 min, 8 amostras, reps=1)
 
 Atalhos de modelo:
-  --swift                 Usa o checkpoint Swift-Qwen4-35B-A3B-IQ4_XS (NVMe preferencial)
+  --swift                 Usa o checkpoint Swift-Qwen4-35B-A3B-QUASAR-Q4_K_M (fallback IQ4_XS)
   --ud                    Usa o checkpoint Qwen4-35B-A3B-UD-IQ4_XS (SATA/local)
   --auto-model            Seleciona Swift (NVMe) se presente, senão UD
   --model CAMINHO|ALIAS   Outro GGUF (swift|ud|auto nos modos GGUF, ou alias no modo agent)
